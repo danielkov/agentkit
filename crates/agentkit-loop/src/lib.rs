@@ -4320,6 +4320,8 @@ tracing-subscriber = "={tracing_subscriber_version}"
         );
         fs::write(temp.join("Cargo.toml"), manifest).unwrap();
         fs::write(temp.join("src/main.rs"), TRUE_OTEL_HARNESS).unwrap();
+        // Keep transitive versions available offline even if yanked after locking.
+        fs::copy(root.join("Cargo.lock"), temp.join("Cargo.lock")).unwrap();
 
         let output = Command::new(env!("CARGO"))
             .args(["run", "--quiet", "--offline"])
