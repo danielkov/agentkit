@@ -439,7 +439,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-tool-compose"
-version = "0.10.12"
+version = "0.10.13"
 dependencies = [
  "agentkit-core",
  "agentkit-tools-core",
@@ -3042,9 +3042,9 @@ dependencies = [
 
 [[package]]
 name = "runlet"
-version = "0.6.1"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b710066183389b1bfa03d4bfd28c9558b582f9f584ca251556a639461e3efa58"
+checksum = "2cbba323f44619f5bb063efbb0ba004107c8501e1c2a20ad41d21b29698f968c"
 dependencies = [
  "hex",
  "regex",

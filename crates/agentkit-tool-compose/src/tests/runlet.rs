@@ -152,7 +152,7 @@ async fn converts_runlet_result_to_structured_json() {
         ComposeConfig::default(),
         EchoTool::new(),
         request(
-            "return { count: input.count + 1, label: \"ok\" }",
+            r#"return { count: input.count + 1, label: `it's "ok" to use \` here` }"#,
             json!({ "count": 2 }),
         ),
     )
@@ -162,7 +162,9 @@ async fn converts_runlet_result_to_structured_json() {
         ToolExecutionOutcome::Completed(result) => {
             assert_eq!(
                 result.result.output,
-                ToolOutput::structured(json!({ "count": 3, "label": "ok" }))
+                ToolOutput::structured(
+                    json!({ "count": 3, "label": r#"it's "ok" to use ` here"# })
+                )
             );
         }
         other => panic!("unexpected outcome: {other:?}"),
