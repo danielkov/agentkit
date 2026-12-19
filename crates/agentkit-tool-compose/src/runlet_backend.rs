@@ -176,7 +176,8 @@ const RULES_PRIMER: &str = "Run a Runlet program that composes available tools. 
              inside the `after` block wait for every prerequisite to succeed. Source order alone \
              does not sequence calls.\n\
              - Objects `{ key: value }`, lists `[a, b]`, strings (single, double, or backtick quotes, newlines \
-             allowed; escapes \\n \\t \\\" \\' \\\\ \\uXXXX and \\` inside backtick strings only; other backslashes stay as written), \
+             allowed; escapes \\b \\f \\n \\r \\t \\/ \\\" \\' \\\\ \\uXXXX; \\` only in backtick strings; other backslashes \
+             stay as written; double regex backslashes, e.g. \"\\\\bcat\\\\b\"), \
              integers, floats, booleans, null. String concat with `+`; `a + b` on two objects merges them shallowly (right \
              side wins). `{ [expr]: value }` computes a property key (scalars stringify: \
              `{ [u.id]: u }` keys by \"42\"). Comparisons, `and`/`or`/`not`, and `x in xs` \
@@ -309,8 +310,8 @@ shaped = for record in listing {                      # concurrent loop; the hos
 # ordering edge, unlike source order.
 _ = after shaped {                                  # explicit discard still evaluates even pure work
     return log_event({ kind: 'shaping_complete' })  # strings: "…", '…', or `…`, newlines allowed
-}                                                   # escapes: \n \t \" \' \\ \uXXXX; \` only inside backtick strings
-                                                    # any other \x stays as written
+}                                                   # escapes: \b \f \n \r \t \/ \" \' \\ \uXXXX; \` only in backtick strings
+                                                    # other \x stays as written; double regex backslashes: "\\bcat\\b"
 
 total = fold acc = 0 for row in shaped {              # fold is THE way to aggregate: sequential reduce,
     return acc + row.amount                           # the body's return becomes the next accumulator;

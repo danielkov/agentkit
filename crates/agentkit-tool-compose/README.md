@@ -9,12 +9,16 @@ optional JSON input; the script can call the current tool catalog with
 Sandboxed Lua is enabled by default. To use only the Runlet backend:
 
 ```toml
-agentkit-tool-compose = { version = "0.10.10", default-features = false, features = ["runlet"] }
+agentkit-tool-compose = { version = "0.11.0", default-features = false, features = ["runlet"] }
 ```
 
 ```rust
 let registry = agentkit_tool_compose::registry();
 ```
+
+Upgrading from 0.10? `RunletProgress::try_recv` now returns events from Runlet
+0.7. If you name `runlet::ProgressEvent` in your code, update your direct
+dependency to `runlet = "0.7.1"` alongside Compose.
 
 Compose is opt-in. Add this registry explicitly with
 `AgentBuilder::add_tool_source`.
