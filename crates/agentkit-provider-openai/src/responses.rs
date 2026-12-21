@@ -329,6 +329,12 @@ impl OpenAIResponsesConfig {
         self
     }
 
+    fn unbounded(&self) -> bool {
+        self.resilience
+            .as_ref()
+            .is_some_and(ResilienceConfig::is_unbounded)
+    }
+
     /// Overrides request, response, item/event, and per-field limits.
     pub fn with_limits(mut self, limits: OpenAIResponsesLimits) -> Self {
         self.limits = limits;
@@ -474,6 +480,7 @@ impl ModelSession for OpenAIResponsesSession {
                 .config
                 .resilience
                 .as_ref()
+                .filter(|config| !config.is_unbounded())
                 .map(|config| LogicalDeadline {
                     started_at: tracker.started_at,
                     budget: config.retry_budget,
@@ -721,10 +728,6 @@ impl OpenAIResponsesTurn {
             }
 
             let pending = if let Some(timeout) = expired_attempt_timeout {
-                self.attempt
-                    .as_mut()
-                    .expect("live attempt is open")
-                    .connection_lost = true;
                 Err(attempt_timeout_failure(timeout))
             } else {
                 self.attempt
@@ -804,7 +807,6 @@ impl OpenAIResponsesTurn {
                             })))
                         } else {
                             let attempt = self.attempt.as_mut().expect("live attempt is open");
-                            attempt.connection_lost = true;
                             if let Some(timeout) = attempt
                                 .deadline
                                 .as_ref()
@@ -828,48 +830,41 @@ impl OpenAIResponsesTurn {
                             }
                         }
                     }
-                    Ok(Ok(Some(chunk))) => {
-                        if let Some(total) = self.context.wire_bytes.checked_add(chunk.len()) {
-                            self.context.wire_bytes = total;
-                            if total > self.context.config.limits.max_wire_bytes {
-                                Err(protocol_failure(
-                                    "Responses logical turn exceeds configured wire-byte limit",
-                                ))
-                            } else {
-                                let attempt = self.attempt.as_mut().expect("live attempt is open");
-                                attempt.truncated.observe(&chunk);
-                                match &mut attempt.body {
-                                    LiveBody::Http(_) => attempt.decoder.push(&chunk),
-                                    LiveBody::WebSocket(connection) => {
-                                        let result = attempt.decoder.push_json(&chunk);
-                                        if result.is_ok() {
-                                            connection.observe(
-                                                &chunk,
-                                                &attempt.decoder.state,
-                                                &self.context,
-                                            );
-                                        }
-                                        if result.is_ok() && attempt.decoder.state.terminal {
-                                            attempt.eof = true;
-                                        }
-                                        result
-                                    }
+                    Ok(Ok(Some(chunk))) => charge_wire_bytes(
+                        &mut self.context.wire_bytes,
+                        chunk.len(),
+                        self.context.config.limits.max_wire_bytes,
+                    )
+                    .and_then(|()| {
+                        let attempt = self.attempt.as_mut().expect("live attempt is open");
+                        attempt.truncated.observe(&chunk);
+                        match &mut attempt.body {
+                            LiveBody::Http(_) => attempt.decoder.push(&chunk),
+                            LiveBody::WebSocket(connection) => {
+                                let result = attempt.decoder.push_json(&chunk);
+                                if result.is_ok() {
+                                    connection.observe(
+                                        &chunk,
+                                        &attempt.decoder.state,
+                                        &self.context,
+                                    );
                                 }
+                                if result.is_ok() && attempt.decoder.state.terminal {
+                                    attempt.eof = true;
+                                }
+                                result
                             }
-                        } else {
-                            Err(protocol_failure("Responses wire-byte count overflowed"))
                         }
-                    }
+                    }),
                     Ok(Ok(None)) => {
                         let attempt = self.attempt.as_mut().expect("live attempt is open");
                         attempt.eof = true;
-                        attempt.connection_lost = true;
                         attempt.truncated.finish().map_err(transport_failure)
                     }
                 }
             };
             if let Err(mut failure) = result {
-                self.context.tracker.note_failure(&failure.error);
+                self.context.note_failure(&failure)?;
                 let websocket = self
                     .attempt
                     .as_ref()
@@ -887,6 +882,15 @@ impl OpenAIResponsesTurn {
                 // existing retry budget, observer and cancellation-safe reopen path.
                 if missing_previous {
                     failure.retryable = true;
+                } else if self.context.config.unbounded()
+                    && let Some(provider) = failure.error.provider_failure()
+                    && provider.reason == ProviderFailureReason::ResponseFailed
+                {
+                    // Private routes tolerate unknown errors within a budget, but
+                    // only a known transient signal can justify indefinite replay.
+                    failure.retryable = transient_upstream(provider.upstream)
+                        && (failure.retryable
+                            || self.context.config.profile == OpenAIResponsesProfile::Public);
                 }
                 // Retry transient failures on a fresh socket with the authoritative
                 // full request, even when the error cannot be correlated. Correlation
@@ -896,13 +900,7 @@ impl OpenAIResponsesTurn {
                 let resendable = websocket
                     && (!self.attempt_output_emitted || self.supersession_enabled)
                     && self.context.config.request_policy.store == Some(false)
-                    && self
-                        .attempt
-                        .as_ref()
-                        .is_some_and(|attempt| attempt.connection_lost || failure.retryable);
-                if resendable {
-                    failure.retryable = true;
-                }
+                    && failure.retryable;
                 if websocket
                     && !resendable
                     && (self.attempt_output_emitted
@@ -1860,6 +1858,19 @@ struct AttemptFailure {
     headers: Option<HeaderMap>,
 }
 
+impl AttemptFailure {
+    fn is_transport_failure(&self) -> bool {
+        self.error.provider_failure().is_some_and(|failure| {
+            matches!(
+                failure.reason,
+                ProviderFailureReason::Transport
+                    | ProviderFailureReason::AttemptTimeout
+                    | ProviderFailureReason::IdleTimeout
+            )
+        })
+    }
+}
+
 struct ResponsesRequestContext {
     client: Http,
     config: Arc<OpenAIResponsesConfig>,
@@ -1878,6 +1889,38 @@ struct ResponsesRequestContext {
     websocket_sent: bool,
 }
 
+fn charge_wire_bytes(
+    wire_bytes: &mut usize,
+    count: usize,
+    limit: usize,
+) -> Result<(), AttemptFailure> {
+    *wire_bytes = wire_bytes
+        .checked_add(count)
+        .ok_or_else(|| protocol_failure("Responses wire-byte count overflowed"))?;
+    if *wire_bytes > limit {
+        return Err(protocol_failure(
+            "Responses logical turn exceeds configured wire-byte limit",
+        ));
+    }
+    Ok(())
+}
+
+impl ResponsesRequestContext {
+    fn note_failure(&mut self, failure: &AttemptFailure) -> Result<(), LoopError> {
+        self.tracker.note_failure(&failure.error);
+        // Delivery is ambiguous both during send and while awaiting a response.
+        // Keep the attempt cause, but block loop recovery from replaying a request
+        // that may have created server state.
+        if self.websocket_sent
+            && self.config.request_policy.store != Some(false)
+            && failure.is_transport_failure()
+        {
+            return Err(local_error(ProviderFailureReason::ReplayUnsafe));
+        }
+        Ok(())
+    }
+}
+
 enum LiveBody {
     Http(agentkit_http::BodyStream),
     WebSocket(Box<websocket::Connection>),
@@ -1891,7 +1934,7 @@ impl LiveBody {
         match self {
             Self::Http(body) => next_body_chunk(body, timeout).await,
             Self::WebSocket(connection) => {
-                run_bounded_http(connection.recv(), timeout, None, "WebSocket receive").await
+                run_bounded_http(connection.recv(), timeout, None, "response stream idle").await
             }
         }
     }
@@ -1906,7 +1949,6 @@ struct LiveAttempt {
     closed: bool,
     progress: u64,
     progress_at: Instant,
-    connection_lost: bool,
 }
 
 impl LiveAttempt {
@@ -1924,7 +1966,6 @@ impl LiveAttempt {
             closed: false,
             progress: 0,
             progress_at: Instant::now(),
-            connection_lost: false,
         }
     }
 
@@ -2022,31 +2063,33 @@ async fn open_live_attempt(
             .into_iter()
             .flatten()
             .min();
-        let mut result = attempt_with_timeout(
+        let opened = attempt_with_timeout(
             send_live_attempt(context, cancellation),
             open_timeout,
             logical_deadline.as_ref(),
             cancellation,
         )
         .await;
-        if context.websocket_sent
-            && let Err(failure) = &mut result
-        {
-            // A timeout may have interrupted the send future after bytes left. With
-            // store:false a lost or partial delivery holds no server state, so a
-            // transport-level send failure is resent in full on a fresh socket.
-            failure.retryable = context.config.request_policy.store == Some(false)
-                && failure.error.provider_failure().is_some_and(|failure| {
-                    matches!(
-                        failure.reason,
-                        ProviderFailureReason::Transport
-                            | ProviderFailureReason::AttemptTimeout
-                            | ProviderFailureReason::IdleTimeout
-                    )
-                });
-        }
-        if let Err(failure) = &result {
-            context.tracker.note_failure(&failure.error);
+        // Optional inspection must not replace a known rejection and its
+        // Retry-After with an opening timeout.
+        let mut result = match opened {
+            Ok(attempt) => Ok(attempt),
+            Err(OpenFailure::Failed(failure)) => Err(failure),
+            Err(OpenFailure::Rejected {
+                status,
+                headers,
+                body,
+            }) => {
+                let remaining = open_timeout.map(|bound| bound.saturating_sub(opened_at.elapsed()));
+                Err(status_failure(context, status, headers, body, remaining, cancellation).await)
+            }
+        };
+        if let Err(failure) = &mut result {
+            context.note_failure(failure)?;
+            if context.websocket_sent {
+                // A timeout may interrupt the send after bytes have left the socket.
+                failure.retryable = failure.is_transport_failure();
+            }
         }
         match result {
             Ok(mut attempt) => {
@@ -2096,10 +2139,25 @@ async fn open_live_attempt(
     }
 }
 
+enum OpenFailure {
+    Failed(AttemptFailure),
+    Rejected {
+        status: StatusCode,
+        headers: Option<HeaderMap>,
+        body: agentkit_http::BodyStream,
+    },
+}
+
+impl From<AttemptFailure> for OpenFailure {
+    fn from(failure: AttemptFailure) -> Self {
+        Self::Failed(failure)
+    }
+}
+
 async fn send_live_attempt(
     context: &mut ResponsesRequestContext,
     cancellation: Option<&TurnCancellation>,
-) -> Result<LiveAttempt, AttemptFailure> {
+) -> Result<LiveAttempt, OpenFailure> {
     deadline_remaining(context.deadline.as_ref())
         .map_err(|error| nonretryable(http_loop_error(error)))?;
     // The transport-neutral request builder only stores the URL string. Reject
@@ -2198,64 +2256,12 @@ async fn send_live_attempt(
     .map_err(transport_failure)?;
 
     let status = response.status();
-    if status == StatusCode::UNAUTHORIZED {
-        return Err(AttemptFailure {
-            error: Box::new(provider_error(
-                ProviderFailureReason::HttpStatus,
-                ProviderClassification {
-                    http_status: Some(401),
-                    ..ProviderClassification::default()
-                },
-            )),
-            retryable: false,
-            headers: None,
-        });
-    }
     if !status.is_success() {
         let headers = retry_headers(response.headers());
-        let mut upstream = ProviderClassification {
-            http_status: Some(status.as_u16()),
-            ..ProviderClassification::default()
-        };
-        // Only inspect a bounded structured rejection body, never retain its text.
-        // Other status paths preserve their existing retry/authentication behavior.
-        if status == StatusCode::BAD_REQUEST {
-            let mut body = response.bytes_stream();
-            let mut bytes = Zeroizing::new(Vec::new());
-            let started = Instant::now();
-            loop {
-                let Some(remaining) = Duration::from_secs(2).checked_sub(started.elapsed()) else {
-                    break;
-                };
-                let chunk = cancellable(
-                    run_bounded_http(
-                        async { futures_util::StreamExt::next(&mut body).await.transpose() },
-                        Some(remaining),
-                        context.deadline.as_ref(),
-                        "context rejection body",
-                    ),
-                    cancellation,
-                )
-                .await
-                .map_err(nonretryable)?;
-                match chunk {
-                    Ok(Some(chunk)) if bytes.len().saturating_add(chunk.len()) <= 64 * 1024 => {
-                        bytes.extend_from_slice(&chunk);
-                    }
-                    Ok(None) => {
-                        if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
-                            upstream = retry::http_classification(&value, status.as_u16());
-                        }
-                        break;
-                    }
-                    _ => break,
-                }
-            }
-        }
-        return Err(AttemptFailure {
-            error: Box::new(provider_error(ProviderFailureReason::HttpStatus, upstream)),
-            retryable: retryable_response_status(status, context.config.profile),
+        return Err(OpenFailure::Rejected {
+            status,
             headers,
+            body: response.bytes_stream(),
         });
     }
     if response
@@ -2266,7 +2272,8 @@ async fn send_live_attempt(
     {
         return Err(nonretryable(LoopError::Provider(
             "OpenAI Responses response is not text/event-stream".into(),
-        )));
+        ))
+        .into());
     }
     if context.config.profile == OpenAIResponsesProfile::ChatGptPrivate
         && let Some(captured) = validated_turn_state_header(response.headers())?
@@ -2292,6 +2299,102 @@ async fn send_live_attempt(
     ))
 }
 
+async fn status_failure(
+    context: &mut ResponsesRequestContext,
+    status: StatusCode,
+    headers: Option<HeaderMap>,
+    mut body: agentkit_http::BodyStream,
+    remaining: Option<Duration>,
+    cancellation: Option<&TurnCancellation>,
+) -> AttemptFailure {
+    let config = &context.config;
+    let mut upstream = ProviderClassification {
+        http_status: Some(status.as_u16()),
+        ..ProviderClassification::default()
+    };
+    let mut retryable = retryable_response_status(status, config.profile);
+    // Inspect only bounded structured rejections. A 429 can signal permanent
+    // quota exhaustion; private 404 retries require a finite budget.
+    if config.unbounded() && status == StatusCode::NOT_FOUND {
+        retryable = false;
+    }
+    if status == StatusCode::BAD_REQUEST || (config.unbounded() && retryable) {
+        let read = async {
+            let mut bytes = Zeroizing::new(Vec::new());
+            while let Some(chunk) = futures_util::StreamExt::next(&mut body).await {
+                let Ok(chunk) = chunk else { return Ok(None) };
+                charge_wire_bytes(
+                    &mut context.wire_bytes,
+                    chunk.len(),
+                    config.limits.max_wire_bytes,
+                )?;
+                let total = bytes.len().saturating_add(chunk.len());
+                if total > config.limits.max_attempt_bytes {
+                    return Err(protocol_failure(
+                        "Responses rejection exceeds configured attempt byte limit",
+                    ));
+                }
+                if total > 64 * 1024 {
+                    return Ok(None);
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(serde_json::from_slice::<Value>(&bytes).ok())
+        };
+        let cap = Duration::from_secs(2);
+        let timeout = remaining.map_or(cap, |time| time.min(cap));
+        match attempt_with_timeout(read, Some(timeout), context.deadline.as_ref(), cancellation)
+            .await
+        {
+            Ok(Some(value)) => upstream = retry::http_classification(&value, status.as_u16()),
+            Ok(None) => {}
+            Err(failure) if failure.retryable => {} // Optional inspection timed out.
+            Err(failure) => return failure,
+        }
+        retryable &= transient_upstream(upstream);
+    }
+    AttemptFailure {
+        error: Box::new(provider_error(ProviderFailureReason::HttpStatus, upstream)),
+        retryable,
+        headers,
+    }
+}
+
+fn transient_upstream(upstream: ProviderClassification) -> bool {
+    use UpstreamErrorKind::*;
+    let kinds = [upstream.error_type, upstream.code];
+    if kinds.iter().any(|kind| {
+        matches!(
+            kind,
+            AuthenticationError
+                | InvalidApiKey
+                | InvalidAuthentication
+                | Unauthorized
+                | InvalidRequestError
+                | PermissionDenied
+                | InsufficientQuota
+                | ContentPolicyViolation
+                | ContextLengthExceeded
+        )
+    }) {
+        return false;
+    }
+    if let Some(status) = upstream.http_status {
+        return matches!(status, 408 | 425 | 429 | 500 | 502 | 503 | 504 | 529);
+    }
+    kinds.iter().any(|kind| {
+        matches!(
+            kind,
+            ServiceUnavailableError
+                | ServerIsOverloaded
+                | ServerError
+                | RateLimitError
+                | RateLimitExceeded
+                | TemporarilyUnavailable
+        )
+    })
+}
+
 fn retryable_response_status(status: StatusCode, profile: OpenAIResponsesProfile) -> bool {
     is_retryable_status(status)
         || (profile == OpenAIResponsesProfile::ChatGptPrivate
@@ -2306,19 +2409,20 @@ fn attempt_timeout_failure(_timeout: Duration) -> AttemptFailure {
     }
 }
 
-async fn attempt_with_timeout<F, T>(
+async fn attempt_with_timeout<F, T, E>(
     future: F,
     timeout: Option<Duration>,
     deadline: Option<&LogicalDeadline>,
     cancellation: Option<&TurnCancellation>,
-) -> Result<T, AttemptFailure>
+) -> Result<T, E>
 where
-    F: Future<Output = Result<T, AttemptFailure>>,
+    E: From<AttemptFailure>,
+    F: Future<Output = Result<T, E>>,
 {
     let timed = async {
         let remaining = match deadline_remaining(deadline) {
             Ok(value) => value,
-            Err(error) => return Err(nonretryable(http_loop_error(error))),
+            Err(error) => return Err(nonretryable(http_loop_error(error)).into()),
         };
         let timeout = match (timeout, remaining) {
             (Some(operation), Some(remaining)) => operation.min(remaining),
@@ -2340,9 +2444,10 @@ where
                 Err(nonretryable(http_loop_error(HttpError::Timeout {
                     operation: "logical request retry budget",
                     timeout: deadline.expect("budget timeout has deadline").budget,
-                })))
+                }))
+                .into())
             }
-            Either::Left((_, _)) => Err(attempt_timeout_failure(timeout)),
+            Either::Left((_, _)) => Err(attempt_timeout_failure(timeout).into()),
         }
     };
     match cancellable(timed, cancellation).await {
@@ -2351,7 +2456,8 @@ where
             error: Box::new(error),
             retryable: false,
             headers: None,
-        }),
+        }
+        .into()),
     }
 }
 
@@ -2736,10 +2842,10 @@ impl ResponsesState {
             let sequence = sequence.as_u64().ok_or_else(|| {
                 protocol_failure("Responses SSE sequence is not an unsigned integer")
             })?;
-            let expected = self
+            if self
                 .sequence
-                .map_or(sequence, |last| last.saturating_add(1));
-            if sequence != expected {
+                .is_some_and(|last| last.checked_add(1) != Some(sequence))
+            {
                 return Err(protocol_failure(
                     "Responses SSE sequence is duplicate or out of order",
                 ));
@@ -3553,11 +3659,8 @@ impl ResponsesState {
     }
 
     fn validate_finished(&self) -> Result<(), AttemptFailure> {
-        if !self.created {
-            return Err(protocol_failure(
-                "Responses SSE closed before response.created",
-            ));
-        }
+        // EOF without any event (including a comments-only SSE stream) is
+        // as much a disconnect as EOF midway through a response.
         if !self.terminal {
             return Err(AttemptFailure {
                 error: Box::new(LoopError::Provider(
@@ -3864,6 +3967,15 @@ fn stable_idempotency_key(session: &str, turn: &str, body: &[u8]) -> String {
 
 fn transport_failure(error: HttpError) -> AttemptFailure {
     let retryable = error.is_retryable_transport();
+    // Protocol rejections must stay terminal under loop transport recovery.
+    if !retryable
+        && matches!(
+            error,
+            HttpError::Other(_) | HttpError::Body(_) | HttpError::Request(_)
+        )
+    {
+        return nonretryable(local_error(ProviderFailureReason::Protocol));
+    }
     AttemptFailure {
         error: Box::new(http_loop_error(error)),
         retryable,
@@ -5803,6 +5915,7 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
                 .start_session(SessionConfig::new("session"))
                 .await
                 .unwrap();
+            let started = Instant::now();
             let mut turn = session.begin_turn(request(), None).await.unwrap();
             let events = tokio::time::timeout(Duration::from_secs(3), async {
                 let mut events = Vec::new();
@@ -5820,8 +5933,10 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
             );
             let sent = client.sent.lock().unwrap();
             assert_eq!(sent.len(), 2, "{delay:?}");
+            // The bound starts inside begin_turn, before the client sees the request.
+            let elapsed = sent[1] - started;
+            assert!(elapsed >= FIRST, "{delay:?}: {elapsed:?}");
             let first_attempt = sent[1] - sent[0];
-            assert!(first_attempt >= FIRST, "{delay:?}: {first_attempt:?}");
             // Waiting for headers counts against the same bound; without that the
             // delayed attempt would last at least FIRST + DELAY.
             assert!(

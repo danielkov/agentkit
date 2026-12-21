@@ -738,7 +738,11 @@ fn timeout_and_transport_source_classification_is_typed_and_sanitized() {
             ProviderFailureReason::AttemptTimeout,
         ),
         (
-            HttpError::Other("SECRET-TRANSPORT-BODY".into()),
+            HttpError::Other("SECRET-PROTOCOL-ERROR".into()),
+            ProviderFailureReason::Protocol,
+        ),
+        (
+            HttpError::Body("SECRET-TRANSPORT-BODY".into()),
             ProviderFailureReason::Transport,
         ),
     ] {
@@ -966,5 +970,188 @@ data: {"type":"response.failed","sequence_number":2,"response":{"error":{"code":
                 .any(|event| matches!(event, ProviderRetryEvent::Scheduled(_)))
         );
         assert!(!format!("{error:?} {error}").contains("SECRET-PROMPT"));
+    }
+}
+
+#[tokio::test]
+async fn unbounded_sse_recovers_empty_partial_and_accepted_disconnects() {
+    let created = SUCCESS
+        .split_once("event: response.output_item.added")
+        .unwrap()
+        .0;
+    let visible = SUCCESS
+        .split_once("event: response.output_text.done")
+        .unwrap()
+        .0;
+    let resilience = ResilienceConfig {
+        initial_backoff: Duration::ZERO,
+        max_backoff: Duration::ZERO,
+        ..ResilienceConfig::unbounded()
+    };
+    let (mut session, _, client) = observed(
+        OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(resilience),
+        [
+            "",
+            ": heartbeat\n\n",
+            "data: {",
+            created,
+            OVERLOADED,
+            visible,
+            SUCCESS,
+        ]
+        .into_iter()
+        .map(|body| wire(StatusCode::OK, body))
+        .collect(),
+    )
+    .await;
+    session.session = SessionConfig::new("session").with_response_attempt_supersession();
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    assert!(turn.context.deadline.is_none());
+    superseded(&mut turn).await;
+    assert_eq!(client.requests.lock().unwrap().len(), 6);
+    assert_eq!(finish(&mut turn).await.unwrap(), 1);
+    assert_eq!(client.requests.lock().unwrap().len(), 7);
+}
+
+#[tokio::test]
+async fn unbounded_policy_stops_on_permanent_or_unclassified_rejections() {
+    for (status, body) in [
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"code":"insufficient_quota"}}"#,
+        ),
+        (StatusCode::NOT_FOUND, ""),
+        (
+            StatusCode::OK,
+            "data: {\"type\":\"error\",\"error\":{\"code\":\"unknown_error\"}}\n\n",
+        ),
+        (
+            StatusCode::OK,
+            "data: {\"type\":\"error\",\"status\":429,\"error\":{\"code\":\"insufficient_quota\"}}\n\n",
+        ),
+    ] {
+        let (mut session, _, client) = observed(
+            OpenAIResponsesConfig::chatgpt_private("gpt-test", "secret")
+                .with_resilience(ResilienceConfig::unbounded()),
+            vec![wire(status, body)],
+        )
+        .await;
+        let error = match session.begin_turn(request(), None).await {
+            Ok(mut turn) => finish(&mut turn).await.unwrap_err(),
+            Err(error) => error,
+        };
+        assert!(matches!(
+            error.provider_failure().unwrap().reason,
+            ProviderFailureReason::HttpStatus | ProviderFailureReason::ResponseFailed
+        ));
+        assert_eq!(client.requests.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn unbounded_backoff_with_extreme_timeouts_remains_cancellable() {
+    let mut overloaded = wire(StatusCode::SERVICE_UNAVAILABLE, "");
+    overloaded
+        .headers
+        .insert("retry-after", HeaderValue::from_static("86400"));
+    let resilience = ResilienceConfig {
+        initial_backoff: Duration::ZERO,
+        max_backoff: Duration::ZERO,
+        attempt_timeout: Some(Duration::MAX),
+        stream_idle_timeout: Some(Duration::MAX),
+        ..ResilienceConfig::unbounded()
+    };
+    let (mut session, events, client) = observed(
+        OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(resilience),
+        vec![wire(StatusCode::OK, ""), overloaded],
+    )
+    .await;
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    let controller = CancellationController::new();
+    let cancellation = TurnCancellation::new(controller.handle());
+    let next = turn.next_event(Some(cancellation));
+    futures_util::pin_mut!(next);
+    assert!(futures_util::poll!(next.as_mut()).is_pending());
+    assert_eq!(client.requests.lock().unwrap().len(), 2);
+    controller.interrupt();
+    assert!(matches!(next.await, Err(LoopError::Cancelled)));
+    let events = events.lock().unwrap();
+    let Some(ProviderRetryEvent::Stopped(failure)) = events.last() else {
+        panic!("missing stop");
+    };
+    assert_eq!(failure.accounting.completed_backoff, Duration::ZERO);
+    assert_eq!(failure.accounting.attempts, 2);
+}
+
+#[tokio::test]
+async fn stalled_rejection_keeps_retry_after_when_opening_deadline_expires() {
+    struct Stalled;
+    #[async_trait]
+    impl HttpClient for Stalled {
+        async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+            let mut headers = HeaderMap::new();
+            headers.insert("retry-after", HeaderValue::from_static("172800"));
+            Ok(HttpResponse::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                headers,
+                request.url,
+                Box::pin(stream::pending()),
+            ))
+        }
+    }
+    let config =
+        OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(ResilienceConfig {
+            attempt_timeout: Some(Duration::from_millis(20)),
+            ..ResilienceConfig::unbounded()
+        });
+    let mut session =
+        OpenAIResponsesAdapter::with_client(config, Http::from_arc(Arc::new(Stalled)))
+            .start_session(SessionConfig::new("session"))
+            .await
+            .unwrap();
+    let controller = CancellationController::new();
+    let cancellation = TurnCancellation::new(controller.handle());
+    session.set_retry_observer(Some(Arc::new(move |event| {
+        if let ProviderRetryEvent::Scheduled(progress) = event {
+            assert_eq!(progress.accounting.attempts, 1);
+            assert_eq!(progress.upstream.http_status, Some(429));
+            assert_eq!(progress.next_delay, Duration::from_secs(172800));
+            controller.interrupt();
+        }
+    })));
+    let result = tokio::time::timeout(
+        Duration::from_secs(1),
+        session.begin_turn(request(), Some(cancellation)),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(LoopError::Cancelled)));
+}
+
+#[tokio::test]
+async fn rejection_chunks_count_toward_attempt_and_wire_limits_even_above_inspection_cap() {
+    let body: &'static str = std::str::from_utf8(&[b'x'; 65537]).unwrap();
+    for (size, attempt, wire_limit, sends) in [
+        (8000, 4096, 12288, 1),
+        (8000, 8192, 12288, 2),
+        (65537, 70000, 90000, 2),
+    ] {
+        let mut config =
+            OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(ResilienceConfig {
+                initial_backoff: Duration::ZERO,
+                max_backoff: Duration::ZERO,
+                ..ResilienceConfig::unbounded()
+            });
+        config.limits.max_text_bytes = attempt;
+        config.limits.max_attempt_bytes = attempt;
+        config.limits.max_wire_bytes = wire_limit;
+        let response = wire(StatusCode::TOO_MANY_REQUESTS, &body[..size]);
+        let (mut session, _, client) = observed(config, vec![response; sends]).await;
+        let error = session.begin_turn(request(), None).await.err().unwrap();
+        assert_eq!(
+            error.provider_failure().unwrap().reason,
+            ProviderFailureReason::Protocol
+        );
+        assert_eq!(client.requests.lock().unwrap().len(), sends);
     }
 }

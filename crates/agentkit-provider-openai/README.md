@@ -63,9 +63,14 @@ retry, the adapter emits `ModelTurnEvent::ResponseAttemptSuperseded` after the
 failed attempt's events and before replacement output; the loop forwards it as
 `AgentEvent::ResponseAttemptSuperseded`. Consumers must discard every delta, tool
 call, usage update, and reconstruction state from that preceding attempt.
-Cancellation, the logical retry deadline, stream-idle timeout, absolute
-per-attempt deadline (including stream reads), auth/refresh, and backoff remain
-bounded. Responses default to a 32 MiB serialized request limit, 16 MiB per
+
+`ResilienceConfig::unbounded()` removes the logical Responses deadline while
+retaining cancellation, per-attempt and idle timeouts, and any configured retry
+count limit. It retries disconnects (including EOF before `response.created`)
+and recognized transient failures. Unknown statusless errors, permanent quota
+rejections, and HTTP 404 stop the request under this policy.
+
+Responses default to a 32 MiB serialized request limit, 16 MiB per
 attempt, and 64 MiB aggregate wire limit across retries. Requests and responses
 also default to at most 100,000 collection items/indexes and 8 MiB per text,
 reasoning, ciphertext, or media field. SSE and normalized event traffic is bounded
@@ -117,22 +122,22 @@ force a new connection; a 401 can refresh once only if the binding is unchanged.
 
 WebSocket retries are intentionally more conservative than HTTP retries:
 
-- Handshake status failures use the existing bounded retry policy and observer.
+- Handshake status failures use the configured retry policy and observer.
 - A wrapped HTTP error before `response.created` (and before visible output)
   may reconnect and retry only on a fresh socket. On reused sockets, errors lack
-  reliable request correlation and may belong to a previous turn, so generic
-  errors never trigger automatic replay or authentication refresh. The narrowly
+  reliable request correlation and may belong to a previous turn, so they
+  cannot trigger authentication refresh. The narrowly
   scoped missing-continuation recovery is described below.
-- A send failure, socket close, receive failure, stall, or timeout after sending
+- A send failure, disconnect, stall, or timeout after sending
   reconnects and resends the full request (no `previous_response_id`) within the
   retry budget, when the request policy sends `store: false`. The server keeps no
   response state for such a request, so a lost or unfinished delivery cannot
   create a duplicate stored response or corrupt a continuation. With any other
   `store` setting these failures are not replayed.
-- A transient `response.failed` with an explicit ID matching the active response
-  also retries on a fresh socket with the full request when `store: false`.
-  Lifecycle and sequence validation must succeed; missing or mismatched IDs,
-  permanent failures, and uncorrelated wrapped errors do not authorize this replay.
+- Transient `response.failed` and wrapped errors can also retry on a fresh
+  socket with the full request when `store: false`, even without a response ID.
+  Lifecycle and sequence validation must succeed. Mismatched IDs, malformed
+  frames, policy violations and permanent failures do not authorize replay.
 - After visible output, these resends happen only when the consumer opts into
   response-attempt supersession, exactly as for HTTP: the adapter emits
   `ModelTurnEvent::ResponseAttemptSuperseded` before the replacement attempt.

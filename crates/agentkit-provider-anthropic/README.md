@@ -57,6 +57,10 @@ custom refresh-capable `AuthenticationProvider`.
 Resilience is opt-in: `resilience` is an `Option<ResilienceConfig>` that
 defaults to `None`. Calling `.with_resilience(...)` enables retries and
 timeouts; leaving it as `None` preserves the existing single-attempt behavior.
+After output has been delivered, transient stream failures can only be retried
+when the session enables `with_response_attempt_supersession()`. On receiving
+`ResponseAttemptSuperseded`, discard the preceding attempt’s partial output
+and usage before processing replacement events.
 
 ## Token usage
 

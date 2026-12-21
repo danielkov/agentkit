@@ -27,11 +27,50 @@ pub(crate) struct SseEvent {
 pub(crate) struct SseDecoder {
     /// Bytes not yet parsed into a complete record.
     buffer: String,
+    utf8_tail: Vec<u8>,
 }
 
 impl SseDecoder {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// A transport chunk may end inside a Unicode scalar. Retain only its
+    /// incomplete suffix; malformed bytes are a permanent protocol error.
+    pub(crate) fn feed_bytes(
+        &mut self,
+        chunk: &[u8],
+    ) -> Result<Vec<SseEvent>, std::str::Utf8Error> {
+        let mut joined;
+        let bytes = if self.utf8_tail.is_empty() {
+            chunk
+        } else {
+            joined = std::mem::take(&mut self.utf8_tail);
+            joined.extend_from_slice(chunk);
+            &joined
+        };
+        match std::str::from_utf8(bytes) {
+            Ok(text) => Ok(self.feed(text)),
+            Err(error) => {
+                let (valid, suffix) = bytes.split_at(error.valid_up_to());
+                let events = self.feed(std::str::from_utf8(valid)?);
+                if error.error_len().is_none() {
+                    self.utf8_tail.extend_from_slice(suffix);
+                } else if !events
+                    .iter()
+                    .any(|event| matches!(event.name.as_str(), "message_stop" | "error"))
+                {
+                    // Only ignore malformed bytes after a complete terminal frame.
+                    // Replacement characters could silently change tool arguments.
+                    return Err(error);
+                }
+                Ok(events)
+            }
+        }
+    }
+
+    pub(crate) fn has_incomplete_utf8(&self) -> bool {
+        !self.utf8_tail.is_empty()
     }
 
     /// Pushes `chunk` onto the decoder's buffer and extracts any records that
@@ -94,6 +133,23 @@ fn parse_record(record: &str) -> Option<SseEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserves_terminal_record_before_invalid_utf8() {
+        let mut decoder = SseDecoder::new();
+        let events = decoder
+            .feed_bytes(b"event: message_stop\ndata: {}\n\n\xff")
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].name, "message_stop");
+    }
+
+    #[test]
+    fn rejects_invalid_tool_arguments_before_terminal_record() {
+        let mut decoder = SseDecoder::new();
+        let bytes = b"data: {\"arguments\":\"bad\xff\"}\n\nevent: message_stop\ndata: {}\n\n";
+        assert!(decoder.feed_bytes(bytes).is_err());
+    }
 
     #[test]
     fn decodes_single_record() {

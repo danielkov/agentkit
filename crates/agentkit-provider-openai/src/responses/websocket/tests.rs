@@ -2284,6 +2284,38 @@ async fn non_progress_traffic_stalls_attempt_and_retries_full_request_on_fresh_s
 }
 
 #[tokio::test]
+async fn ambiguous_delivery_without_store_false_blocks_loop_recovery() {
+    for (store, cause) in [
+        (Some(true), ProviderFailureReason::Transport),
+        (None, ProviderFailureReason::IdleTimeout),
+    ] {
+        let (endpoint, peer) = server(move |listener| {
+            let mut ws = socket(&listener);
+            receive(&mut ws);
+            if cause == ProviderFailureReason::IdleTimeout {
+                keepalive_until_closed(&mut ws);
+            }
+            drop(ws);
+            no_connection_within(&listener, Duration::from_millis(300));
+        });
+        let mut cfg = stall_config(&endpoint);
+        cfg.request_policy.store = store;
+        let adapter = OpenAIResponsesAdapter::new(cfg).unwrap();
+        let mut session = adapter
+            .start_session(SessionConfig::new("session"))
+            .await
+            .unwrap();
+        let mut turn = session.begin_turn(request(), None).await.unwrap();
+        let error = drain(&mut turn).await.unwrap_err();
+        let failure = error.provider_failure().unwrap();
+        assert_eq!(failure.reason, ProviderFailureReason::ReplayUnsafe);
+        assert_eq!(failure.accounting.attempts, 1);
+        assert_eq!(failure.last_attempt_reason, Some(cause));
+        peer.join().unwrap();
+    }
+}
+
+#[tokio::test]
 async fn silent_socket_after_send_is_retried_on_fresh_socket() {
     let (endpoint, peer) = server(|listener| {
         let mut first = socket(&listener);
@@ -2452,4 +2484,100 @@ async fn websocket_context_length_rejection_is_typed_and_payload_free() {
         drop(session);
         peer.join().unwrap();
     }
+}
+
+#[tokio::test]
+async fn unbounded_websocket_recovers_disconnects_and_idle_on_fresh_sockets() {
+    let (endpoint, peer) = server(move |listener| {
+        let mut first = socket(&listener);
+        let original = receive(&mut first);
+        first.close(None).unwrap();
+        let mut second = socket(&listener);
+        assert_eq!(receive(&mut second), original);
+        created(&mut second);
+        drop(second);
+        let mut stalled = socket(&listener);
+        assert_eq!(receive(&mut stalled), original);
+        for line in SUCCESS
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .take(4)
+        {
+            stalled.send(Message::Text(line.into())).unwrap();
+        }
+        let mut replacement = socket(&listener);
+        assert_eq!(receive(&mut replacement), original);
+        success(&mut replacement);
+    });
+    let cfg =
+        config(&endpoint, OpenAIResponsesTransport::WebSocket).with_resilience(ResilienceConfig {
+            stream_idle_timeout: Some(STALL),
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+            ..ResilienceConfig::unbounded()
+        });
+    let mut session = OpenAIResponsesAdapter::new(cfg)
+        .unwrap()
+        .start_session(SessionConfig::new("session").with_response_attempt_supersession())
+        .await
+        .unwrap();
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    let events = drain(&mut turn).await.unwrap();
+    finished(&events);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, ModelTurnEvent::ResponseAttemptSuperseded))
+            .count(),
+        1
+    );
+    assert_eq!(turn.context.tracker.snapshot().attempts, 4);
+    peer.join().unwrap();
+}
+
+#[tokio::test]
+async fn unbounded_websocket_does_not_replay_invalid_frames() {
+    let (endpoint, peer) = server(move |listener| {
+        let mut ws = socket(&listener);
+        receive(&mut ws);
+        ws.send(Message::Binary(vec![1].into())).unwrap();
+        no_connection_within(&listener, Duration::from_millis(50));
+    });
+    let cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket)
+        .with_resilience(ResilienceConfig::unbounded());
+    let mut session = OpenAIResponsesAdapter::new(cfg)
+        .unwrap()
+        .start_session(SessionConfig::new("session"))
+        .await
+        .unwrap();
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    assert!(drain(&mut turn).await.is_err());
+    assert_eq!(turn.context.tracker.snapshot().attempts, 1);
+    peer.join().unwrap();
+}
+
+#[tokio::test]
+async fn rejecting_close_is_terminal_even_with_store_false() {
+    let (endpoint, peer) = server(|listener| {
+        let mut ws = socket(&listener);
+        receive(&mut ws);
+        ws.close(Some(tungstenite::protocol::CloseFrame {
+            code: CloseCode::Policy,
+            reason: "rejected".into(),
+        }))
+        .unwrap();
+    });
+    let mut cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket);
+    cfg.request_policy.store = Some(false);
+    let mut session = OpenAIResponsesAdapter::new(cfg)
+        .unwrap()
+        .start_session(SessionConfig::new("session"))
+        .await
+        .unwrap();
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    let error = drain(&mut turn).await.unwrap_err();
+    let failure = error.provider_failure().unwrap();
+    assert_eq!(failure.reason, ProviderFailureReason::Protocol);
+    assert_eq!(failure.accounting.attempts, 1);
+    peer.join().unwrap();
 }

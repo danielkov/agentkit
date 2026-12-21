@@ -144,10 +144,131 @@ impl<F: Fn(ProviderRetryEvent) + Send + Sync> RetryObserver for F {
     }
 }
 
+/// Optional fallback for transient failures that escape adapter-level retries.
+#[derive(Clone, Copy, Debug)]
+pub struct InferenceRecoveryPolicy {
+    delay: Duration,
+}
+
+impl InferenceRecoveryPolicy {
+    /// Retry without an attempt limit, backing off from 250 ms to 30 seconds.
+    /// Longer provider retry delays take precedence over local backoff.
+    /// Cancellation, adapter stop decisions and context recovery deadlines still apply.
+    pub fn unbounded() -> Self {
+        Self {
+            delay: Duration::from_millis(250),
+        }
+    }
+
+    pub(super) async fn wait(
+        &mut self,
+        retry_after: Option<Duration>,
+        recovery: Option<super::ContextRecoveryInfo>,
+        cancellation: Option<super::TurnCancellation>,
+    ) -> Result<bool, super::LoopError> {
+        let mut delay = self.delay.max(retry_after.unwrap_or_default());
+        self.delay = (self.delay * 2).min(Duration::from_secs(30));
+        super::cancellable_recovery(
+            async {
+                // A server hint may exceed the timer's representable deadline.
+                while !delay.is_zero() {
+                    let segment = delay.min(Duration::from_secs(86_400));
+                    futures_timer::Delay::new(segment).await;
+                    delay -= segment;
+                }
+                Ok(true)
+            },
+            recovery,
+            cancellation,
+        )
+        .await
+    }
+}
+
+pub(super) fn transient(error: &super::LoopError) -> bool {
+    use ProviderFailureReason as Reason;
+    use UpstreamErrorKind as Kind;
+    let Some(failure) = error.provider_failure() else {
+        return false;
+    };
+    let upstream = failure.upstream;
+    if ![upstream.code, upstream.error_type]
+        .into_iter()
+        .all(|kind| {
+            matches!(
+                kind,
+                Kind::Unknown
+                    | Kind::ServiceUnavailableError
+                    | Kind::ServerIsOverloaded
+                    | Kind::ServerError
+                    | Kind::RateLimitError
+                    | Kind::RateLimitExceeded
+                    | Kind::TemporarilyUnavailable
+            )
+        })
+    {
+        return false;
+    }
+    let transient_status = matches!(
+        upstream.http_status,
+        Some(408 | 425 | 429 | 500 | 502 | 503 | 504 | 529)
+    );
+    if upstream.http_status.is_some_and(|status| status >= 400) && !transient_status {
+        return false;
+    }
+    // Never unwrap an adapter's terminal decision into a retryable last attempt.
+    let retryable = |reason| match reason {
+        Reason::Transport | Reason::AttemptTimeout | Reason::IdleTimeout => true,
+        Reason::HttpStatus => transient_status,
+        _ => false,
+    };
+    retryable(failure.reason) && failure.last_attempt_reason.is_none_or(retryable)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::AgentEvent;
+
+    #[test]
+    fn terminal_decisions_and_unclassified_errors_never_trigger_fallback() {
+        use crate::LoopError;
+        use ProviderFailureReason as Reason;
+        let mut failure = ProviderFailure {
+            route: ProviderRoute::Unknown,
+            reason: Reason::HttpStatus,
+            last_attempt_reason: Some(Reason::Transport),
+            upstream: ProviderClassification::default(),
+            accounting: RetryAccounting::default(),
+        };
+        assert!(!transient(&LoopError::ProviderFailure(Box::new(failure))));
+        failure.upstream.http_status = Some(401);
+        assert!(!transient(&LoopError::ProviderFailure(Box::new(failure))));
+        failure.upstream.http_status = Some(429);
+        failure.upstream.code = UpstreamErrorKind::InsufficientQuota;
+        assert!(!transient(&LoopError::ProviderFailure(Box::new(failure))));
+        failure.upstream.code = UpstreamErrorKind::Unknown;
+        for reason in [
+            Reason::Authentication,
+            Reason::Protocol,
+            Reason::InvalidRequest,
+            Reason::ResponseFailed,
+            Reason::RetryBudget,
+            Reason::RetryDisabled,
+            Reason::RetryExhausted,
+            Reason::ReplayUnsafe,
+            Reason::Cancelled,
+        ] {
+            failure.reason = reason;
+            assert!(!transient(&LoopError::ProviderFailure(Box::new(failure))));
+        }
+        failure.reason = Reason::Transport;
+        failure.last_attempt_reason = Some(Reason::ReplayUnsafe);
+        assert!(!transient(&LoopError::ProviderFailure(Box::new(failure))));
+        assert!(!transient(&LoopError::Provider(
+            "model turn ended without a Finished event".into()
+        )));
+    }
 
     #[test]
     fn context_length_kind_uses_stable_wire_name() {

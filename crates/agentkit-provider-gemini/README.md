@@ -9,7 +9,7 @@ Google Gemini API (`generateContent` / `streamGenerateContent`) `ModelAdapter` i
 - **Thinking & thought signatures** — supports both Gemini 2.5 (`ThinkingConfig::Budget`) and Gemini 3+ (`ThinkingConfig::Level`) while losslessly round-tripping `thoughtSignature` across multi-turn tool calls.
 - **Native function calling & server tools** — passes tool schemas via `parametersJsonSchema`, supports `toolConfig.functionCallingConfig`, and exposes built-in `GoogleSearch`, `CodeExecution`, and `UrlContext` tools.
 - **Structured outputs & multimodal I/O** — supports `responseJsonSchema` plus inline/URI images, audio, video, and documents.
-- **Full resilience & observability parity** — shared `agentkit-http` authentication (`x-goog-api-key`, OAuth2/ADC bearer tokens, reactive 401 refresh), `ResilienceConfig` retries honoring `Retry-After` and `google.rpc.RetryInfo`, pre-visible-output SSE stream replay, typed `RetryObserver` events (`ProviderRoute::Gemini`), and typed `UpstreamErrorKind::ContextLengthExceeded` recovery.
+- **Full resilience & observability parity** — shared `agentkit-http` authentication (`x-goog-api-key`, OAuth2/ADC bearer tokens, reactive 401 refresh), `ResilienceConfig` retries honoring `Retry-After` and `google.rpc.RetryInfo`, SSE replay before output or after partial output when the consumer opts in with `SessionConfig::with_response_attempt_supersession` (a `ResponseAttemptSuperseded` event discards the earlier attempt), typed `RetryObserver` events (`ProviderRoute::Gemini`), and typed `UpstreamErrorKind::ContextLengthExceeded` recovery.
 
 ## Quick start
 
