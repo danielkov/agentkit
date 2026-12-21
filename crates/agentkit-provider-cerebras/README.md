@@ -65,6 +65,12 @@ Resilience is opt-in and shared across those APIs too. `resilience` is an
 `.with_resilience(...)` enables retries and timeouts; leaving it as `None`
 preserves the existing single-attempt behavior.
 
+For chat streams, retries after visible output require a session configured
+with `with_response_attempt_supersession()`. On `ResponseAttemptSuperseded`,
+discard the previous attempt's partial output and usage. With
+`ResilienceConfig::unbounded()`, transient failures can retry until cancellation.
+Unsafe file and batch operations still do not retry transient failures.
+
 ## Metadata keys
 
 Cerebras-specific metadata rides on `Usage.metadata` under the `cerebras.`

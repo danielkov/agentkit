@@ -49,7 +49,7 @@ use agentkit_http::{
 };
 use agentkit_loop::{
     LoopError, ModelAdapter, ModelSession, ModelTurn, ModelTurnEvent, ProviderFailureReason,
-    RetryObserver, SessionConfig, TurnRequest,
+    RetryObserver, SessionConfig, TurnRequest, UpstreamErrorKind,
 };
 use async_trait::async_trait;
 use futures_util::future::{BoxFuture, Either, select};
@@ -126,7 +126,7 @@ pub struct GeminiSession {
     authentication: Authentication,
     resilience: Option<ResilienceConfig>,
     retry_observer: Option<Arc<dyn RetryObserver>>,
-    _session_config: SessionConfig,
+    can_supersede: bool,
 }
 
 /// A turn in progress against the Gemini API.
@@ -155,6 +155,7 @@ struct StreamingState {
     pending: VecDeque<ModelTurnEvent>,
     eof: bool,
     visible_output: bool,
+    can_supersede: bool,
     idle_timeout: Option<Duration>,
     deadline: Option<LogicalDeadline>,
     integrity: TruncatedStreamDetector,
@@ -182,6 +183,12 @@ struct ReplayRequest {
 }
 
 impl ReplayRequest {
+    fn attempt_timeout(&self) -> Option<Duration> {
+        self.resilience
+            .as_ref()
+            .and_then(|config| config.attempt_timeout)
+    }
+
     async fn authentication_attempt(&self) -> Result<AuthenticationAttempt, LoopError> {
         let existing = self
             .authentication_attempt
@@ -193,7 +200,7 @@ impl ReplayRequest {
         }
         let attempt = run_bounded(
             self.authentication.authenticate(None),
-            None,
+            self.attempt_timeout(),
             self.deadline.as_ref(),
             "authentication",
         )
@@ -210,7 +217,7 @@ impl ReplayRequest {
     async fn reauthenticate(&self, previous: AuthenticationAttempt) -> Result<(), LoopError> {
         let next = run_bounded(
             self.authentication.authenticate(Some(&previous)),
-            None,
+            self.attempt_timeout(),
             self.deadline.as_ref(),
             "reauthentication",
         )
@@ -253,7 +260,12 @@ impl ReplayRequest {
             .as_ref()
             .expect("reserved retry requires resilience");
         if let Some(hint) = headers.and_then(retry_hint).or(body_hint) {
-            return hint.min(resilience.retry_budget);
+            let cap = if resilience.is_unbounded() {
+                Duration::from_secs(24 * 60 * 60)
+            } else {
+                resilience.retry_budget
+            };
+            return hint.min(cap);
         }
         resilience.retry_delay(retry_number, None)
     }
@@ -290,10 +302,7 @@ impl ReplayRequest {
         if let Ok(mut tracker) = self.tracker.lock() {
             tracker.accounting.attempts += 1;
         }
-        let timeout = self
-            .resilience
-            .as_ref()
-            .and_then(|config| config.attempt_timeout);
+        let timeout = self.attempt_timeout();
         run_bounded(
             self.client.execute(request),
             timeout,
@@ -355,17 +364,21 @@ impl ReplayRequest {
     }
 
     async fn read_response_text(&self, response: HttpResponse) -> Result<String, HttpError> {
-        let timeout = self
+        let timeout = self.attempt_timeout();
+        let idle = self
             .resilience
             .as_ref()
-            .and_then(|config| config.attempt_timeout);
+            .and_then(|config| config.stream_idle_timeout);
         let max_attempt = self.config.limits.max_attempt_bytes;
         let max_wire = self.config.limits.max_wire_bytes;
         let wire_bytes = self.wire_bytes.clone();
         let read_all = async {
+            let mut integrity = TruncatedStreamDetector::from_headers(response.headers());
             let mut body = response.bytes_stream();
             let mut bytes = Vec::new();
-            while let Some(chunk) = next_body_chunk_bounded(&mut body, None, None).await? {
+            while let Some(chunk) =
+                next_body_chunk_bounded(&mut body, idle, self.deadline.as_ref()).await?
+            {
                 let next_attempt = bytes.len().saturating_add(chunk.len());
                 let prev_wire = wire_bytes.fetch_add(chunk.len(), Ordering::SeqCst);
                 if next_attempt > max_attempt || prev_wire.saturating_add(chunk.len()) > max_wire {
@@ -373,10 +386,18 @@ impl ReplayRequest {
                         "Gemini response exceeded configured byte limit".into(),
                     ));
                 }
+                integrity.observe(&chunk);
                 bytes.extend_from_slice(&chunk);
             }
-            String::from_utf8(bytes)
-                .map_err(|e| HttpError::Other(format!("invalid UTF-8 in Gemini response: {e}")))
+            integrity.finish()?;
+            String::from_utf8(bytes).map_err(|error| {
+                let utf8 = error.utf8_error();
+                if utf8.error_len().is_none() {
+                    HttpError::body(utf8)
+                } else {
+                    HttpError::Other(format!("invalid UTF-8 in Gemini response: {utf8}"))
+                }
+            })
         };
         run_bounded(
             read_all,
@@ -487,8 +508,22 @@ impl ReplayRequest {
                         let classification = classify_http_body(body.as_deref(), status.as_u16());
                         let attempt_err =
                             provider_error(ProviderFailureReason::HttpStatus, classification);
+                        let body_hint = body.as_deref().and_then(gemini_retry_hint);
+                        // A quota violation may be a temporary rate limit when
+                        // Google includes a retry delay alongside QuotaFailure.
+                        let permanent = match classification.code {
+                            UpstreamErrorKind::InsufficientQuota => {
+                                body_hint.is_none() && retry_hint(&headers).is_none()
+                            }
+                            UpstreamErrorKind::InvalidRequestError
+                            | UpstreamErrorKind::PermissionDenied
+                            | UpstreamErrorKind::Unauthorized => true,
+                            _ => false,
+                        };
+                        if permanent {
+                            return Err(attempt_err);
+                        }
                         if let Some(retry_number) = self.reserve_retry() {
-                            let body_hint = body.as_deref().and_then(gemini_retry_hint);
                             let delay = self.retry_delay(retry_number, Some(&headers), body_hint);
                             self.wait_for_retry_delay(&attempt_err, delay).await?;
                             continue;
@@ -591,7 +626,7 @@ impl ModelAdapter for GeminiAdapter {
             authentication: self.config.authentication.clone(),
             resilience: self.config.resilience.clone(),
             retry_observer: None,
-            _session_config: config,
+            can_supersede: config.consumer_capabilities.response_attempt_supersession,
         })
     }
 
@@ -638,7 +673,7 @@ impl ModelSession for GeminiSession {
             let deadline = self
                 .resilience
                 .as_ref()
-                .map(|resilience| LogicalDeadline::new(resilience.retry_budget));
+                .and_then(ResilienceConfig::logical_deadline);
             let wire_bytes = Arc::new(AtomicUsize::new(0));
             let replay_request = ReplayRequest {
                 client: self.client.clone(),
@@ -686,6 +721,7 @@ impl ModelSession for GeminiSession {
                             pending: VecDeque::new(),
                             eof: false,
                             visible_output: false,
+                            can_supersede: self.can_supersede,
                             idle_timeout,
                             deadline: deadline.clone(),
                             integrity,
@@ -699,16 +735,27 @@ impl ModelSession for GeminiSession {
                     });
                 }
 
-                let body_text = match replay_request.read_response_text(response).await {
-                    Ok(body) => body,
+                let buffered = match replay_request.read_response_text(response).await {
+                    Ok(body) => response::build_turn_from_response(&body),
                     Err(error) if is_retryable_body_read(status, &error) => {
-                        let attempt_err = map_http_error(&error, ProviderFailureReason::Transport);
+                        Err(map_http_error(&error, ProviderFailureReason::Transport))
+                    }
+                    Err(error) => {
+                        return Err(map_http_error(&error, ProviderFailureReason::Protocol));
+                    }
+                };
+                let events = match buffered {
+                    Ok(events) => events,
+                    Err(attempt_err)
                         if matches!(
                             attempt_err.provider_failure().map(|f| f.reason),
-                            Some(ProviderFailureReason::RetryBudget)
-                        ) {
-                            return Err(attempt_err);
-                        }
+                            Some(
+                                ProviderFailureReason::Transport
+                                    | ProviderFailureReason::AttemptTimeout
+                                    | ProviderFailureReason::IdleTimeout
+                            )
+                        ) =>
+                    {
                         if let Some(retry_number) = replay_request.reserve_retry() {
                             let delay = replay_request.retry_delay(retry_number, None, None);
                             replay_request
@@ -725,12 +772,8 @@ impl ModelSession for GeminiSession {
                             attempt_err
                         });
                     }
-                    Err(error) => {
-                        return Err(map_http_error(&error, ProviderFailureReason::Protocol));
-                    }
+                    Err(error) => return Err(error),
                 };
-
-                let events = response::build_turn_from_response(&body_text)?;
                 if let Ok(mut guard) = tracker.lock() {
                     guard.succeed();
                 }
@@ -745,9 +788,9 @@ impl ModelSession for GeminiSession {
             futures_util::pin_mut!(request_future);
             let cancelled = cancellation.cancelled();
             futures_util::pin_mut!(cancelled);
-            match select(request_future, cancelled).await {
-                Either::Left((result, _)) => result,
-                Either::Right((_, _)) => Err(LoopError::Cancelled),
+            match select(cancelled, request_future).await {
+                Either::Left((_, _)) => Err(LoopError::Cancelled),
+                Either::Right((result, _)) => result,
             }
         } else {
             request_future.await
@@ -836,9 +879,9 @@ async fn next_stream_chunk(
     if let Some(cancellation) = cancellation {
         let cancelled = cancellation.cancelled();
         futures_util::pin_mut!(cancelled);
-        match select(next, cancelled).await {
-            Either::Left((chunk, _)) => Ok(chunk),
-            Either::Right((_, _)) => Err(LoopError::Cancelled),
+        match select(cancelled, next).await {
+            Either::Left((_, _)) => Err(LoopError::Cancelled),
+            Either::Right((chunk, _)) => Ok(chunk),
         }
     } else {
         Ok(next.await)
@@ -946,7 +989,7 @@ async fn next_streaming_event(
             continue;
         };
 
-        if state.visible_output {
+        if state.visible_output && !state.can_supersede {
             if let Ok(mut guard) = state.tracker.lock() {
                 guard.note_failure(&failure);
             }
@@ -963,14 +1006,15 @@ async fn next_streaming_event(
         if let Ok(mut guard) = state.tracker.lock() {
             guard.note_failure(&failure);
         }
+        state.body = Box::pin(futures_util::stream::empty());
         let replay_future = replay(failure);
         futures_util::pin_mut!(replay_future);
         let replayed = if let Some(cancellation) = cancellation.as_ref() {
             let cancelled = cancellation.cancelled();
             futures_util::pin_mut!(cancelled);
-            match select(replay_future, cancelled).await {
-                Either::Left((result, _)) => result,
-                Either::Right((_, _)) => return Err(LoopError::Cancelled),
+            match select(cancelled, replay_future).await {
+                Either::Left((_, _)) => return Err(LoopError::Cancelled),
+                Either::Right((result, _)) => result,
             }
         } else {
             replay_future.await
@@ -982,6 +1026,10 @@ async fn next_streaming_event(
         state.pending.clear();
         state.attempt_bytes = 0;
         state.eof = false;
+        if state.visible_output {
+            state.visible_output = false;
+            return Ok(Some(ModelTurnEvent::ResponseAttemptSuperseded));
+        }
     }
 }
 
@@ -990,7 +1038,7 @@ mod tests {
     use super::*;
     use agentkit_core::{CancellationController, FinishReason, Item, ItemKind, SessionId, TurnId};
     use agentkit_http::{HeaderMap, HeaderValue, HttpClient, HttpRequest};
-    use agentkit_loop::{ProviderRetryEvent, ProviderRoute, UpstreamErrorKind};
+    use agentkit_loop::{ProviderRetryEvent, ProviderRoute};
     use futures_util::stream;
     use serde_json::json;
 
@@ -1272,6 +1320,185 @@ mod tests {
         let failure = *err.unwrap().provider_failure().unwrap();
         assert_eq!(failure.reason, ProviderFailureReason::ReplayUnsafe);
         assert_eq!(client2.calls.load(Ordering::SeqCst), 1);
+    }
+
+    const PARTIAL: &[u8] = br#"data: {"candidates":[{"content":{"parts":[{"text":"partial"}]}}]}
+
+"#;
+    const COMPLETE: &[u8] = br#"data: {"candidates":[{"content":{"parts":[{"text":"replacement"}]},"finishReason":"STOP"}]}
+
+"#;
+
+    async fn resilient_session(client: Arc<SequenceClient>, streaming: bool) -> GeminiSession {
+        let config = GeminiConfig::new("k", "gemini-2.5-flash")
+            .unwrap()
+            .with_streaming(streaming)
+            .with_resilience(ResilienceConfig {
+                initial_backoff: Duration::from_millis(1),
+                stream_idle_timeout: Some(Duration::from_millis(20)),
+                ..ResilienceConfig::unbounded()
+            });
+        GeminiAdapter::with_client(config, Http::from_arc(client))
+            .start_session(SessionConfig::new("s1").with_response_attempt_supersession())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn supersedes_visible_attempts_after_truncation_body_and_idle_failures() {
+        use futures_util::StreamExt;
+        let partial = || stream::iter([Ok(Bytes::from_static(PARTIAL))]);
+        let interrupted = |body: BodyStream| {
+            Ok(HttpResponse::new(
+                StatusCode::OK,
+                HeaderMap::new(),
+                "https://example.test".into(),
+                body,
+            ))
+        };
+        let client = Arc::new(SequenceClient::new(vec![
+            ok_response(PARTIAL),
+            Err(HttpError::request(std::io::Error::other(
+                "connection failed",
+            ))),
+            interrupted(Box::pin(partial().chain(stream::iter([Err(
+                HttpError::body(std::io::Error::other("reset")),
+            )])))),
+            interrupted(Box::pin(partial().chain(stream::pending()))),
+            ok_response(COMPLETE),
+        ]));
+        let mut session = resilient_session(client.clone(), true).await;
+        let mut turn = session
+            .begin_turn(sample_turn_request(), None)
+            .await
+            .unwrap();
+        let mut order = Vec::new();
+        while let Some(event) = turn.next_event(None).await.unwrap() {
+            match event {
+                ModelTurnEvent::Delta(agentkit_core::Delta::AppendText { chunk, .. }) => {
+                    order.push(chunk)
+                }
+                ModelTurnEvent::ResponseAttemptSuperseded => order.push("reset".into()),
+                ModelTurnEvent::Finished(result) => {
+                    assert_eq!(result.finish_reason, FinishReason::Completed);
+                    assert_eq!(result.output_items.len(), 1);
+                    order.push("finished".into());
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            order,
+            [
+                "partial",
+                "reset",
+                "partial",
+                "reset",
+                "partial",
+                "reset",
+                "replacement",
+                "finished"
+            ]
+        );
+        assert_eq!(client.calls.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_replay_backoff() {
+        let controller = CancellationController::new();
+        let checkpoint = controller.handle().checkpoint();
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", HeaderValue::from_static("60"));
+        let client = Arc::new(SequenceClient::new(vec![
+            ok_response(PARTIAL),
+            Ok(HttpResponse::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                headers,
+                "https://example.test".into(),
+                Box::pin(stream::once(async move {
+                    controller.interrupt();
+                    Ok(Bytes::new())
+                })),
+            )),
+        ]));
+        let mut session = resilient_session(client.clone(), true).await;
+        let mut turn = session
+            .begin_turn(sample_turn_request(), None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            turn.next_event(None).await.unwrap(),
+            Some(ModelTurnEvent::Delta(
+                agentkit_core::Delta::BeginPart { .. }
+            ))
+        ));
+        assert!(matches!(
+            turn.next_event(None).await.unwrap(),
+            Some(ModelTurnEvent::Delta(
+                agentkit_core::Delta::AppendText { .. }
+            ))
+        ));
+        let result = turn.next_event(Some(checkpoint)).await;
+        assert!(matches!(result, Err(LoopError::Cancelled)));
+        assert_eq!(client.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn buffered_idle_replays_under_unbounded_budget() {
+        let stalled = HttpResponse::new(
+            StatusCode::OK,
+            HeaderMap::new(),
+            "https://example.test".into(),
+            Box::pin(stream::once(async {
+                agentkit_http::sleep(Duration::from_millis(150)).await;
+                Ok(Bytes::from_static(b"not json"))
+            })),
+        );
+        let client = Arc::new(SequenceClient::new(vec![
+            Ok(stalled),
+            ok_response(br#"{"candidates":[{"content":{"parts":[{"text":"replacement"}]},"finishReason":"STOP"}]}"#),
+        ]));
+        let mut session = resilient_session(client.clone(), false).await;
+        session
+            .begin_turn(sample_turn_request(), None)
+            .await
+            .unwrap();
+        assert_eq!(client.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn buffered_truncation_replays_but_malformed_json_stops() {
+        let client = Arc::new(SequenceClient::new(vec![
+            ok_response(br#"{"candidates":["#),
+            ok_response(b"not json"),
+        ]));
+        let mut session = resilient_session(client.clone(), false).await;
+        let Err(error) = session.begin_turn(sample_turn_request(), None).await else {
+            panic!("expected protocol error")
+        };
+        assert_eq!(
+            error.provider_failure().unwrap().reason,
+            ProviderFailureReason::Protocol
+        );
+        assert_eq!(client.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn unbounded_retries_stop_on_structured_quota_failure() {
+        let quota = br#"{"error":{"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure"}]}}"#;
+        let client = Arc::new(SequenceClient::new(vec![status_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            quota,
+        )]));
+        let mut session = resilient_session(client.clone(), true).await;
+        let Err(error) = session.begin_turn(sample_turn_request(), None).await else {
+            panic!("expected quota error")
+        };
+        assert_eq!(
+            error.provider_failure().unwrap().upstream.code,
+            UpstreamErrorKind::InsufficientQuota
+        );
+        assert_eq!(client.calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

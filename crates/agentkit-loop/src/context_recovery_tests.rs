@@ -3,6 +3,9 @@ mod context_recovery {
 
     #[derive(Clone, Copy)]
     enum FailureSite {
+        Transient(ProviderFailureReason),
+        Eof,
+        ContextThenTransport,
         Begin,
         EarlyStream,
         AfterDelta,
@@ -33,6 +36,19 @@ mod context_recovery {
         polls: StdArc<AtomicUsize>,
         hold_when_empty: bool,
         events: VecDeque<Result<ModelTurnEvent, LoopError>>,
+    }
+
+    fn failure(reason: ProviderFailureReason) -> LoopError {
+        LoopError::ProviderFailure(Box::new(ProviderFailure {
+            route: ProviderRoute::Unknown,
+            reason,
+            last_attempt_reason: None,
+            upstream: ProviderClassification {
+                http_status: (reason == ProviderFailureReason::HttpStatus).then_some(503),
+                ..Default::default()
+            },
+            accounting: RetryAccounting::default(),
+        }))
     }
 
     fn rejection() -> LoopError {
@@ -99,6 +115,9 @@ mod context_recovery {
                     hold_when_empty: false,
                 });
             }
+            if attempt == 2 && matches!(self.site, FailureSite::ContextThenTransport) {
+                return Err(failure(ProviderFailureReason::Transport));
+            }
             if attempt > 1 && !matches!(self.site, FailureSite::Always) {
                 if matches!(self.site, FailureSite::SlowRetry) {
                     std::future::pending::<()>().await;
@@ -118,7 +137,21 @@ mod context_recovery {
                 tokio::time::sleep(Duration::from_millis(40)).await;
             }
             let events = match self.site {
-                FailureSite::Begin
+                FailureSite::Transient(ProviderFailureReason::IdleTimeout) => {
+                    VecDeque::from([Err(failure(ProviderFailureReason::IdleTimeout))])
+                }
+                FailureSite::Transient(reason) => return Err(failure(reason)),
+                FailureSite::Eof => VecDeque::from([
+                    Ok(ModelTurnEvent::Usage(Usage::default())),
+                    Ok(ModelTurnEvent::ToolCall(ToolCallPart {
+                        id: ToolCallId::new("discard"),
+                        name: "echo".into(),
+                        input: json!({}),
+                        metadata: MetadataMap::new(),
+                    })),
+                ]),
+                FailureSite::ContextThenTransport
+                | FailureSite::Begin
                 | FailureSite::Always
                 | FailureSite::SlowRetry
                 | FailureSite::SlowStream
@@ -297,7 +330,7 @@ mod context_recovery {
             inner: EchoTool::default(),
             count: executions.clone(),
         });
-        let agent = Agent::builder()
+        let builder = Agent::builder()
             .model(RecoveryAdapter {
                 executions,
                 site,
@@ -315,9 +348,17 @@ mod context_recovery {
                 calls: calls.clone(),
             })
             .transcript_observer(Replacements(replacements.clone()))
-            .cancellation(controller.handle())
-            .build()
-            .unwrap();
+            .cancellation(controller.handle());
+        let agent = if matches!(
+            site,
+            FailureSite::Transient(_) | FailureSite::Eof | FailureSite::ContextThenTransport
+        ) {
+            builder.inference_recovery(InferenceRecoveryPolicy::unbounded())
+        } else {
+            builder
+        }
+        .build()
+        .unwrap();
         (
             agent
                 .start(
@@ -332,6 +373,125 @@ mod context_recovery {
             replacements,
             controller,
         )
+    }
+
+    #[tokio::test]
+    async fn inference_recovery_is_opt_in() {
+        let requests = StdArc::new(StdMutex::new(Vec::new()));
+        let agent = Agent::builder()
+            .model(RecoveryAdapter {
+                executions: StdArc::new(AtomicUsize::new(0)),
+                site: FailureSite::Transient(ProviderFailureReason::Transport),
+                requests: requests.clone(),
+            })
+            .input(vec![Item::text(ItemKind::User, "hello")])
+            .build()
+            .unwrap();
+        let mut driver = agent.start(SessionConfig::new("default")).await.unwrap();
+        assert!(matches!(
+            driver.next().await,
+            Err(LoopError::ProviderFailure(_))
+        ));
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn transient_generation_reuses_input_without_mutation() {
+        use ProviderFailureReason as Reason;
+        for reason in [
+            Reason::Transport,
+            Reason::AttemptTimeout,
+            Reason::IdleTimeout,
+            Reason::HttpStatus,
+        ] {
+            let (mut driver, requests, calls, _, _) = driver(
+                FailureSite::Transient(reason),
+                Edit::Change,
+                2,
+                Duration::from_secs(1),
+            )
+            .await;
+            assert!(matches!(driver.next().await, Ok(LoopStep::Finished(_))));
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert_eq!(requests[0].transcript, requests[1].transcript);
+            assert_eq!(requests[0].turn_id, requests[1].turn_id);
+            assert_eq!(requests[0].cache, requests[1].cache);
+            assert_eq!(requests[0].available_tools, requests[1].available_tools);
+        }
+    }
+
+    #[tokio::test]
+    async fn eof_discards_visible_attempt_only_with_consent() {
+        for consent in [false, true] {
+            let (mut driver, requests, _, _, _) =
+                driver(FailureSite::Eof, Edit::Change, 2, Duration::from_secs(1)).await;
+            driver.allow_supersession = consent;
+            let events = StdArc::new(StdMutex::new(Vec::new()));
+            driver.observers.push(StdArc::new(RecordingObserver {
+                events: events.clone(),
+            }));
+            let result = driver.next().await;
+            if consent {
+                let LoopStep::Finished(result) = result.unwrap() else {
+                    panic!("expected completion")
+                };
+                assert!(result.usage.is_none());
+            } else {
+                assert!(matches!(result, Err(LoopError::Provider(_))));
+            }
+            assert_eq!(requests.lock().unwrap().len(), 1 + usize::from(consent));
+            assert_eq!(
+                driver
+                    .session
+                    .as_ref()
+                    .unwrap()
+                    .executions
+                    .load(Ordering::SeqCst),
+                0
+            );
+            assert_eq!(
+                events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|e| matches!(e, AgentEvent::ResponseAttemptSuperseded))
+                    .count(),
+                usize::from(consent)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn backoff_obeys_context_deadline_and_cancellation() {
+        let (mut recovering, requests, _, _, _) = driver(
+            FailureSite::ContextThenTransport,
+            Edit::Change,
+            2,
+            Duration::from_millis(50),
+        )
+        .await;
+        assert!(matches!(
+            recovering.next().await,
+            Err(LoopError::ContextRecoveryDeadlineExceeded)
+        ));
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        let (mut driver, requests, _, _, controller) = driver(
+            FailureSite::Transient(ProviderFailureReason::Transport),
+            Edit::Change,
+            2,
+            Duration::from_secs(1),
+        )
+        .await;
+        let mut step = std::pin::pin!(driver.next());
+        assert!(timeout(Duration::from_millis(10), &mut step).await.is_err());
+        controller.interrupt();
+        assert!(matches!(
+            timeout(Duration::from_millis(150), step).await.unwrap(),
+            Ok(LoopStep::Finished(_))
+        ));
+        assert_eq!(requests.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

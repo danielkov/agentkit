@@ -58,9 +58,6 @@ impl CompletionsProvider for Provider {
         static CONFIG: Config = Config { model: "test" };
         &CONFIG
     }
-    fn streaming(&self) -> bool {
-        false
-    }
 }
 
 struct SequenceClient {
@@ -133,7 +130,7 @@ impl AuthenticationProvider for RefreshingAuth {
 }
 
 fn replay_request(
-    client: Arc<SequenceClient>,
+    client: Arc<dyn HttpClient>,
     authentication: Option<Authentication>,
     resilience: Option<ResilienceConfig>,
 ) -> ReplayRequest<Provider> {
@@ -296,7 +293,7 @@ fn logical_retry_budget_bounds_authentication_attempt_body_backoff_and_stream() 
             Box::pin(stream::pending()),
             Arc::new(|_, _, _| {}),
             None,
-            true,
+            StreamRecovery::BeforeOutput,
             Some(stream_deadline),
             TruncatedStreamDetector::default(),
             None,
@@ -312,7 +309,7 @@ fn no_resilience_preserves_legacy_non_terminal_eof() {
             Box::pin(stream::empty()),
             Arc::new(|_, _, _| {}),
             None,
-            false,
+            StreamRecovery::Legacy,
             None,
             TruncatedStreamDetector::default(),
             None,
@@ -335,7 +332,7 @@ fn stream_does_not_retry_non_transient_body_errors() {
             Box::pin(initial),
             Arc::new(|_, _, _| {}),
             None,
-            true,
+            StreamRecovery::BeforeOutput,
             Some(LogicalDeadline::new(Duration::from_secs(1))),
             TruncatedStreamDetector::default(),
             Some(replay),
@@ -348,7 +345,7 @@ fn stream_does_not_retry_non_transient_body_errors() {
 }
 
 #[test]
-fn stream_retries_before_output_but_never_after_output() {
+fn stream_retries_only_before_output_without_supersession() {
     block_on(async {
         let replay_calls = Arc::new(AtomicUsize::new(0));
         let replay_counter = replay_calls.clone();
@@ -365,7 +362,7 @@ fn stream_retries_before_output_but_never_after_output() {
             Box::pin(initial),
             Arc::new(|_, _, _| {}),
             None,
-            true,
+            StreamRecovery::BeforeOutput,
             Some(LogicalDeadline::new(Duration::from_secs(1))),
             TruncatedStreamDetector::default(),
             Some(replay),
@@ -389,5 +386,259 @@ fn stream_retries_before_output_but_never_after_output() {
         }
         assert!(failure.unwrap().to_string().contains("terminal event"));
         assert_eq!(replay_calls.load(Ordering::SeqCst), 1);
+    });
+}
+
+struct FaultClient(std::sync::Mutex<VecDeque<Result<BodyStream, HttpError>>>);
+
+#[async_trait]
+impl HttpClient for FaultClient {
+    async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let body = self
+            .0
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected replay")?;
+        Ok(HttpResponse::new(
+            StatusCode::OK,
+            HeaderMap::new(),
+            request.url,
+            body,
+        ))
+    }
+}
+
+async fn fault_turn(attempts: Vec<Result<BodyStream, HttpError>>) -> CompletionsTurn {
+    let client = Arc::new(FaultClient(std::sync::Mutex::new(attempts.into())));
+    let adapter = CompletionsAdapter::with_client(Provider, Http::from_arc(client))
+        .with_resilience(ResilienceConfig {
+            initial_backoff: Duration::ZERO,
+            stream_idle_timeout: Some(Duration::from_millis(20)),
+            ..ResilienceConfig::unbounded()
+        });
+    let mut session = adapter
+        .start_session(SessionConfig::new("session").with_response_attempt_supersession())
+        .await
+        .unwrap();
+    let request = TurnRequest {
+        session_id: "session".into(),
+        turn_id: "turn".into(),
+        transcript: vec![],
+        available_tools: vec![],
+        cache: None,
+        metadata: MetadataMap::new(),
+    };
+    session.begin_turn(request, None).await.unwrap()
+}
+
+const PARTIAL: Bytes = Bytes::from_static(b"data: {\"id\":\"stale\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"old\"}}]}\n\ndata: \xf0");
+
+#[test]
+fn supersedes_partial_attempts_across_truncation_open_body_and_idle_failures() {
+    use futures_util::StreamExt;
+    block_on(async {
+        let success = "data: {\"id\":\"fresh\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"🍏\"}}]}\n\ndata: [DONE]\n\n";
+        let mut turn = fault_turn(vec![
+            Ok(Box::pin(stream::iter([Ok(PARTIAL)]))),
+            Err(HttpError::request(std::io::Error::other("offline"))),
+            Ok(Box::pin(stream::empty())),
+            Ok(Box::pin(stream::iter([
+                Ok(PARTIAL),
+                Err(HttpError::body(std::io::Error::other("reset"))),
+            ]))),
+            Ok(Box::pin(
+                stream::iter([Ok(PARTIAL)]).chain(stream::pending()),
+            )),
+            Ok(Box::pin(stream::iter(
+                success
+                    .as_bytes()
+                    .chunks(1)
+                    .map(|chunk| Ok(Bytes::from_static(chunk))),
+            ))),
+        ])
+        .await;
+        let mut trace = Vec::new();
+        while let Some(event) = turn.next_event(None).await.unwrap() {
+            match event {
+                ModelTurnEvent::Delta(agentkit_core::Delta::AppendText { chunk, .. }) => {
+                    trace.push(chunk)
+                }
+                ModelTurnEvent::ResponseAttemptSuperseded => trace.push("reset".into()),
+                ModelTurnEvent::Finished(result) => {
+                    assert_eq!(result.response_id.as_deref(), Some("fresh"));
+                    assert!(
+                        !serde_json::to_string(&result.output_items)
+                            .unwrap()
+                            .contains("old")
+                    );
+                    trace.push("done".into());
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            trace,
+            ["old", "reset", "old", "reset", "old", "reset", "🍏", "done"]
+        );
+    });
+}
+
+#[test]
+fn unbounded_replay_stops_on_permanent_errors() {
+    block_on(async {
+        let invalid = stream::iter([Ok(Bytes::from_static(b"\xff"))]);
+        for (fault, expected) in [
+            (Err(HttpError::Other("permanent".into())), "permanent"),
+            (Ok(Box::pin(invalid) as BodyStream), "invalid UTF-8"),
+        ] {
+            let mut turn = fault_turn(vec![Ok(Box::pin(stream::iter([Ok(PARTIAL)]))), fault]).await;
+            assert!(matches!(
+                turn.next_event(None).await,
+                Ok(Some(ModelTurnEvent::Delta(_)))
+            ));
+            let failure = loop {
+                match turn.next_event(None).await {
+                    Ok(Some(_)) => continue,
+                    Ok(None) => panic!("permanent error was swallowed"),
+                    Err(error) => break error,
+                }
+            };
+            assert!(failure.to_string().contains(expected), "{failure}");
+        }
+    });
+}
+
+#[test]
+fn unbounded_recovery_is_cancellable() {
+    block_on(async {
+        let controller = agentkit_core::CancellationController::new();
+        let mut turn = fault_turn(vec![
+            Ok(Box::pin(stream::empty())),
+            Ok(Box::pin(stream::pending())),
+        ])
+        .await;
+        let next = turn.next_event(Some(controller.handle().checkpoint()));
+        futures_util::pin_mut!(next);
+        assert!(futures_util::poll!(&mut next).is_pending());
+        controller.interrupt();
+        assert!(matches!(next.await, Err(LoopError::Cancelled)));
+    });
+}
+
+struct RateLimitClient {
+    rejection: &'static str,
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl HttpClient for RateLimitClient {
+    async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let status = if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            StatusCode::TOO_MANY_REQUESTS
+        } else {
+            StatusCode::OK
+        };
+        let chunks = self
+            .rejection
+            .as_bytes()
+            .chunks(8)
+            .map(|chunk| Ok(Bytes::from_static(chunk)));
+        Ok(HttpResponse::new(
+            status,
+            HeaderMap::new(),
+            request.url,
+            Box::pin(stream::iter(chunks)),
+        ))
+    }
+}
+
+#[test]
+fn unbounded_429_retries_only_transient_rejections() {
+    use agentkit_loop::UpstreamErrorKind::*;
+    block_on(async {
+        for (rejection, expected) in [
+            (
+                r#"{"error":{"code":"insufficient_quota","type":"rate_limit_error","message":"private"}}"#,
+                Some(InsufficientQuota),
+            ),
+            (
+                r#"{"error":{"type":"invalid_key","message":"private"}}"#,
+                Some(InvalidApiKey),
+            ),
+            (
+                r#"{"error":{"code":"invalid_api_key"}}"#,
+                Some(InvalidApiKey),
+            ),
+            (
+                r#"{"error":{"code":"rate_limit_exceeded","message":"insufficient_quota invalid_key"}}"#,
+                None,
+            ),
+        ] {
+            let client = Arc::new(RateLimitClient {
+                rejection,
+                calls: AtomicUsize::new(0),
+            });
+            let request = replay_request(
+                client.clone(),
+                None,
+                Some(ResilienceConfig {
+                    initial_backoff: Duration::ZERO,
+                    max_backoff: Duration::ZERO,
+                    ..ResilienceConfig::unbounded()
+                }),
+            );
+            let result = request.open_response().await;
+            if let Some(kind) = expected {
+                let error = result.unwrap_err();
+                let upstream = error.provider_failure().unwrap().upstream;
+                assert_eq!(upstream.http_status, Some(429));
+                assert!([upstream.code, upstream.error_type].contains(&kind));
+                assert!(!format!("{error:?}").contains("private"));
+                assert_eq!(client.calls.load(Ordering::SeqCst), 1);
+            } else {
+                assert_eq!(result.unwrap().status(), StatusCode::OK);
+                assert_eq!(client.calls.load(Ordering::SeqCst), 2);
+            }
+        }
+    });
+}
+
+#[test]
+fn unbounded_budget_still_limits_authentication_refresh_and_buffered_idle() {
+    use futures_util::StreamExt;
+
+    block_on(async {
+        let request = replay_request(
+            Arc::new(SequenceClient {
+                statuses: std::sync::Mutex::new(VecDeque::new()),
+                bodies: std::sync::Mutex::new(Vec::new()),
+            }),
+            Some(Authentication::new(NeverAuth)),
+            Some(ResilienceConfig {
+                attempt_timeout: Some(Duration::from_millis(50)),
+                stream_idle_timeout: Some(Duration::from_millis(10)),
+                ..ResilienceConfig::unbounded()
+            }),
+        );
+        let error = request.authentication_attempt().await.unwrap_err();
+        assert!(error.to_string().contains("authentication timed out"));
+        let previous = AuthenticationAttempt::new(HeaderMap::new(), ());
+        let error = request.reauthenticate(previous).await.unwrap_err();
+        assert!(error.to_string().contains("reauthentication timed out"));
+
+        let response = HttpResponse::new(
+            StatusCode::OK,
+            HeaderMap::new(),
+            "https://example.test".into(),
+            Box::pin(stream::iter([Ok(Bytes::from_static(b"partial"))]).chain(stream::pending())),
+        );
+        assert!(matches!(
+            request.read_response_text(response).await,
+            Err(HttpError::Timeout {
+                operation: "response stream idle",
+                ..
+            })
+        ));
     });
 }

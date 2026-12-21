@@ -27,11 +27,41 @@ pub(crate) struct SseEvent {
 pub(crate) struct SseDecoder {
     /// Bytes not yet parsed into a complete record.
     buffer: String,
+    utf8_tail: Vec<u8>,
 }
 
 impl SseDecoder {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// A transport chunk may end inside a Unicode scalar. Retain only its
+    /// incomplete suffix; malformed bytes are a permanent protocol error.
+    pub(crate) fn feed_bytes(
+        &mut self,
+        chunk: &[u8],
+    ) -> Result<Vec<SseEvent>, std::str::Utf8Error> {
+        let mut joined;
+        let bytes = if self.utf8_tail.is_empty() {
+            chunk
+        } else {
+            joined = std::mem::take(&mut self.utf8_tail);
+            joined.extend_from_slice(chunk);
+            &joined
+        };
+        match std::str::from_utf8(bytes) {
+            Ok(text) => Ok(self.feed(text)),
+            Err(error) if error.error_len().is_none() => {
+                let (prefix, suffix) = bytes.split_at(error.valid_up_to());
+                self.utf8_tail.extend_from_slice(suffix);
+                Ok(self.feed(std::str::from_utf8(prefix)?))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn has_incomplete_utf8(&self) -> bool {
+        !self.utf8_tail.is_empty()
     }
 
     /// Pushes `chunk` onto the decoder's buffer and extracts any records that

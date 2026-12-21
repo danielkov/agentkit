@@ -454,7 +454,7 @@ impl AnthropicConfig {
         self.with_authentication(Authentication::new(provider))
     }
 
-    /// Enables request and pre-visible-output retries and timeouts.
+    /// Enables request and stream retries and timeouts.
     pub fn with_resilience(mut self, resilience: ResilienceConfig) -> Self {
         self.resilience = Some(resilience);
         self

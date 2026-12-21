@@ -40,8 +40,13 @@ pub(crate) enum ResponseError {
 
 /// Parses a buffered `generateContent` JSON response into `ModelTurnEvent`s.
 pub(crate) fn build_turn_from_response(body: &str) -> Result<VecDeque<ModelTurnEvent>, LoopError> {
-    let raw: Value =
-        serde_json::from_str(body).map_err(|_| local_error(ProviderFailureReason::Protocol))?;
+    let raw: Value = serde_json::from_str(body).map_err(|error| {
+        local_error(if error.is_eof() {
+            ProviderFailureReason::Transport
+        } else {
+            ProviderFailureReason::Protocol
+        })
+    })?;
 
     if raw.get("error").is_some() {
         if let Some(err) = context_length_error(body, None) {

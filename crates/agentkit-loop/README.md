@@ -19,6 +19,18 @@ This crate provides:
 
 Use it as the central coordinator between model providers, tool execution, and application UI or control flow.
 
+## Recover interrupted generations
+
+For unattended sessions, set `AgentBuilder::inference_recovery(InferenceRecoveryPolicy::unbounded())`
+and provide a cancellation handle. The loop backs off and retries transient typed failures
+and streams that end before `Finished`. Explicit adapter stops, including budget exhaustion,
+remain terminal. Configure the adapter's own retry policy separately.
+
+If your consumer can discard partial text, reasoning, provisional tool calls and usage,
+set `SessionConfig::with_response_attempt_supersession()` and clear that output on
+`AgentEvent::ResponseAttemptSuperseded`. Otherwise recovery stops after visible output.
+Only the current generation is replaced; tools run from the finished response.
+
 ## Quick start
 
 ```rust,no_run

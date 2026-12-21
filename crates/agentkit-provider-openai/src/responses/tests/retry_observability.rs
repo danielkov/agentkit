@@ -968,3 +968,113 @@ data: {"type":"response.failed","sequence_number":2,"response":{"error":{"code":
         assert!(!format!("{error:?} {error}").contains("SECRET-PROMPT"));
     }
 }
+
+#[tokio::test]
+async fn unbounded_sse_recovers_empty_partial_and_accepted_disconnects() {
+    let created = SUCCESS
+        .split_once("event: response.output_item.added")
+        .unwrap()
+        .0;
+    let visible = SUCCESS
+        .split_once("event: response.output_text.done")
+        .unwrap()
+        .0;
+    let resilience = ResilienceConfig {
+        initial_backoff: Duration::ZERO,
+        max_backoff: Duration::ZERO,
+        ..ResilienceConfig::unbounded()
+    };
+    let (mut session, _, client) = observed(
+        OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(resilience),
+        [
+            "",
+            ": heartbeat\n\n",
+            "data: {",
+            created,
+            OVERLOADED,
+            visible,
+            SUCCESS,
+        ]
+        .into_iter()
+        .map(|body| wire(StatusCode::OK, body))
+        .collect(),
+    )
+    .await;
+    session.session = SessionConfig::new("session").with_response_attempt_supersession();
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    assert!(turn.context.deadline.is_none());
+    superseded(&mut turn).await;
+    assert_eq!(client.requests.lock().unwrap().len(), 6);
+    assert_eq!(finish(&mut turn).await.unwrap(), 1);
+    assert_eq!(client.requests.lock().unwrap().len(), 7);
+}
+
+#[tokio::test]
+async fn unbounded_policy_stops_on_permanent_or_unclassified_rejections() {
+    for (status, body) in [
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"code":"insufficient_quota"}}"#,
+        ),
+        (StatusCode::NOT_FOUND, ""),
+        (
+            StatusCode::OK,
+            "data: {\"type\":\"error\",\"error\":{\"code\":\"unknown_error\"}}\n\n",
+        ),
+        (
+            StatusCode::OK,
+            "data: {\"type\":\"error\",\"status\":429,\"error\":{\"code\":\"insufficient_quota\"}}\n\n",
+        ),
+    ] {
+        let (mut session, _, client) = observed(
+            OpenAIResponsesConfig::chatgpt_private("gpt-test", "secret")
+                .with_resilience(ResilienceConfig::unbounded()),
+            vec![wire(status, body)],
+        )
+        .await;
+        let error = match session.begin_turn(request(), None).await {
+            Ok(mut turn) => finish(&mut turn).await.unwrap_err(),
+            Err(error) => error,
+        };
+        assert!(matches!(
+            error.provider_failure().unwrap().reason,
+            ProviderFailureReason::HttpStatus | ProviderFailureReason::ResponseFailed
+        ));
+        assert_eq!(client.requests.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn unbounded_backoff_with_extreme_timeouts_remains_cancellable() {
+    let mut overloaded = wire(StatusCode::SERVICE_UNAVAILABLE, "");
+    overloaded
+        .headers
+        .insert("retry-after", HeaderValue::from_static("86400"));
+    let resilience = ResilienceConfig {
+        initial_backoff: Duration::ZERO,
+        max_backoff: Duration::ZERO,
+        attempt_timeout: Some(Duration::MAX),
+        stream_idle_timeout: Some(Duration::MAX),
+        ..ResilienceConfig::unbounded()
+    };
+    let (mut session, events, client) = observed(
+        OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(resilience),
+        vec![wire(StatusCode::OK, ""), overloaded],
+    )
+    .await;
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    let controller = CancellationController::new();
+    let cancellation = TurnCancellation::new(controller.handle());
+    let next = turn.next_event(Some(cancellation));
+    futures_util::pin_mut!(next);
+    assert!(futures_util::poll!(next.as_mut()).is_pending());
+    assert_eq!(client.requests.lock().unwrap().len(), 2);
+    controller.interrupt();
+    assert!(matches!(next.await, Err(LoopError::Cancelled)));
+    let events = events.lock().unwrap();
+    let Some(ProviderRetryEvent::Stopped(failure)) = events.last() else {
+        panic!("missing stop");
+    };
+    assert_eq!(failure.accounting.completed_backoff, Duration::ZERO);
+    assert_eq!(failure.accounting.attempts, 2);
+}

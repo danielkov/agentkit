@@ -11,11 +11,39 @@ pub(crate) struct SseEvent {
 #[derive(Default)]
 pub(crate) struct SseDecoder {
     buffer: String,
+    partial_utf8: Vec<u8>,
 }
 
 impl SseDecoder {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn has_partial_utf8(&self) -> bool {
+        !self.partial_utf8.is_empty()
+    }
+
+    pub(crate) fn feed_bytes(
+        &mut self,
+        chunk: &[u8],
+    ) -> Result<Vec<SseEvent>, std::str::Utf8Error> {
+        let mut prefix = std::mem::take(&mut self.partial_utf8);
+        let bytes = if prefix.is_empty() {
+            chunk
+        } else {
+            prefix.extend_from_slice(chunk);
+            &prefix
+        };
+        let text = match std::str::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(error) if error.error_len().is_none() => {
+                let (valid, incomplete) = bytes.split_at(error.valid_up_to());
+                self.partial_utf8.extend_from_slice(incomplete);
+                std::str::from_utf8(valid)?
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(self.feed(text))
     }
 
     pub(crate) fn feed(&mut self, chunk: &str) -> Vec<SseEvent> {

@@ -108,7 +108,7 @@ impl AnthropicAdapter {
         self.with_authentication(Authentication::new(provider))
     }
 
-    /// Enables request and pre-visible-output stream retries and timeouts.
+    /// Enables request and stream retries and timeouts.
     pub fn with_resilience(mut self, resilience: ResilienceConfig) -> Self {
         Arc::make_mut(&mut self.config).resilience = Some(resilience);
         self
@@ -121,7 +121,7 @@ pub struct AnthropicSession {
     config: Arc<AnthropicConfig>,
     authentication: Option<Authentication>,
     resilience: Option<ResilienceConfig>,
-    _session_config: SessionConfig,
+    allow_supersession: bool,
 }
 
 /// A turn in progress against the Messages API.
@@ -155,6 +155,7 @@ struct StreamingState {
     pending: VecDeque<ModelTurnEvent>,
     eof: bool,
     visible_output: bool,
+    allow_supersession: bool,
     detect_truncation: bool,
     idle_timeout: Option<Duration>,
     deadline: Option<LogicalDeadline>,
@@ -176,6 +177,12 @@ struct ReplayRequest {
 }
 
 impl ReplayRequest {
+    fn attempt_timeout(&self) -> Option<Duration> {
+        self.resilience
+            .as_ref()
+            .and_then(|config| config.attempt_timeout)
+    }
+
     async fn authentication_attempt(&self) -> Result<AuthenticationAttempt, LoopError> {
         let existing = self
             .authentication_attempt
@@ -191,7 +198,7 @@ impl ReplayRequest {
             .ok_or_else(|| LoopError::Provider(AnthropicError::MissingCredentials.to_string()))?;
         let attempt = run_bounded(
             authentication.authenticate(None),
-            None,
+            self.attempt_timeout(),
             self.deadline.as_ref(),
             "authentication",
         )
@@ -213,7 +220,7 @@ impl ReplayRequest {
             .authenticate(Some(&previous));
         let next = run_bounded(
             authenticate,
-            None,
+            self.attempt_timeout(),
             self.deadline.as_ref(),
             "reauthentication",
         )
@@ -231,7 +238,7 @@ impl ReplayRequest {
         let maximum = self.resilience.as_ref()?.max_retries;
         self.retries_used
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
-                (used < maximum).then_some(used + 1)
+                (used < maximum).then(|| used + 1)
             })
             .ok()
     }
@@ -274,10 +281,7 @@ impl ReplayRequest {
         &self,
         request: agentkit_http::HttpRequest,
     ) -> Result<HttpResponse, HttpError> {
-        let timeout = self
-            .resilience
-            .as_ref()
-            .and_then(|config| config.attempt_timeout);
+        let timeout = self.attempt_timeout();
         run_bounded(
             self.client.execute(request),
             timeout,
@@ -288,12 +292,29 @@ impl ReplayRequest {
     }
 
     async fn read_response_text(&self, response: HttpResponse) -> Result<String, HttpError> {
-        let timeout = self
+        let timeout = self.attempt_timeout();
+        let idle = self
             .resilience
             .as_ref()
-            .and_then(|config| config.attempt_timeout);
+            .and_then(|config| config.stream_idle_timeout);
         run_bounded(
-            response.text(),
+            async {
+                let mut integrity = TruncatedStreamDetector::from_headers(response.headers());
+                let mut body = response.bytes_stream();
+                let mut bytes = Vec::new();
+                while let Some(chunk) =
+                    next_body_chunk_bounded(&mut body, idle, self.deadline.as_ref()).await?
+                {
+                    integrity.observe(&chunk);
+                    bytes.extend_from_slice(&chunk);
+                }
+                if self.resilience.is_some() {
+                    integrity.finish()?;
+                }
+                String::from_utf8(bytes).map_err(|error| {
+                    HttpError::Other(format!("invalid UTF-8 in Anthropic response: {error}"))
+                })
+            },
             timeout,
             self.deadline.as_ref(),
             "HTTP response body",
@@ -306,16 +327,20 @@ impl ReplayRequest {
     async fn rejection_error(&self, response: HttpResponse) -> LoopError {
         let status = response.status();
         if status == StatusCode::BAD_REQUEST {
-            let timeout = self
+            let idle = self
                 .resilience
                 .as_ref()
-                .and_then(|config| config.attempt_timeout)
+                .and_then(|config| config.stream_idle_timeout);
+            let timeout = self
+                .attempt_timeout()
                 .unwrap_or(Duration::from_secs(2))
                 .min(Duration::from_secs(2));
             let inspect = async {
                 let mut body = response.bytes_stream();
                 let mut bytes = Vec::new();
-                while let Some(chunk) = next_body_chunk_bounded(&mut body, None, None).await? {
+                while let Some(chunk) =
+                    next_body_chunk_bounded(&mut body, idle, self.deadline.as_ref()).await?
+                {
                     if bytes.len().saturating_add(chunk.len()) > 64 * 1024 {
                         return Ok(None);
                     }
@@ -376,7 +401,8 @@ impl ReplayRequest {
                         self.reauthenticate(authentication).await?;
                         continue;
                     }
-                    if is_retryable_status(response.status())
+                    // Anthropic uses 529 for temporary overload.
+                    if (is_retryable_status(response.status()) || response.status().as_u16() == 529)
                         && let Some(retry_number) = self.reserve_retry()
                     {
                         let delay = self.retry_delay(retry_number, Some(response.headers()));
@@ -406,9 +432,7 @@ impl ReplayRequest {
 
     async fn replay_stream(&self) -> Result<(BodyStream, TruncatedStreamDetector), LoopError> {
         let retry_number = self.reserve_retry().ok_or_else(|| {
-            LoopError::Provider(
-                "Anthropic stream failed before output and retry budget is exhausted".into(),
-            )
+            LoopError::Provider("Anthropic stream failed and retry budget is exhausted".into())
         })?;
         self.wait_before_retry(retry_number, None).await?;
         let response = self.open_response().await?;
@@ -430,7 +454,7 @@ impl ModelAdapter for AnthropicAdapter {
             config: self.config.clone(),
             authentication: Some(self.config.authentication.clone()),
             resilience: self.config.resilience.clone(),
-            _session_config: config,
+            allow_supersession: config.consumer_capabilities.response_attempt_supersession,
         })
     }
 
@@ -459,7 +483,7 @@ impl ModelSession for AnthropicSession {
             let deadline = self
                 .resilience
                 .as_ref()
-                .map(|resilience| LogicalDeadline::new(resilience.retry_budget));
+                .and_then(ResilienceConfig::logical_deadline);
             let replay_request = ReplayRequest {
                 client: self.client.clone(),
                 config: config.clone(),
@@ -502,6 +526,7 @@ impl ModelSession for AnthropicSession {
                             pending: VecDeque::new(),
                             eof: false,
                             visible_output: false,
+                            allow_supersession: self.allow_supersession,
                             detect_truncation: self.resilience.is_some(),
                             idle_timeout,
                             deadline: deadline.clone(),
@@ -549,9 +574,9 @@ impl ModelSession for AnthropicSession {
             futures_util::pin_mut!(request_future);
             let cancelled = cancellation.cancelled();
             futures_util::pin_mut!(cancelled);
-            match select(request_future, cancelled).await {
-                Either::Left((result, _)) => result,
-                Either::Right((_, _)) => Err(LoopError::Cancelled),
+            match select(cancelled, request_future).await {
+                Either::Left((_, _)) => Err(LoopError::Cancelled),
+                Either::Right((result, _)) => result,
             }
         } else {
             request_future.await
@@ -582,76 +607,39 @@ impl ModelTurn for AnthropicTurn {
         match &mut self.inner {
             TurnInner::Buffered { events } => Ok(events.pop_front()),
             TurnInner::Streaming(state) => {
-                let StreamingState {
-                    body,
-                    decoder,
-                    translator,
-                    pending,
-                    eof,
-                    visible_output,
-                    detect_truncation,
-                    idle_timeout,
-                    deadline,
-                    integrity,
-                    replay,
-                } = state.as_mut();
-                next_streaming_event(
-                    body,
-                    decoder,
-                    translator,
-                    pending,
-                    eof,
-                    visible_output,
-                    *detect_truncation,
-                    *idle_timeout,
-                    deadline.as_ref(),
-                    integrity,
-                    replay,
-                    cancellation,
-                )
-                .await
+                let next = next_streaming_event(state);
+                if let Some(cancellation) = cancellation {
+                    let cancelled = cancellation.cancelled();
+                    futures_util::pin_mut!(cancelled, next);
+                    match select(cancelled, next).await {
+                        Either::Left(_) => Err(LoopError::Cancelled),
+                        Either::Right((result, _)) => result,
+                    }
+                } else {
+                    next.await
+                }
             }
         }
     }
 }
 
-async fn next_stream_chunk(
-    body: &mut BodyStream,
-    idle_timeout: Option<Duration>,
-    deadline: Option<&LogicalDeadline>,
-    cancellation: Option<&TurnCancellation>,
-) -> Result<Result<Option<Bytes>, HttpError>, LoopError> {
-    let next = next_body_chunk_bounded(body, idle_timeout, deadline);
-    futures_util::pin_mut!(next);
-    if let Some(cancellation) = cancellation {
-        let cancelled = cancellation.cancelled();
-        futures_util::pin_mut!(cancelled);
-        match select(next, cancelled).await {
-            Either::Left((chunk, _)) => Ok(chunk),
-            Either::Right((_, _)) => Err(LoopError::Cancelled),
-        }
-    } else {
-        Ok(next.await)
-    }
-}
-
-/// Pulls the next event from an active SSE stream, replaying only failures
-/// which occur before any event has become visible to the caller.
-#[allow(clippy::too_many_arguments)]
 async fn next_streaming_event(
-    body: &mut BodyStream,
-    decoder: &mut SseDecoder,
-    translator: &mut EventTranslator,
-    pending: &mut VecDeque<ModelTurnEvent>,
-    eof: &mut bool,
-    visible_output: &mut bool,
-    detect_truncation: bool,
-    idle_timeout: Option<Duration>,
-    deadline: Option<&LogicalDeadline>,
-    integrity: &mut TruncatedStreamDetector,
-    replay: &mut Option<StreamReplay>,
-    cancellation: Option<TurnCancellation>,
+    state: &mut StreamingState,
 ) -> Result<Option<ModelTurnEvent>, LoopError> {
+    let StreamingState {
+        body,
+        decoder,
+        translator,
+        pending,
+        eof,
+        visible_output,
+        allow_supersession,
+        detect_truncation,
+        idle_timeout,
+        deadline,
+        integrity,
+        replay,
+    } = state;
     loop {
         if let Some(event) = pending.pop_front() {
             *visible_output = true;
@@ -661,21 +649,21 @@ async fn next_streaming_event(
             return Ok(None);
         }
 
-        let chunk = next_stream_chunk(body, idle_timeout, deadline, cancellation.as_ref()).await?;
+        let chunk = next_body_chunk_bounded(body, *idle_timeout, deadline.as_ref()).await;
         let failure = match chunk {
             Ok(Some(bytes)) => {
                 integrity.observe(&bytes);
-                let text = std::str::from_utf8(&bytes).map_err(|e| {
+                let records = decoder.feed_bytes(&bytes).map_err(|e| {
                     LoopError::Provider(format!("invalid UTF-8 in Anthropic stream: {e}"))
                 })?;
-                for sse in decoder.feed(text) {
+                for sse in records {
                     for produced in translator.handle(&sse)? {
                         pending.push_back(produced);
                     }
                 }
                 None
             }
-            Ok(None) if !detect_truncation => {
+            Ok(None) if !*detect_truncation && !decoder.has_incomplete_utf8() => {
                 *eof = true;
                 None
             }
@@ -700,28 +688,22 @@ async fn next_streaming_event(
         let Some(failure) = failure else {
             continue;
         };
-        if *visible_output || replay.is_none() {
+        if *visible_output && !*allow_supersession {
             return Err(failure);
         }
-
-        let replay_future = replay.as_mut().expect("checked above")();
-        futures_util::pin_mut!(replay_future);
-        let replayed = if let Some(cancellation) = cancellation.as_ref() {
-            let cancelled = cancellation.cancelled();
-            futures_util::pin_mut!(cancelled);
-            match select(replay_future, cancelled).await {
-                Either::Left((result, _)) => result,
-                Either::Right((_, _)) => return Err(LoopError::Cancelled),
-            }
-        } else {
-            replay_future.await
-        }?;
-        *body = replayed.0;
-        *integrity = replayed.1;
+        let Some(reopen) = replay else {
+            return Err(failure);
+        };
+        // Release the failed connection before waiting for another one.
+        *body = Box::pin(futures_util::stream::empty());
+        (*body, *integrity) = reopen().await?;
         *decoder = SseDecoder::new();
         *translator = EventTranslator::new();
         pending.clear();
         *eof = false;
+        if std::mem::take(visible_output) {
+            return Ok(Some(ModelTurnEvent::ResponseAttemptSuperseded));
+        }
     }
 }
 
@@ -790,6 +772,133 @@ mod tests {
             );
             assert!(!format!("{error:?} {error}").contains("SECRET-PROMPT"));
         }
+    }
+
+    struct StreamFaults(AtomicUsize);
+
+    #[async_trait]
+    impl HttpClient for StreamFaults {
+        async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+            use futures_util::StreamExt;
+            const START: &str = "event: content_block_start\ndata: {\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n";
+            let text = |value: &str| {
+                format!(
+                    "{START}event: content_block_delta\ndata: {{\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"{value}\"}}}}\n\n"
+                )
+            };
+            let mut headers = HeaderMap::new();
+            let body: BodyStream = match self.0.fetch_add(1, Ordering::SeqCst) {
+                0 => Box::pin(stream::iter([
+                    Ok(Bytes::from(text("reset"))),
+                    Err(HttpError::body(std::io::Error::other("reset"))),
+                ])),
+                1 => return Err(HttpError::request(std::io::Error::other("open"))),
+                2 => {
+                    headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("9999"));
+                    Box::pin(stream::iter([
+                        Ok(Bytes::from(text("short"))),
+                        Ok(Bytes::from_static(b"data: \xf0")),
+                    ]))
+                }
+                3 => {
+                    Box::pin(stream::iter([Ok(Bytes::from(text("idle")))]).chain(stream::pending()))
+                }
+                4 => Box::pin(stream::empty()),
+                5 => {
+                    let complete = format!(
+                        "{}event: content_block_stop\ndata: {{\"index\":0}}\n\nevent: message_stop\ndata: {{}}\n\n",
+                        text("🌱")
+                    );
+                    Box::pin(stream::iter(
+                        complete
+                            .into_bytes()
+                            .into_iter()
+                            .map(|b| Ok(Bytes::from(vec![b]))),
+                    ))
+                }
+                _ => panic!("unexpected replay"),
+            };
+            Ok(HttpResponse::new(
+                StatusCode::OK,
+                headers,
+                request.url,
+                body,
+            ))
+        }
+    }
+
+    async fn fault_turn(idle: Option<Duration>) -> AnthropicTurn {
+        let adapter = AnthropicAdapter::with_client(
+            AnthropicConfig::new("key", "model", 1024).unwrap(),
+            Http::from_arc(Arc::new(StreamFaults(AtomicUsize::new(0)))),
+        )
+        .with_resilience(ResilienceConfig {
+            stream_idle_timeout: idle,
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+            ..ResilienceConfig::unbounded()
+        });
+        let mut session = adapter
+            .start_session(SessionConfig::new("session").with_response_attempt_supersession())
+            .await
+            .unwrap();
+        let request = TurnRequest {
+            session_id: agentkit_core::SessionId::new("session"),
+            turn_id: agentkit_core::TurnId::new("turn"),
+            transcript: vec![],
+            available_tools: vec![],
+            cache: None,
+            metadata: agentkit_core::MetadataMap::new(),
+        };
+        session.begin_turn(request, None).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn partial_stream_recovers_across_reset_open_truncation_idle_and_split_utf8() {
+        let mut turn = fault_turn(Some(Duration::from_millis(10))).await;
+        let mut seen = vec![];
+        while let Some(event) = turn.next_event(None).await.unwrap() {
+            match event {
+                ModelTurnEvent::Delta(agentkit_core::Delta::BeginPart { .. }) => {
+                    seen.push("begin".into())
+                }
+                ModelTurnEvent::Delta(agentkit_core::Delta::AppendText { chunk, .. }) => {
+                    seen.push(chunk)
+                }
+                ModelTurnEvent::ResponseAttemptSuperseded => seen.push("discard".into()),
+                ModelTurnEvent::Finished(result) => {
+                    assert!(
+                        matches!(&result.output_items[0].parts[..], [agentkit_core::Part::Text(text)] if text.text == "🌱")
+                    );
+                    seen.push("done".into());
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            seen,
+            [
+                "begin", "reset", "discard", "begin", "short", "discard", "begin", "idle",
+                "discard", "begin", "🌱", "done"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_unbounded_replacement_stream() {
+        let mut turn = fault_turn(None).await;
+        while let Some(event) = turn.next_event(None).await.unwrap() {
+            if matches!(event, ModelTurnEvent::Delta(agentkit_core::Delta::AppendText { chunk, .. }) if chunk == "idle")
+            {
+                break;
+            }
+        }
+        let controller = CancellationController::new();
+        let next = turn.next_event(Some(TurnCancellation::new(controller.handle())));
+        futures_util::pin_mut!(next);
+        assert!(futures_util::poll!(&mut next).is_pending());
+        controller.interrupt();
+        assert!(matches!(next.await, Err(LoopError::Cancelled)));
     }
 
     struct ReplayRejection {
@@ -1171,6 +1280,7 @@ mod tests {
                 pending: VecDeque::new(),
                 eof: false,
                 visible_output: false,
+                allow_supersession: false,
                 detect_truncation: false,
                 idle_timeout: None,
                 deadline: None,
@@ -1203,13 +1313,13 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn streaming_turn_never_replays_after_visible_output() {
+    async fn streaming_turn_requires_supersession_support_after_visible_output() {
         let chunk = Bytes::from_static(
             b"event: message_start\ndata: {\"message\":{\"id\":\"m\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\nevent: content_block_start\ndata: {\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
         );
         let body: BodyStream = Box::pin(stream::iter(vec![
             Ok(chunk),
-            Err(HttpError::Other("stream failed".into())),
+            Err(HttpError::body(std::io::Error::other("stream failed"))),
         ]));
         let replay_count = Arc::new(AtomicUsize::new(0));
         let count = replay_count.clone();
@@ -1225,6 +1335,7 @@ mod tests {
                 pending: VecDeque::new(),
                 eof: false,
                 visible_output: false,
+                allow_supersession: false,
                 detect_truncation: false,
                 idle_timeout: None,
                 deadline: None,
@@ -1264,6 +1375,7 @@ mod tests {
                 pending: VecDeque::new(),
                 eof: false,
                 visible_output: false,
+                allow_supersession: false,
                 detect_truncation: true,
                 idle_timeout: None,
                 deadline: None,

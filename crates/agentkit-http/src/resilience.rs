@@ -39,6 +39,26 @@ impl Default for ResilienceConfig {
 }
 
 impl ResilienceConfig {
+    /// Retry transient failures until cancellation, retaining per-attempt and idle
+    /// timeouts. Set a finite max_retries independently to limit send count.
+    pub fn unbounded() -> Self {
+        Self {
+            retry_budget: Duration::MAX,
+            ..Self::default()
+        }
+    }
+
+    /// Whether the logical request has no wall-clock limit.
+    pub fn is_unbounded(&self) -> bool {
+        self.retry_budget == Duration::MAX
+    }
+
+    /// Start one shared budget before the first send. Unbounded requests only
+    /// install operation-local timers, never a far-future deadline.
+    pub fn logical_deadline(&self) -> Option<LogicalDeadline> {
+        (!self.is_unbounded()).then(|| LogicalDeadline::new(self.retry_budget))
+    }
+
     pub fn no_retries() -> Self {
         Self {
             max_retries: 0,
@@ -52,7 +72,13 @@ impl ResilienceConfig {
         if let Some(hint) = headers.and_then(retry_hint) {
             // Server-directed waits are not exponential backoff. The logical
             // request deadline remains authoritative and bounds this delay.
-            return hint.min(self.retry_budget);
+            // Never register an overflowing timer for a malformed reset header.
+            let cap = if self.is_unbounded() {
+                Duration::from_secs(24 * 60 * 60)
+            } else {
+                self.retry_budget
+            };
+            return hint.min(cap);
         }
         let shift = retry_number.min(31) as u32;
         let cap = self
@@ -188,7 +214,10 @@ pub async fn run_bounded<F, T>(
 where
     F: Future<Output = Result<T, HttpError>>,
 {
-    let remaining = deadline.map(LogicalDeadline::remaining).transpose()?;
+    let remaining = deadline
+        .filter(|d| d.budget != Duration::MAX)
+        .map(LogicalDeadline::remaining)
+        .transpose()?;
     let timeout = match (operation_timeout, remaining) {
         (Some(operation), Some(remaining)) => operation.min(remaining),
         (Some(operation), None) => operation,
@@ -231,7 +260,10 @@ pub async fn next_body_chunk_bounded(
     idle_timeout: Option<Duration>,
     deadline: Option<&LogicalDeadline>,
 ) -> Result<Option<Bytes>, HttpError> {
-    let remaining = deadline.map(LogicalDeadline::remaining).transpose()?;
+    let remaining = deadline
+        .filter(|d| d.budget != Duration::MAX)
+        .map(LogicalDeadline::remaining)
+        .transpose()?;
     let timeout = match (idle_timeout, remaining) {
         (Some(idle), Some(remaining)) => idle.min(remaining),
         (Some(idle), None) => idle,
@@ -289,5 +321,41 @@ impl TruncatedStreamDetector {
             });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unbounded_budget_preserves_attempt_limits_without_a_deadline_timer() {
+        let policy = ResilienceConfig::unbounded();
+        assert!(policy.logical_deadline().is_none());
+        assert_eq!(policy.max_retries, usize::MAX);
+        let deadline = LogicalDeadline::new(policy.retry_budget);
+        let result = run_bounded(async { Ok(42) }, None, Some(&deadline), "request").await;
+        assert_eq!(result.unwrap(), 42);
+        let timeout = run_bounded(
+            std::future::pending::<Result<(), HttpError>>(),
+            Some(Duration::ZERO),
+            Some(&deadline),
+            "request",
+        )
+        .await;
+        assert!(matches!(
+            timeout,
+            Err(HttpError::Timeout {
+                operation: "request",
+                ..
+            })
+        ));
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", "1e40".parse().unwrap());
+        assert_eq!(
+            policy.retry_delay(0, Some(&headers)),
+            Duration::from_secs(86400)
+        );
+        assert!(ResilienceConfig::default().logical_deadline().is_some());
     }
 }

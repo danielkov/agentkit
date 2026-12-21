@@ -92,8 +92,9 @@ use thiserror::Error;
 
 mod retry;
 pub use retry::{
-    ProviderClassification, ProviderFailure, ProviderFailureReason, ProviderRetryEvent,
-    ProviderRoute, RetryAccounting, RetryObserver, RetryProgress, UpstreamErrorKind,
+    InferenceRecoveryPolicy, ProviderClassification, ProviderFailure, ProviderFailureReason,
+    ProviderRetryEvent, ProviderRoute, RetryAccounting, RetryObserver, RetryProgress,
+    UpstreamErrorKind,
 };
 
 const INTERRUPTED_METADATA_KEY: &str = "agentkit.interrupted";
@@ -1405,6 +1406,7 @@ where
     resources: Arc<dyn ToolResources>,
     cancellation: Option<CancellationHandle>,
     mutators: Vec<Arc<dyn LoopMutator>>,
+    inference_recovery: Option<InferenceRecoveryPolicy>,
     context_recovery: Option<ContextRecoveryPolicy>,
     observers: Vec<Arc<dyn LoopObserver>>,
     transcript_observers: Vec<Arc<dyn TranscriptObserver>>,
@@ -1473,6 +1475,7 @@ where
             resources: self.resources.clone(),
             cancellation: self.cancellation.clone(),
             mutators: self.mutators.clone(),
+            inference_recovery: self.inference_recovery,
             context_recovery: self.context_recovery,
             observers: self.observers.clone(),
             transcript_observers: self.transcript_observers.clone(),
@@ -1513,6 +1516,7 @@ where
     resources: Arc<dyn ToolResources>,
     cancellation: Option<CancellationHandle>,
     mutators: Vec<Arc<dyn LoopMutator>>,
+    inference_recovery: Option<InferenceRecoveryPolicy>,
     context_recovery: Option<ContextRecoveryPolicy>,
     observers: Vec<Arc<dyn LoopObserver>>,
     transcript_observers: Vec<Arc<dyn TranscriptObserver>>,
@@ -1535,6 +1539,7 @@ where
             resources: Arc::new(()),
             cancellation: None,
             mutators: Vec::new(),
+            inference_recovery: None,
             context_recovery: None,
             observers: Vec::new(),
             transcript_observers: Vec::new(),
@@ -1608,6 +1613,13 @@ where
     /// Attach a [`CancellationHandle`] for cooperative cancellation of turns.
     pub fn cancellation(mut self, handle: CancellationHandle) -> Self {
         self.cancellation = Some(handle);
+        self
+    }
+
+    /// Retry transient generation failures and premature stream ends. Off by default.
+    /// After visible events, requires response-attempt supersession consent.
+    pub fn inference_recovery(mut self, policy: InferenceRecoveryPolicy) -> Self {
+        self.inference_recovery = Some(policy);
         self
     }
 
@@ -1703,6 +1715,7 @@ where
             resources: self.resources,
             cancellation: self.cancellation,
             mutators: self.mutators,
+            inference_recovery: self.inference_recovery,
             context_recovery: self.context_recovery,
             observers: self.observers,
             transcript_observers: self.transcript_observers,
@@ -1761,6 +1774,7 @@ where
     resources: Arc<dyn ToolResources>,
     cancellation: Option<CancellationHandle>,
     mutators: Vec<Arc<dyn LoopMutator>>,
+    inference_recovery: Option<InferenceRecoveryPolicy>,
     context_recovery: Option<ContextRecoveryPolicy>,
     observers: Vec<Arc<dyn LoopObserver>>,
     transcript_observers: Vec<Arc<dyn TranscriptObserver>>,
@@ -2447,6 +2461,7 @@ where
 
         use tracing::Instrument;
         let mut recovery = None;
+        let mut backoff = self.inference_recovery;
         let (mut result, saw_tool_call, latest_usage, chat_span) = 'generation: loop {
             let session = self
                 .session
@@ -2550,10 +2565,15 @@ where
                 Err(error) => {
                     record_inference_error(&chat_span, &error);
                     drop(chat_span);
-                    match self
-                        .recover_context(&error, &turn_id, cancellation.clone(), &mut recovery)
-                        .await
+                    let retry = if let Some(policy) =
+                        backoff.as_mut().filter(|_| retry::transient(&error))
                     {
+                        policy.wait(recovery, cancellation.clone()).await
+                    } else {
+                        self.recover_context(&error, &turn_id, cancellation.clone(), &mut recovery)
+                            .await
+                    };
+                    match retry {
                         Ok(true) => continue 'generation,
                         Ok(false) => return Err(error),
                         Err(LoopError::Cancelled) => {
@@ -2591,74 +2611,102 @@ where
 
             let mut emitted_output = false;
             let mut saw_tool_call = false;
-            let mut finished_result = None;
+            let mut pending_output = false;
             let mut latest_usage = None;
             let mut streamed_content = cancellation
                 .is_some()
                 .then(StreamedAssistantContent::default);
 
-            while let Some(event) = match recovery_bound(
-                turn.next_event(cancellation.clone())
-                    .instrument(chat_span.clone()),
-                recovery,
-                cancellation.clone(),
-            )
-            .await
-            {
-                Ok(event) => event,
-                Err(LoopError::Cancelled) => {
-                    record_inference_error(&chat_span, &LoopError::Cancelled);
-                    turn.on_cancelled();
-                    self.task_manager
-                        .on_turn_interrupted(&turn_id)
-                        .await
-                        .map_err(|error| LoopError::Tool(ToolError::Internal(error.to_string())))?;
-                    return self.finish_cancelled(
-                        turn_id,
-                        interrupted_stream_items(streamed_content.as_ref()),
-                    );
-                }
-                Err(error) => {
-                    record_inference_error(&chat_span, &error);
-                    drop(chat_span);
-                    drop(turn);
-                    if emitted_output || (latest_usage.is_some() && !self.allow_supersession) {
-                        return Err(error);
+            let result = loop {
+                let event = match recovery_bound(
+                    turn.next_event(cancellation.clone())
+                        .instrument(chat_span.clone()),
+                    recovery,
+                    cancellation.clone(),
+                )
+                .await
+                {
+                    Ok(Some(event)) => event,
+                    Err(LoopError::Cancelled) => {
+                        record_inference_error(&chat_span, &LoopError::Cancelled);
+                        turn.on_cancelled();
+                        self.task_manager
+                            .on_turn_interrupted(&turn_id)
+                            .await
+                            .map_err(|error| {
+                                LoopError::Tool(ToolError::Internal(error.to_string()))
+                            })?;
+                        return self.finish_cancelled(
+                            turn_id,
+                            interrupted_stream_items(streamed_content.as_ref()),
+                        );
                     }
-                    match self
-                        .recover_context(&error, &turn_id, cancellation.clone(), &mut recovery)
-                        .await
-                    {
-                        Ok(true) => {
-                            if latest_usage.is_some() {
+                    failure => {
+                        // Only a real EOF is retryable; never infer it from provider text.
+                        let premature_end = failure.is_ok();
+                        let error = failure.err().unwrap_or_else(|| {
+                            LoopError::Provider("model turn ended without a Finished event".into())
+                        });
+                        record_inference_error(&chat_span, &error);
+                        drop(chat_span);
+                        drop(turn);
+                        let visible = pending_output || latest_usage.is_some();
+                        if visible && !self.allow_supersession {
+                            return Err(error);
+                        }
+                        let retry = if let Some(policy) = backoff
+                            .as_mut()
+                            .filter(|_| premature_end || retry::transient(&error))
+                        {
+                            if visible {
                                 self.emit(AgentEvent::ResponseAttemptSuperseded);
                             }
-                            continue 'generation;
+                            policy.wait(recovery, cancellation.clone()).await
+                        } else if !emitted_output {
+                            let recovered = self
+                                .recover_context(
+                                    &error,
+                                    &turn_id,
+                                    cancellation.clone(),
+                                    &mut recovery,
+                                )
+                                .await;
+                            if matches!(recovered, Ok(true)) && visible {
+                                self.emit(AgentEvent::ResponseAttemptSuperseded);
+                            }
+                            recovered
+                        } else {
+                            return Err(error);
+                        };
+                        match retry {
+                            Ok(true) => continue 'generation,
+                            Ok(false) => return Err(error),
+                            Err(LoopError::Cancelled) => {
+                                self.task_manager
+                                    .on_turn_interrupted(&turn_id)
+                                    .await
+                                    .map_err(|error| {
+                                        LoopError::Tool(ToolError::Internal(error.to_string()))
+                                    })?;
+                                return self
+                                    .finish_cancelled(turn_id, interrupted_assistant_items());
+                            }
+                            Err(error) => return Err(error),
                         }
-                        Ok(false) => return Err(error),
-                        Err(LoopError::Cancelled) => {
-                            self.task_manager
-                                .on_turn_interrupted(&turn_id)
-                                .await
-                                .map_err(|error| {
-                                    LoopError::Tool(ToolError::Internal(error.to_string()))
-                                })?;
-                            return self.finish_cancelled(turn_id, interrupted_assistant_items());
-                        }
-                        Err(error) => return Err(error),
                     }
-                }
-            } {
-                // Every delta and tool-call event is output, including empty deltas.
-                // Supersession never resets this guard.
-                emitted_output |= matches!(
+                };
+                // Context rejection recovery forbids any prior output. Generation
+                // retries only need to supersede events still visible to the consumer.
+                pending_output |= matches!(
                     event,
                     ModelTurnEvent::Delta(_)
                         | ModelTurnEvent::ToolCall(_)
                         | ModelTurnEvent::Finished(_)
                 );
+                emitted_output |= pending_output;
                 let attempt_superseded = matches!(event, ModelTurnEvent::ResponseAttemptSuperseded);
                 if attempt_superseded {
+                    pending_output = false;
                     saw_tool_call = false;
                     latest_usage = None;
                     if let Some(content) = &mut streamed_content {
@@ -2705,18 +2753,9 @@ where
                     ModelTurnEvent::ResponseAttemptSuperseded => {
                         unreachable!("response-attempt supersession is handled before cancellation")
                     }
-                    ModelTurnEvent::Finished(result) => {
-                        finished_result = Some(result);
-                        break;
-                    }
+                    ModelTurnEvent::Finished(result) => break result,
                 }
-            }
-
-            let result = finished_result.ok_or_else(|| {
-                let error = LoopError::Provider("model turn ended without a Finished event".into());
-                record_inference_error(&chat_span, &error);
-                error
-            })?;
+            };
             break 'generation (result, saw_tool_call, latest_usage, chat_span);
         };
         result.usage = merge_usage(result.usage, latest_usage);
@@ -5219,6 +5258,15 @@ async fn recovery_bound<T>(
     let Some(info) = recovery else {
         return future.await;
     };
+    cancellable_recovery(future, Some(info), cancellation).await
+}
+
+// Backoff is always interruptible, even outside context recovery.
+async fn cancellable_recovery<T>(
+    future: impl std::future::Future<Output = Result<T, LoopError>>,
+    recovery: Option<ContextRecoveryInfo>,
+    cancellation: Option<TurnCancellation>,
+) -> Result<T, LoopError> {
     let cancelled = async {
         match cancellation {
             Some(cancellation) => cancellation.cancelled().await,
@@ -5229,10 +5277,19 @@ async fn recovery_bound<T>(
     use std::task::Poll;
 
     let mut cancelled = std::pin::pin!(cancelled);
-    let mut deadline = std::pin::pin!(futures_timer::Delay::new(
-        info.deadline
-            .saturating_duration_since(std::time::Instant::now()),
-    ));
+    let deadline = async {
+        match recovery {
+            Some(info) => {
+                futures_timer::Delay::new(
+                    info.deadline
+                        .saturating_duration_since(std::time::Instant::now()),
+                )
+                .await
+            }
+            None => std::future::pending().await,
+        }
+    };
+    let mut deadline = std::pin::pin!(deadline);
     let mut future = std::pin::pin!(future);
     std::future::poll_fn(|cx| {
         // Cancellation wins over timeout, and both win over model/mutator
@@ -5241,7 +5298,9 @@ async fn recovery_bound<T>(
         if cancelled.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Err(LoopError::Cancelled));
         }
-        if std::time::Instant::now() >= info.deadline || deadline.as_mut().poll(cx).is_ready() {
+        if recovery.is_some_and(|info| std::time::Instant::now() >= info.deadline)
+            || deadline.as_mut().poll(cx).is_ready()
+        {
             return Poll::Ready(Err(LoopError::ContextRecoveryDeadlineExceeded));
         }
         future.as_mut().poll(cx)

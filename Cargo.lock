@@ -106,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-adapter-completions"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "agentkit-core",
  "agentkit-http",
@@ -169,7 +169,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-http"
-version = "0.10.7"
+version = "0.10.8"
 dependencies = [
  "async-trait",
  "bytes",
@@ -191,7 +191,9 @@ dependencies = [
 name = "agentkit-integration-tests"
 version = "0.10.5"
 dependencies = [
+ "agentkit-adapter-completions",
  "agentkit-core",
+ "agentkit-http",
  "agentkit-loop",
  "agentkit-mcp",
  "agentkit-task-manager",
@@ -200,6 +202,7 @@ dependencies = [
  "agentkit-tools-derive",
  "async-trait",
  "axum",
+ "futures-util",
  "pretty_assertions",
  "rmcp",
  "ron",
@@ -211,7 +214,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-loop"
-version = "0.11.3"
+version = "0.11.4"
 dependencies = [
  "agentkit-core",
  "agentkit-task-manager",
@@ -264,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-provider-anthropic"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "agentkit-core",
  "agentkit-http",
@@ -294,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-provider-cerebras"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "agentkit-core",
  "agentkit-http",
@@ -315,7 +318,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-provider-gemini"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "agentkit-core",
  "agentkit-http",
@@ -369,7 +372,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-provider-openai"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "agentkit-adapter-completions",
  "agentkit-core",

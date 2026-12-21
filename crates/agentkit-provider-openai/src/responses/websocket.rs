@@ -4,9 +4,10 @@ use futures_util::{FutureExt, SinkExt, StreamExt};
 use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{
-        Message,
+        Error as WsError, Message,
+        error::ProtocolError,
         handshake::{client::generate_key, derive_accept_key},
-        protocol::{Role, WebSocketConfig},
+        protocol::{Role, WebSocketConfig, frame::coding::CloseCode},
     },
 };
 
@@ -296,9 +297,29 @@ impl Connection {
                     .stream
                     .flush()
                     .await
-                    .map_err(|_| HttpError::Other("WebSocket pong failed".into()))?,
+                    .map_err(|_| HttpError::Body("WebSocket pong failed".into()))?,
                 Some(Ok(Message::Pong(_))) => {}
+                Some(Ok(Message::Close(Some(frame))))
+                    if !matches!(
+                        frame.code,
+                        CloseCode::Normal
+                            | CloseCode::Away
+                            | CloseCode::Error
+                            | CloseCode::Restart
+                            | CloseCode::Again
+                    ) =>
+                {
+                    return Err(HttpError::Other("WebSocket request rejected".into()));
+                }
                 Some(Ok(Message::Close(_))) | None => return Ok(None),
+                Some(Err(
+                    WsError::Io(_)
+                    | WsError::ConnectionClosed
+                    | WsError::AlreadyClosed
+                    | WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake),
+                )) => {
+                    return Err(HttpError::Body("WebSocket disconnected".into()));
+                }
                 _ => {
                     return Err(HttpError::Other(
                         "invalid or failed Responses WebSocket message".into(),
@@ -374,7 +395,7 @@ pub(super) async fn send(
     let request = serialize_request(context, &mut value);
     zeroize_encrypted_content(&mut value);
     let request = request?;
-    // Once send is polled, delivery is ambiguous. Never retry send/timeout errors.
+    // Once send is polled, delivery is ambiguous. The caller checks replay policy.
     context.websocket_sent = true;
     run_bounded_http(
         async {
@@ -486,17 +507,11 @@ async fn connect(
         return Ok(None);
     }
     if status != StatusCode::SWITCHING_PROTOCOLS {
-        return Err(AttemptFailure {
-            error: Box::new(provider_error(
-                ProviderFailureReason::HttpStatus,
-                ProviderClassification {
-                    http_status: Some(status.as_u16()),
-                    ..ProviderClassification::default()
-                },
-            )),
-            retryable: retryable_response_status(status, context.config.profile),
-            headers: retry_headers(response.headers()),
-        });
+        let headers = retry_headers(response.headers());
+        let body = response
+            .bytes_stream()
+            .map(|chunk| chunk.map_err(HttpError::body));
+        return Err(status_failure(&context.config, status, headers, Box::pin(body)).await);
     }
     validate_handshake(response.headers(), &key)?;
     if context.config.profile == OpenAIResponsesProfile::ChatGptPrivate

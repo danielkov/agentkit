@@ -68,6 +68,10 @@ backoff and validated `Retry-After`/rate-limit reset hints. Adapters retain
 control of replay safety; configuring resilience on `Http` alone does not replay
 requests.
 
+Use `ResilienceConfig::unbounded()` for unattended inference. It removes the total
+wall-clock limit while retaining attempt and idle timeouts. Supply cancellation to
+stop persistent failures. Set `max_retries` to impose an independent retry count.
+
 ## Bring your own client
 
 Any type that implements `HttpClient` plugs in unchanged. This is the seam

@@ -123,7 +123,7 @@ impl CerebrasAdapter {
         self.with_authentication(Authentication::new(provider))
     }
 
-    /// Enables request and pre-visible-output stream retries and timeouts.
+    /// Enables request and stream retries and timeouts.
     pub fn with_resilience(mut self, resilience: ResilienceConfig) -> Self {
         Arc::make_mut(&mut self.config).resilience = Some(resilience);
         self
@@ -157,7 +157,7 @@ pub struct CerebrasSession {
     client: Http,
     config: Arc<CerebrasConfig>,
     rate_limit_slot: Arc<Mutex<Option<RateLimitSnapshot>>>,
-    _session_config: SessionConfig,
+    allow_supersession: bool,
 }
 
 /// A single Cerebras chat-completions turn in progress.
@@ -182,6 +182,7 @@ struct StreamingState {
     pending: VecDeque<ModelTurnEvent>,
     eof: bool,
     visible_output: bool,
+    allow_supersession: bool,
     detect_truncation: bool,
     idle_timeout: Option<Duration>,
     deadline: Option<LogicalDeadline>,
@@ -237,7 +238,7 @@ impl RequestExecutor {
     ) -> Self {
         let deadline = resilience
             .as_ref()
-            .map(|resilience| LogicalDeadline::new(resilience.retry_budget));
+            .and_then(ResilienceConfig::logical_deadline);
         Self {
             client: client.clone(),
             authentication,
@@ -247,6 +248,12 @@ impl RequestExecutor {
             deadline,
             retries_used: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    fn attempt_timeout(&self) -> Option<Duration> {
+        self.resilience
+            .as_ref()
+            .and_then(|config| config.attempt_timeout)
     }
 
     async fn authentication_attempt(&self) -> Result<AuthenticationAttempt, HttpError> {
@@ -260,7 +267,7 @@ impl RequestExecutor {
         }
         let attempt = run_bounded(
             self.authentication.authenticate(None),
-            None,
+            self.attempt_timeout(),
             self.deadline.as_ref(),
             "authentication",
         )
@@ -276,7 +283,7 @@ impl RequestExecutor {
     async fn reauthenticate(&self, previous: AuthenticationAttempt) -> Result<(), HttpError> {
         let next = run_bounded(
             self.authentication.authenticate(Some(&previous)),
-            None,
+            self.attempt_timeout(),
             self.deadline.as_ref(),
             "reauthentication",
         )
@@ -293,7 +300,7 @@ impl RequestExecutor {
         let maximum = self.resilience.as_ref()?.max_retries;
         self.retries_used
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
-                (used < maximum).then_some(used + 1)
+                (used < maximum).then(|| used + 1)
             })
             .ok()
     }
@@ -335,10 +342,7 @@ impl RequestExecutor {
         &self,
         request: agentkit_http::HttpRequest,
     ) -> Result<HttpResponse, HttpError> {
-        let timeout = self
-            .resilience
-            .as_ref()
-            .and_then(|config| config.attempt_timeout);
+        let timeout = self.attempt_timeout();
         run_bounded(
             self.client.execute(request),
             timeout,
@@ -349,12 +353,22 @@ impl RequestExecutor {
     }
 
     async fn read_response_bytes(&self, response: HttpResponse) -> Result<Bytes, HttpError> {
-        let timeout = self
+        let timeout = self.attempt_timeout();
+        let idle = self
             .resilience
             .as_ref()
-            .and_then(|config| config.attempt_timeout);
+            .and_then(|config| config.stream_idle_timeout);
         run_bounded(
-            response.bytes(),
+            async {
+                let mut body = response.bytes_stream();
+                let mut bytes = Vec::new();
+                while let Some(chunk) =
+                    next_body_chunk_bounded(&mut body, idle, self.deadline.as_ref()).await?
+                {
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok(Bytes::from(bytes))
+            },
             timeout,
             self.deadline.as_ref(),
             "HTTP response body",
@@ -362,21 +376,13 @@ impl RequestExecutor {
         .await
     }
 
+    #[cfg(feature = "batch")]
     pub(crate) async fn read_response_text(
         &self,
         response: HttpResponse,
     ) -> Result<String, HttpError> {
-        let timeout = self
-            .resilience
-            .as_ref()
-            .and_then(|config| config.attempt_timeout);
-        run_bounded(
-            response.text(),
-            timeout,
-            self.deadline.as_ref(),
-            "HTTP response body",
-        )
-        .await
+        let bytes = self.read_response_bytes(response).await?;
+        String::from_utf8(bytes.to_vec()).map_err(HttpError::body)
     }
 
     pub(crate) async fn execute<F>(&self, build: F) -> Result<HttpResponse, HttpError>
@@ -586,11 +592,21 @@ impl InferenceRequest {
         Ok(response)
     }
 
+    async fn read_body(&self, response: HttpResponse) -> Result<String, HttpError> {
+        let mut integrity = TruncatedStreamDetector::from_headers(response.headers());
+        let bytes = self.executor.read_response_bytes(response).await?;
+        if self.config.resilience.is_some() {
+            integrity.observe(&bytes);
+            integrity.finish()?;
+        }
+        String::from_utf8(bytes.to_vec()).map_err(|error| {
+            HttpError::Other(format!("invalid UTF-8 in Cerebras response: {error}"))
+        })
+    }
+
     async fn replay_stream(&self) -> Result<(BodyStream, TruncatedStreamDetector), LoopError> {
         let retry_number = self.executor.reserve_retry().ok_or_else(|| {
-            LoopError::Provider(
-                "Cerebras stream failed before output and retry budget is exhausted".into(),
-            )
+            LoopError::Provider("Cerebras stream failed and retry budget is exhausted".into())
         })?;
         self.executor
             .wait_before_retry(retry_number, None)
@@ -617,7 +633,7 @@ impl ModelAdapter for CerebrasAdapter {
             client: self.client.clone(),
             config: self.config.clone(),
             rate_limit_slot: self.last_rate_limit.clone(),
-            _session_config: config,
+            allow_supersession: config.consumer_capabilities.response_attempt_supersession,
         })
     }
 
@@ -713,6 +729,7 @@ impl ModelSession for CerebrasSession {
                             pending: VecDeque::new(),
                             eof: false,
                             visible_output: false,
+                            allow_supersession: self.allow_supersession,
                             detect_truncation: config.resilience.is_some(),
                             idle_timeout,
                             deadline: inference_request.executor.deadline.clone(),
@@ -722,11 +739,7 @@ impl ModelSession for CerebrasSession {
                     });
                 }
 
-                let body_text = match inference_request
-                    .executor
-                    .read_response_text(response)
-                    .await
-                {
+                let body_text = match inference_request.read_body(response).await {
                     Ok(body) => body,
                     Err(error) if is_retryable_body_read(status, &error) => {
                         if let Some(retry_number) = inference_request.executor.reserve_retry() {
@@ -799,36 +812,7 @@ impl ModelTurn for CerebrasTurn {
         }
         match &mut self.inner {
             TurnInner::Buffered { events } => Ok(events.pop_front()),
-            TurnInner::Streaming(state) => {
-                let StreamingState {
-                    body,
-                    decoder,
-                    translator,
-                    pending,
-                    eof,
-                    visible_output,
-                    detect_truncation,
-                    idle_timeout,
-                    deadline,
-                    integrity,
-                    replay,
-                } = state.as_mut();
-                next_streaming_event(
-                    body,
-                    decoder,
-                    translator,
-                    pending,
-                    eof,
-                    visible_output,
-                    *detect_truncation,
-                    *idle_timeout,
-                    deadline.as_ref(),
-                    integrity,
-                    replay,
-                    cancellation,
-                )
-                .await
-            }
+            TurnInner::Streaming(state) => next_streaming_event(state, cancellation).await,
         }
     }
 }
@@ -853,21 +837,24 @@ async fn next_stream_chunk(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn next_streaming_event(
-    body: &mut BodyStream,
-    decoder: &mut SseDecoder,
-    translator: &mut EventTranslator,
-    pending: &mut VecDeque<ModelTurnEvent>,
-    eof: &mut bool,
-    visible_output: &mut bool,
-    detect_truncation: bool,
-    idle_timeout: Option<Duration>,
-    deadline: Option<&LogicalDeadline>,
-    integrity: &mut TruncatedStreamDetector,
-    replay: &mut Option<StreamReplay>,
+    state: &mut StreamingState,
     cancellation: Option<TurnCancellation>,
 ) -> Result<Option<ModelTurnEvent>, LoopError> {
+    let StreamingState {
+        body,
+        decoder,
+        translator,
+        pending,
+        eof,
+        visible_output,
+        allow_supersession,
+        detect_truncation,
+        idle_timeout,
+        deadline,
+        integrity,
+        replay,
+    } = state;
     loop {
         if let Some(event) = pending.pop_front() {
             *visible_output = true;
@@ -877,14 +864,20 @@ async fn next_streaming_event(
             return Ok(None);
         }
 
-        let chunk = next_stream_chunk(body, idle_timeout, deadline, cancellation.as_ref()).await?;
+        let chunk = next_stream_chunk(
+            body,
+            *idle_timeout,
+            deadline.as_ref(),
+            cancellation.as_ref(),
+        )
+        .await?;
         let failure = match chunk {
             Ok(Some(bytes)) => {
                 integrity.observe(&bytes);
-                let text = std::str::from_utf8(&bytes).map_err(|e| {
+                let records = decoder.feed_bytes(&bytes).map_err(|e| {
                     LoopError::Provider(format!("invalid UTF-8 in Cerebras stream: {e}"))
                 })?;
-                for sse in decoder.feed(text) {
+                for sse in records {
                     for event in translator
                         .handle(&sse)
                         .map_err(|e| LoopError::Provider(e.to_string()))?
@@ -894,7 +887,7 @@ async fn next_streaming_event(
                 }
                 None
             }
-            Ok(None) if !detect_truncation => {
+            Ok(None) if !*detect_truncation && !decoder.has_incomplete_utf8() => {
                 *eof = true;
                 None
             }
@@ -919,11 +912,16 @@ async fn next_streaming_event(
         let Some(failure) = failure else {
             continue;
         };
-        if *visible_output || replay.is_none() {
+        if *visible_output && !*allow_supersession {
             return Err(failure);
         }
 
-        let replay_future = replay.as_mut().expect("checked above")();
+        let Some(reopen) = replay else {
+            return Err(failure);
+        };
+        // Release the failed connection before waiting for another one.
+        *body = Box::pin(futures_util::stream::empty());
+        let replay_future = reopen();
         futures_util::pin_mut!(replay_future);
         let replayed = if let Some(cancellation) = cancellation.as_ref() {
             let cancelled = cancellation.cancelled();
@@ -941,6 +939,9 @@ async fn next_streaming_event(
         *translator = EventTranslator::new();
         pending.clear();
         *eof = false;
+        if std::mem::take(visible_output) {
+            return Ok(Some(ModelTurnEvent::ResponseAttemptSuperseded));
+        }
     }
 }
 
@@ -1078,7 +1079,7 @@ mod tests {
         let resilience = ResilienceConfig {
             initial_backoff: Duration::ZERO,
             max_backoff: Duration::ZERO,
-            ..ResilienceConfig::default()
+            ..ResilienceConfig::unbounded()
         };
         let executor =
             RequestExecutor::new(&http, Authentication::bearer("unused"), Some(resilience));
@@ -1129,6 +1130,128 @@ mod tests {
         assert!(body.next().await.is_none());
     }
 
+    struct StreamFaults(AtomicUsize);
+
+    #[async_trait]
+    impl HttpClient for StreamFaults {
+        async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+            let text = |value: &str| {
+                let chunk = serde_json::json!({"choices":[{"index":0,"delta":{"content":value}}]});
+                format!("data: {chunk}\n\n")
+            };
+            let mut headers = HeaderMap::new();
+            let body: BodyStream = match self.0.fetch_add(1, Ordering::SeqCst) {
+                0 => Box::pin(stream::iter([
+                    Ok(Bytes::from(text("reset"))),
+                    Err(HttpError::body(std::io::Error::other("reset"))),
+                ])),
+                1 => return Err(HttpError::request(std::io::Error::other("open"))),
+                2 => {
+                    headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("9999"));
+                    Box::pin(stream::iter([
+                        Ok(Bytes::from(text("short"))),
+                        Ok(Bytes::from_static(b"data: \xf0")),
+                    ]))
+                }
+                3 => {
+                    Box::pin(stream::iter([Ok(Bytes::from(text("idle")))]).chain(stream::pending()))
+                }
+                4 => Box::pin(stream::empty()),
+                5 => {
+                    let complete = format!("{}data: [DONE]\n\n", text("🌱"));
+                    Box::pin(stream::iter(
+                        complete
+                            .into_bytes()
+                            .into_iter()
+                            .map(|b| Ok(Bytes::from(vec![b]))),
+                    ))
+                }
+                _ => panic!("unexpected replay"),
+            };
+            Ok(HttpResponse::new(
+                StatusCode::OK,
+                headers,
+                request.url,
+                body,
+            ))
+        }
+    }
+
+    async fn fault_turn(idle: Option<Duration>) -> CerebrasTurn {
+        let adapter = CerebrasAdapter::with_client(
+            CerebrasConfig::new("key", "model").unwrap(),
+            Http::from_arc(Arc::new(StreamFaults(AtomicUsize::new(0)))),
+        )
+        .unwrap()
+        .with_resilience(ResilienceConfig {
+            stream_idle_timeout: idle,
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+            ..ResilienceConfig::unbounded()
+        });
+        let mut session = adapter
+            .start_session(SessionConfig::new("session").with_response_attempt_supersession())
+            .await
+            .unwrap();
+        let request = TurnRequest {
+            session_id: agentkit_core::SessionId::new("session"),
+            turn_id: agentkit_core::TurnId::new("turn"),
+            transcript: vec![],
+            available_tools: vec![],
+            cache: None,
+            metadata: agentkit_core::MetadataMap::new(),
+        };
+        session.begin_turn(request, None).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn partial_stream_recovers_across_reset_open_truncation_idle_and_split_utf8() {
+        let mut turn = fault_turn(Some(Duration::from_millis(10))).await;
+        let mut seen = vec![];
+        while let Some(event) = turn.next_event(None).await.unwrap() {
+            match event {
+                ModelTurnEvent::Delta(agentkit_core::Delta::BeginPart { .. }) => {
+                    seen.push("begin".into())
+                }
+                ModelTurnEvent::Delta(agentkit_core::Delta::AppendText { chunk, .. }) => {
+                    seen.push(chunk)
+                }
+                ModelTurnEvent::ResponseAttemptSuperseded => seen.push("discard".into()),
+                ModelTurnEvent::Finished(result) => {
+                    assert!(
+                        matches!(&result.output_items[0].parts[..], [agentkit_core::Part::Text(text)] if text.text == "🌱")
+                    );
+                    seen.push("done".into());
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            seen,
+            [
+                "begin", "reset", "discard", "begin", "short", "discard", "begin", "idle",
+                "discard", "begin", "🌱", "done"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_unbounded_replacement_stream() {
+        let mut turn = fault_turn(None).await;
+        while let Some(event) = turn.next_event(None).await.unwrap() {
+            if matches!(event, ModelTurnEvent::Delta(agentkit_core::Delta::AppendText { chunk, .. }) if chunk == "idle")
+            {
+                break;
+            }
+        }
+        let controller = CancellationController::new();
+        let next = turn.next_event(Some(TurnCancellation::new(controller.handle())));
+        futures_util::pin_mut!(next);
+        assert!(futures_util::poll!(&mut next).is_pending());
+        controller.interrupt();
+        assert!(matches!(next.await, Err(LoopError::Cancelled)));
+    }
+
     fn streaming_turn_from(chunks: Vec<&'static str>) -> CerebrasTurn {
         let body: BodyStream = Box::pin(stream::iter(
             chunks
@@ -1143,6 +1266,7 @@ mod tests {
                 pending: VecDeque::new(),
                 eof: false,
                 visible_output: false,
+                allow_supersession: false,
                 detect_truncation: false,
                 idle_timeout: None,
                 deadline: None,
@@ -1171,12 +1295,12 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn streaming_turn_never_replays_after_visible_output() {
+    async fn streaming_turn_without_opt_in_does_not_replay_after_visible_output() {
         let body: BodyStream = Box::pin(stream::iter(vec![
             Ok(Bytes::from_static(
                 b"data: {\"id\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n",
             )),
-            Err(HttpError::Other("stream failed".into())),
+            Err(HttpError::body(std::io::Error::other("reset"))),
         ]));
         let replay_count = Arc::new(AtomicUsize::new(0));
         let count = replay_count.clone();
@@ -1192,6 +1316,7 @@ mod tests {
                 pending: VecDeque::new(),
                 eof: false,
                 visible_output: false,
+                allow_supersession: false,
                 detect_truncation: false,
                 idle_timeout: None,
                 deadline: None,
@@ -1231,6 +1356,7 @@ mod tests {
                 pending: VecDeque::new(),
                 eof: false,
                 visible_output: false,
+                allow_supersession: false,
                 detect_truncation: true,
                 idle_timeout: None,
                 deadline: None,
