@@ -154,6 +154,7 @@ fn replay_request(
         resilience,
         deadline,
         retries_used: Arc::new(AtomicUsize::new(0)),
+        unknown_throttles: Arc::default(),
     }
 }
 
@@ -259,6 +260,7 @@ fn logical_retry_budget_bounds_authentication_attempt_body_backoff_and_stream() 
             deadline: Some(LogicalDeadline::new(attempt_config.retry_budget)),
             resilience: Some(attempt_config),
             retries_used: Arc::new(AtomicUsize::new(0)),
+            unknown_throttles: Arc::default(),
         };
         assert_budget(attempt_request.open_response().await.unwrap_err());
 
@@ -661,6 +663,34 @@ fn unbounded_budget_still_limits_authentication_refresh_and_buffered_idle() {
                 ..
             })
         ));
+    });
+}
+
+#[test]
+fn previous_server_errors_do_not_exhaust_unknown_throttle_retries() {
+    block_on(async {
+        let client = Arc::new(SequenceClient {
+            statuses: std::sync::Mutex::new(VecDeque::from([
+                StatusCode::SERVICE_UNAVAILABLE,
+                StatusCode::SERVICE_UNAVAILABLE,
+                StatusCode::SERVICE_UNAVAILABLE,
+                StatusCode::TOO_MANY_REQUESTS,
+                StatusCode::OK,
+            ])),
+            bodies: std::sync::Mutex::new(Vec::new()),
+        });
+        let request = replay_request(
+            client,
+            None,
+            Some(ResilienceConfig {
+                initial_backoff: Duration::ZERO,
+                ..ResilienceConfig::unbounded()
+            }),
+        );
+        assert_eq!(
+            request.open_response().await.unwrap().status(),
+            StatusCode::OK
+        );
     });
 }
 

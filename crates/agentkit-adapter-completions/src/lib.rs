@@ -349,6 +349,7 @@ struct ReplayRequest<P: CompletionsProvider> {
     resilience: Option<ResilienceConfig>,
     deadline: Option<LogicalDeadline>,
     retries_used: Arc<AtomicUsize>,
+    unknown_throttles: Arc<AtomicUsize>,
 }
 
 fn provider_failure(reason: ProviderFailureReason, upstream: ProviderClassification) -> LoopError {
@@ -387,7 +388,7 @@ fn classify_rate_limit(value: &Value) -> ProviderClassification {
 async fn check_rate_limit(
     response: HttpResponse,
     config: &ResilienceConfig,
-    retry_number: usize,
+    unknown_throttles: &AtomicUsize,
 ) -> Result<(), LoopError> {
     use UpstreamErrorKind as Kind;
     let read = async move {
@@ -408,7 +409,7 @@ async fn check_rate_limit(
     // Plain-text and empty 429s are common at gateways. Give them a few
     // retries without assuming an unknown billing refusal will ever clear.
     let unknown = || {
-        if retry_number < 3 {
+        if unknown_throttles.fetch_add(1, Ordering::Relaxed) < 3 {
             Ok(())
         } else {
             Err(LoopError::Provider(
@@ -638,7 +639,7 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
                             && let Some(config) =
                                 self.resilience.as_ref().filter(|c| c.is_unbounded())
                         {
-                            check_rate_limit(response, config, retry_number).await?;
+                            check_rate_limit(response, config, &self.unknown_throttles).await?;
                         } else {
                             drop(response);
                         }
@@ -756,6 +757,7 @@ impl<P: CompletionsProvider + 'static> ModelSession for CompletionsSession<P> {
                 resilience: self.resilience.clone(),
                 deadline: deadline.clone(),
                 retries_used: Arc::new(AtomicUsize::new(0)),
+                unknown_throttles: Arc::default(),
             };
 
             loop {

@@ -190,7 +190,6 @@ struct StreamingState {
     replay: Option<StreamReplay>,
     reopening: Option<ReplayFuture>,
     progress_started: Option<Instant>,
-    retry_after: Option<Duration>,
 }
 
 #[cfg(any(feature = "batch", test))]
@@ -742,14 +741,12 @@ impl ModelSession for CerebrasSession {
             loop {
                 let response = inference_request.open_response().await?;
                 let status = response.status();
-                if config.resilience.is_none() {
+                if config.resilience.is_none() && is_retryable_status(status) {
                     self.retry_after = retry_hint(response.headers());
-                    if is_retryable_status(status) {
-                        return Err(transient_failure(
-                            ProviderFailureReason::HttpStatus,
-                            Some(status.as_u16()),
-                        ));
-                    }
+                    return Err(transient_failure(
+                        ProviderFailureReason::HttpStatus,
+                        Some(status.as_u16()),
+                    ));
                 }
                 if config.streaming && status.is_success() {
                     let integrity = TruncatedStreamDetector::from_headers(response.headers());
@@ -780,7 +777,6 @@ impl ModelSession for CerebrasSession {
                             idle_timeout,
                             progress_started: None,
                             reopening: None,
-                            retry_after: self.retry_after,
                             deadline: inference_request.executor.deadline.clone(),
                             integrity,
                             replay,
@@ -855,13 +851,6 @@ impl ModelSession for CerebrasSession {
 
 #[async_trait]
 impl ModelTurn for CerebrasTurn {
-    fn retry_after(&self) -> Option<Duration> {
-        match &self.inner {
-            TurnInner::Streaming(state) => state.retry_after,
-            TurnInner::Buffered { .. } => None,
-        }
-    }
-
     async fn next_event(
         &mut self,
         cancellation: Option<TurnCancellation>,
@@ -918,7 +907,6 @@ async fn next_streaming_event(
         replay,
         reopening,
         progress_started,
-        retry_after: _,
     } = state;
     loop {
         // Keep the reservation and pending send across dropped next_event polls.
@@ -1268,6 +1256,10 @@ mod tests {
                 format!("data: {chunk}\n\n")
             };
             let mut headers = HeaderMap::new();
+            headers.insert(
+                "x-ratelimit-reset-requests-day",
+                HeaderValue::from_static("43200"),
+            );
             let body: BodyStream = match self.0.fetch_add(1, Ordering::SeqCst) {
                 0 => Box::pin(stream::iter([
                     Ok(Bytes::from(text("reset"))),
@@ -1355,10 +1347,14 @@ mod tests {
                     match turn.next_event(None).await {
                         Ok(Some(_)) => continue,
                         Ok(None) => panic!("lost body reset"),
-                        Err(error) => break error,
+                        Err(error) => {
+                            assert_eq!(turn.retry_after(), None);
+                            break error;
+                        }
                     }
                 },
             };
+            assert_eq!(session.retry_after(), None);
             assert_eq!(
                 error.provider_failure().unwrap().reason,
                 ProviderFailureReason::Transport
@@ -1501,7 +1497,6 @@ mod tests {
                 idle_timeout: None,
                 reopening: None,
                 progress_started: None,
-                retry_after: None,
                 deadline: None,
                 integrity: TruncatedStreamDetector::from_headers(&agentkit_http::HeaderMap::new()),
                 replay: None,
@@ -1554,7 +1549,6 @@ mod tests {
                 idle_timeout: None,
                 reopening: None,
                 progress_started: None,
-                retry_after: None,
                 deadline: None,
                 integrity: TruncatedStreamDetector::from_headers(&agentkit_http::HeaderMap::new()),
                 replay: Some(replay),
@@ -1597,7 +1591,6 @@ mod tests {
                 idle_timeout: None,
                 reopening: None,
                 progress_started: None,
-                retry_after: None,
                 deadline: None,
                 integrity: TruncatedStreamDetector::default(),
                 replay: Some(replay),
