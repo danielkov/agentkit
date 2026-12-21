@@ -537,6 +537,7 @@ fn unbounded_recovery_is_cancellable() {
 }
 
 struct RateLimitClient {
+    rejections: usize,
     rejection: &'static str,
     calls: AtomicUsize,
 }
@@ -544,7 +545,7 @@ struct RateLimitClient {
 #[async_trait]
 impl HttpClient for RateLimitClient {
     async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
-        let status = if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+        let status = if self.calls.fetch_add(1, Ordering::SeqCst) < self.rejections {
             StatusCode::TOO_MANY_REQUESTS
         } else {
             StatusCode::OK
@@ -594,6 +595,7 @@ fn unbounded_429_retries_only_transient_rejections() {
             ),
         ] {
             let client = Arc::new(RateLimitClient {
+                rejections: 1,
                 rejection,
                 calls: AtomicUsize::new(0),
             });
@@ -666,14 +668,23 @@ fn unbounded_budget_still_limits_authentication_refresh_and_buffered_idle() {
 fn unknown_gateway_rejection_does_not_replay_forever() {
     block_on(async {
         let client = Arc::new(RateLimitClient {
+            rejections: usize::MAX,
             rejection: r#"{"error":{"code":429,"metadata":{"raw":"private"}}}"#,
             calls: AtomicUsize::new(0),
         });
-        let request = replay_request(client.clone(), None, Some(ResilienceConfig::unbounded()));
+        let request = replay_request(
+            client.clone(),
+            None,
+            Some(ResilienceConfig {
+                initial_backoff: Duration::ZERO,
+                max_backoff: Duration::ZERO,
+                ..ResilienceConfig::unbounded()
+            }),
+        );
         let error = request.open_response().await.unwrap_err();
         assert!(matches!(error, LoopError::Provider(_)));
         assert!(!error.to_string().contains("private"));
-        assert_eq!(client.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(client.calls.load(Ordering::SeqCst), 4);
     });
 }
 

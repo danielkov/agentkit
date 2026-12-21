@@ -387,6 +387,7 @@ fn classify_rate_limit(value: &Value) -> ProviderClassification {
 async fn check_rate_limit(
     response: HttpResponse,
     config: &ResilienceConfig,
+    retry_number: usize,
 ) -> Result<(), LoopError> {
     use UpstreamErrorKind as Kind;
     let read = async move {
@@ -404,9 +405,19 @@ async fn check_rate_limit(
     };
     let limit = Duration::from_secs(2);
     let timeout = config.attempt_timeout.unwrap_or(limit).min(limit);
-    let unknown = || LoopError::Provider("unclassified completions rate limit (429)".into());
+    // Plain-text and empty 429s are common at gateways. Give them a few
+    // retries without assuming an unknown billing refusal will ever clear.
+    let unknown = || {
+        if retry_number < 3 {
+            Ok(())
+        } else {
+            Err(LoopError::Provider(
+                "unclassified completions rate limit (429)".into(),
+            ))
+        }
+    };
     let Ok(Some(value)) = run_bounded(read, Some(timeout), None, "rejection body").await else {
-        return Err(unknown());
+        return unknown();
     };
     let raw = value.pointer("/error/metadata/raw");
     let nested = match raw {
@@ -436,7 +447,7 @@ async fn check_rate_limit(
     }
     let source = inner.unwrap_or(outer);
     if source.code == Kind::Unknown && source.error_type == Kind::Unknown {
-        return Err(unknown());
+        return unknown();
     }
     Ok(())
 }
@@ -627,7 +638,7 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
                             && let Some(config) =
                                 self.resilience.as_ref().filter(|c| c.is_unbounded())
                         {
-                            check_rate_limit(response, config).await?;
+                            check_rate_limit(response, config, retry_number).await?;
                         } else {
                             drop(response);
                         }
