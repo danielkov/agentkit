@@ -72,13 +72,7 @@ impl ResilienceConfig {
         if let Some(hint) = headers.and_then(retry_hint) {
             // Server-directed waits are not exponential backoff. The logical
             // request deadline remains authoritative and bounds this delay.
-            // Never register an overflowing timer for a malformed reset header.
-            let cap = if self.is_unbounded() {
-                Duration::from_secs(24 * 60 * 60)
-            } else {
-                self.retry_budget
-            };
-            return hint.min(cap);
+            return hint.min(self.retry_budget);
         }
         let shift = retry_number.min(31) as u32;
         let cap = self
@@ -242,7 +236,15 @@ where
 /// Sleeps without tying the HTTP abstraction to a particular async runtime.
 /// Dropping the returned future cancels the timer registration.
 pub async fn sleep(duration: Duration) {
-    Delay::new(duration).await;
+    // Segment long server-directed waits: constructing Instant + duration can
+    // overflow. Each segment is still cancellable by dropping this future.
+    const SEGMENT: Duration = Duration::from_secs(24 * 60 * 60);
+    let mut remaining = duration;
+    while remaining > SEGMENT {
+        Delay::new(SEGMENT).await;
+        remaining -= SEGMENT;
+    }
+    Delay::new(remaining).await;
 }
 
 /// Reads one body chunk and fails if the stream stays idle for `timeout`.
@@ -351,11 +353,19 @@ mod tests {
             })
         ));
         let mut headers = HeaderMap::new();
-        headers.insert("retry-after", "1e40".parse().unwrap());
+        headers.insert("retry-after", "172800".parse().unwrap());
         assert_eq!(
             policy.retry_delay(0, Some(&headers)),
-            Duration::from_secs(86400)
+            Duration::from_secs(172800)
         );
+        assert_eq!(
+            ResilienceConfig::default().retry_delay(0, Some(&headers)),
+            Duration::from_secs(60)
+        );
+        headers.insert("retry-after", "1e40".parse().unwrap());
+        let delay = policy.retry_delay(0, Some(&headers));
+        assert_eq!(delay, Duration::MAX);
+        assert!(futures_util::FutureExt::now_or_never(sleep(delay)).is_none());
         assert!(ResilienceConfig::default().logical_deadline().is_some());
     }
 }

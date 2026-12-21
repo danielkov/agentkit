@@ -830,38 +830,32 @@ impl OpenAIResponsesTurn {
                             }
                         }
                     }
-                    Ok(Ok(Some(chunk))) => {
-                        if let Some(total) = self.context.wire_bytes.checked_add(chunk.len()) {
-                            self.context.wire_bytes = total;
-                            if total > self.context.config.limits.max_wire_bytes {
-                                Err(protocol_failure(
-                                    "Responses logical turn exceeds configured wire-byte limit",
-                                ))
-                            } else {
-                                let attempt = self.attempt.as_mut().expect("live attempt is open");
-                                attempt.truncated.observe(&chunk);
-                                match &mut attempt.body {
-                                    LiveBody::Http(_) => attempt.decoder.push(&chunk),
-                                    LiveBody::WebSocket(connection) => {
-                                        let result = attempt.decoder.push_json(&chunk);
-                                        if result.is_ok() {
-                                            connection.observe(
-                                                &chunk,
-                                                &attempt.decoder.state,
-                                                &self.context,
-                                            );
-                                        }
-                                        if result.is_ok() && attempt.decoder.state.terminal {
-                                            attempt.eof = true;
-                                        }
-                                        result
-                                    }
+                    Ok(Ok(Some(chunk))) => charge_wire_bytes(
+                        &mut self.context.wire_bytes,
+                        chunk.len(),
+                        self.context.config.limits.max_wire_bytes,
+                    )
+                    .and_then(|()| {
+                        let attempt = self.attempt.as_mut().expect("live attempt is open");
+                        attempt.truncated.observe(&chunk);
+                        match &mut attempt.body {
+                            LiveBody::Http(_) => attempt.decoder.push(&chunk),
+                            LiveBody::WebSocket(connection) => {
+                                let result = attempt.decoder.push_json(&chunk);
+                                if result.is_ok() {
+                                    connection.observe(
+                                        &chunk,
+                                        &attempt.decoder.state,
+                                        &self.context,
+                                    );
                                 }
+                                if result.is_ok() && attempt.decoder.state.terminal {
+                                    attempt.eof = true;
+                                }
+                                result
                             }
-                        } else {
-                            Err(protocol_failure("Responses wire-byte count overflowed"))
                         }
-                    }
+                    }),
                     Ok(Ok(None)) => {
                         let attempt = self.attempt.as_mut().expect("live attempt is open");
                         attempt.eof = true;
@@ -1895,6 +1889,22 @@ struct ResponsesRequestContext {
     websocket_sent: bool,
 }
 
+fn charge_wire_bytes(
+    wire_bytes: &mut usize,
+    count: usize,
+    limit: usize,
+) -> Result<(), AttemptFailure> {
+    *wire_bytes = wire_bytes
+        .checked_add(count)
+        .ok_or_else(|| protocol_failure("Responses wire-byte count overflowed"))?;
+    if *wire_bytes > limit {
+        return Err(protocol_failure(
+            "Responses logical turn exceeds configured wire-byte limit",
+        ));
+    }
+    Ok(())
+}
+
 impl ResponsesRequestContext {
     fn note_failure(&mut self, failure: &AttemptFailure) -> Result<(), LoopError> {
         self.tracker.note_failure(&failure.error);
@@ -2053,13 +2063,27 @@ async fn open_live_attempt(
             .into_iter()
             .flatten()
             .min();
-        let mut result = attempt_with_timeout(
+        let opened = attempt_with_timeout(
             send_live_attempt(context, cancellation),
             open_timeout,
             logical_deadline.as_ref(),
             cancellation,
         )
         .await;
+        // Optional inspection must not replace a known rejection and its
+        // Retry-After with an opening timeout.
+        let mut result = match opened {
+            Ok(attempt) => Ok(attempt),
+            Err(OpenFailure::Failed(failure)) => Err(failure),
+            Err(OpenFailure::Rejected {
+                status,
+                headers,
+                body,
+            }) => {
+                let remaining = open_timeout.map(|bound| bound.saturating_sub(opened_at.elapsed()));
+                Err(status_failure(context, status, headers, body, remaining, cancellation).await)
+            }
+        };
         if let Err(failure) = &mut result {
             context.note_failure(failure)?;
             if context.websocket_sent {
@@ -2115,10 +2139,25 @@ async fn open_live_attempt(
     }
 }
 
+enum OpenFailure {
+    Failed(AttemptFailure),
+    Rejected {
+        status: StatusCode,
+        headers: Option<HeaderMap>,
+        body: agentkit_http::BodyStream,
+    },
+}
+
+impl From<AttemptFailure> for OpenFailure {
+    fn from(failure: AttemptFailure) -> Self {
+        Self::Failed(failure)
+    }
+}
+
 async fn send_live_attempt(
     context: &mut ResponsesRequestContext,
     cancellation: Option<&TurnCancellation>,
-) -> Result<LiveAttempt, AttemptFailure> {
+) -> Result<LiveAttempt, OpenFailure> {
     deadline_remaining(context.deadline.as_ref())
         .map_err(|error| nonretryable(http_loop_error(error)))?;
     // The transport-neutral request builder only stores the URL string. Reject
@@ -2219,9 +2258,11 @@ async fn send_live_attempt(
     let status = response.status();
     if !status.is_success() {
         let headers = retry_headers(response.headers());
-        return Err(
-            status_failure(&context.config, status, headers, response.bytes_stream()).await,
-        );
+        return Err(OpenFailure::Rejected {
+            status,
+            headers,
+            body: response.bytes_stream(),
+        });
     }
     if response
         .headers()
@@ -2231,7 +2272,8 @@ async fn send_live_attempt(
     {
         return Err(nonretryable(LoopError::Provider(
             "OpenAI Responses response is not text/event-stream".into(),
-        )));
+        ))
+        .into());
     }
     if context.config.profile == OpenAIResponsesProfile::ChatGptPrivate
         && let Some(captured) = validated_turn_state_header(response.headers())?
@@ -2257,13 +2299,15 @@ async fn send_live_attempt(
     ))
 }
 
-// Runs inside attempt_with_timeout, including its cancellation and logical deadline.
 async fn status_failure(
-    config: &OpenAIResponsesConfig,
+    context: &mut ResponsesRequestContext,
     status: StatusCode,
     headers: Option<HeaderMap>,
     mut body: agentkit_http::BodyStream,
+    remaining: Option<Duration>,
+    cancellation: Option<&TurnCancellation>,
 ) -> AttemptFailure {
+    let config = &context.config;
     let mut upstream = ProviderClassification {
         http_status: Some(status.as_u16()),
         ..ProviderClassification::default()
@@ -2277,18 +2321,35 @@ async fn status_failure(
     if status == StatusCode::BAD_REQUEST || (config.unbounded() && retryable) {
         let read = async {
             let mut bytes = Zeroizing::new(Vec::new());
-            while let Some(chunk) = futures_util::StreamExt::next(&mut body).await.transpose()? {
-                if bytes.len().saturating_add(chunk.len()) > 64 * 1024 {
+            while let Some(chunk) = futures_util::StreamExt::next(&mut body).await {
+                let Ok(chunk) = chunk else { return Ok(None) };
+                charge_wire_bytes(
+                    &mut context.wire_bytes,
+                    chunk.len(),
+                    config.limits.max_wire_bytes,
+                )?;
+                let total = bytes.len().saturating_add(chunk.len());
+                if total > config.limits.max_attempt_bytes {
+                    return Err(protocol_failure(
+                        "Responses rejection exceeds configured attempt byte limit",
+                    ));
+                }
+                if total > 64 * 1024 {
                     return Ok(None);
                 }
                 bytes.extend_from_slice(&chunk);
             }
             Ok(serde_json::from_slice::<Value>(&bytes).ok())
         };
-        if let Ok(Some(value)) =
-            run_bounded_http(read, Some(Duration::from_secs(2)), None, "rejection body").await
+        let cap = Duration::from_secs(2);
+        let timeout = remaining.map_or(cap, |time| time.min(cap));
+        match attempt_with_timeout(read, Some(timeout), context.deadline.as_ref(), cancellation)
+            .await
         {
-            upstream = retry::http_classification(&value, status.as_u16());
+            Ok(Some(value)) => upstream = retry::http_classification(&value, status.as_u16()),
+            Ok(None) => {}
+            Err(failure) if failure.retryable => {} // Optional inspection timed out.
+            Err(failure) => return failure,
         }
         retryable &= transient_upstream(upstream);
     }
@@ -2348,19 +2409,20 @@ fn attempt_timeout_failure(_timeout: Duration) -> AttemptFailure {
     }
 }
 
-async fn attempt_with_timeout<F, T>(
+async fn attempt_with_timeout<F, T, E>(
     future: F,
     timeout: Option<Duration>,
     deadline: Option<&LogicalDeadline>,
     cancellation: Option<&TurnCancellation>,
-) -> Result<T, AttemptFailure>
+) -> Result<T, E>
 where
-    F: Future<Output = Result<T, AttemptFailure>>,
+    E: From<AttemptFailure>,
+    F: Future<Output = Result<T, E>>,
 {
     let timed = async {
         let remaining = match deadline_remaining(deadline) {
             Ok(value) => value,
-            Err(error) => return Err(nonretryable(http_loop_error(error))),
+            Err(error) => return Err(nonretryable(http_loop_error(error)).into()),
         };
         let timeout = match (timeout, remaining) {
             (Some(operation), Some(remaining)) => operation.min(remaining),
@@ -2382,9 +2444,10 @@ where
                 Err(nonretryable(http_loop_error(HttpError::Timeout {
                     operation: "logical request retry budget",
                     timeout: deadline.expect("budget timeout has deadline").budget,
-                })))
+                }))
+                .into())
             }
-            Either::Left((_, _)) => Err(attempt_timeout_failure(timeout)),
+            Either::Left((_, _)) => Err(attempt_timeout_failure(timeout).into()),
         }
     };
     match cancellable(timed, cancellation).await {
@@ -2393,7 +2456,8 @@ where
             error: Box::new(error),
             retryable: false,
             headers: None,
-        }),
+        }
+        .into()),
     }
 }
 
@@ -3903,6 +3967,15 @@ fn stable_idempotency_key(session: &str, turn: &str, body: &[u8]) -> String {
 
 fn transport_failure(error: HttpError) -> AttemptFailure {
     let retryable = error.is_retryable_transport();
+    // Protocol rejections must stay terminal under loop transport recovery.
+    if !retryable
+        && matches!(
+            error,
+            HttpError::Other(_) | HttpError::Body(_) | HttpError::Request(_)
+        )
+    {
+        return nonretryable(local_error(ProviderFailureReason::Protocol));
+    }
     AttemptFailure {
         error: Box::new(http_loop_error(error)),
         retryable,

@@ -12,6 +12,7 @@ use serde_json::Value;
 
 /// One accumulator per logical turn; no background task or unbounded queue.
 pub(crate) struct RetryTracker {
+    pub(crate) retry_after: Option<Duration>,
     pub(crate) started_at: Instant,
     pub(crate) accounting: RetryAccounting,
     upstream: ProviderClassification,
@@ -25,6 +26,7 @@ pub(crate) struct RetryTracker {
 impl RetryTracker {
     pub(crate) fn new(observer: Option<Arc<dyn RetryObserver>>) -> Self {
         Self {
+            retry_after: None,
             started_at: Instant::now(),
             accounting: RetryAccounting::default(),
             upstream: ProviderClassification::default(),
@@ -209,12 +211,16 @@ fn google_status_kind(status: Option<&str>) -> UpstreamErrorKind {
 
 /// Produces a sanitized, payload-free [`ProviderClassification`] from a parsed Google API error JSON.
 pub(crate) fn classify_value(value: &Value, status: Option<u16>) -> ProviderClassification {
+    classify(value, status, false)
+}
+
+fn classify(value: &Value, status: Option<u16>, bounded: bool) -> ProviderClassification {
     let error = value.get("error").unwrap_or(&Value::Null);
     let raw_status = error.get("status").and_then(Value::as_str);
     let error_type = google_status_kind(raw_status);
     let mut code = error_type;
 
-    if raw_status == Some("RESOURCE_EXHAUSTED") && is_quota_failure(error) {
+    if raw_status == Some("RESOURCE_EXHAUSTED") && !quota_can_retry(error, bounded) {
         code = UpstreamErrorKind::InsufficientQuota;
     }
 
@@ -244,10 +250,18 @@ pub(crate) fn classify_value(value: &Value, status: Option<u16>) -> ProviderClas
 }
 
 pub(crate) fn classify_http_body(body: Option<&str>, status: u16) -> ProviderClassification {
+    classify_retryable_status(body, status, false)
+}
+
+pub(crate) fn classify_retryable_status(
+    body: Option<&str>,
+    status: u16,
+    bounded: bool,
+) -> ProviderClassification {
     if let Some(body) = body
         && let Ok(value) = serde_json::from_str::<Value>(body)
     {
-        return classify_value(&value, Some(status));
+        return classify(&value, Some(status), bounded);
     }
     ProviderClassification {
         error_type: match status {
@@ -303,16 +317,56 @@ fn is_context_length_message(message: &str) -> bool {
         || lower.contains("request payload size exceeds the limit")
 }
 
-fn is_quota_failure(error: &Value) -> bool {
-    error
-        .get("details")
-        .and_then(Value::as_array)
-        .is_some_and(|details| {
-            details.iter().any(|detail| {
-                detail.get("@type").and_then(Value::as_str)
-                    == Some("type.googleapis.com/google.rpc.QuotaFailure")
-            })
-        })
+// Only explicit replenishment windows justify unlimited retries. A delay
+// hint schedules a retry but says nothing about whether quota can recover.
+fn quota_can_retry(error: &Value, bounded: bool) -> bool {
+    let Some(details) = error.get("details").and_then(Value::as_array) else {
+        return true;
+    };
+    for detail in details {
+        if detail["@type"] != "type.googleapis.com/google.rpc.QuotaFailure" {
+            continue;
+        }
+        let violations = detail["violations"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        if violations.is_empty() && !bounded {
+            return false;
+        }
+        for violation in violations {
+            let limit = &violation["quotaValue"];
+            if limit == "0" || limit == 0 {
+                return false;
+            }
+            let mut replenishes = false;
+            for field in ["quotaId", "quotaMetric", "description"] {
+                let Some(raw) = violation[field].as_str() else {
+                    continue;
+                };
+                let text = raw.to_ascii_lowercase();
+                if [
+                    "billing",
+                    "disabled",
+                    "limit: 0",
+                    "limit is 0",
+                    "non-replenishing",
+                ]
+                .iter()
+                .any(|term| text.contains(term))
+                {
+                    return false;
+                }
+                let id = text.replace([' ', '_', '-'], "");
+                replenishes |= ["persecond", "perminute", "perhour", "perday"]
+                    .iter()
+                    .any(|window| id.contains(window));
+            }
+            if !replenishes && !bounded {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Extracts `google.rpc.RetryInfo.retryDelay` (e.g. `"15s"` or `"2.5s"`) from a

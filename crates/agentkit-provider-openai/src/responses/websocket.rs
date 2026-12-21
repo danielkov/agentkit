@@ -336,7 +336,7 @@ impl Connection {
 pub(super) async fn send(
     context: &mut ResponsesRequestContext,
     headers: HeaderMap,
-) -> Result<Option<LiveAttempt>, AttemptFailure> {
+) -> Result<Option<LiveAttempt>, OpenFailure> {
     // Encode the complete credential-bound transcript first. The connection-local
     // checkpoint is only an optimization, never an alternative source of history.
     let mut value: Value = serde_json::from_slice(&context.body)
@@ -456,7 +456,7 @@ fn serialize_request(
 async fn connect(
     context: &mut ResponsesRequestContext,
     mut headers: HeaderMap,
-) -> Result<Option<Box<Connection>>, AttemptFailure> {
+) -> Result<Option<Box<Connection>>, OpenFailure> {
     headers.remove("idempotency-key"); // WebSocket response.create has no idempotency contract.
     headers.remove("accept");
     headers.remove("content-type");
@@ -511,7 +511,11 @@ async fn connect(
         let body = response
             .bytes_stream()
             .map(|chunk| chunk.map_err(HttpError::body));
-        return Err(status_failure(&context.config, status, headers, Box::pin(body)).await);
+        return Err(OpenFailure::Rejected {
+            status,
+            headers,
+            body: Box::pin(body),
+        });
     }
     validate_handshake(response.headers(), &key)?;
     if context.config.profile == OpenAIResponsesProfile::ChatGptPrivate

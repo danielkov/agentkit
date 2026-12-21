@@ -13,6 +13,8 @@
 //!   tests can exercise the full agentkit ↔ rmcp ↔ MCP server stack
 //!   without spawning a child process.
 
+#[cfg(test)]
+mod completions_recovery;
 pub mod http_mcp_server;
 pub mod mcp_server;
 pub mod mock_model;

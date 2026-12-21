@@ -152,6 +152,7 @@ pub struct InferenceRecoveryPolicy {
 
 impl InferenceRecoveryPolicy {
     /// Retry without an attempt limit, backing off from 250 ms to 30 seconds.
+    /// Longer provider retry delays take precedence over local backoff.
     /// Cancellation, adapter stop decisions and context recovery deadlines still apply.
     pub fn unbounded() -> Self {
         Self {
@@ -161,14 +162,20 @@ impl InferenceRecoveryPolicy {
 
     pub(super) async fn wait(
         &mut self,
+        retry_after: Option<Duration>,
         recovery: Option<super::ContextRecoveryInfo>,
         cancellation: Option<super::TurnCancellation>,
     ) -> Result<bool, super::LoopError> {
-        let delay = self.delay;
+        let mut delay = self.delay.max(retry_after.unwrap_or_default());
         self.delay = (self.delay * 2).min(Duration::from_secs(30));
         super::cancellable_recovery(
             async {
-                futures_timer::Delay::new(delay).await;
+                // A server hint may exceed the timer's representable deadline.
+                while !delay.is_zero() {
+                    let segment = delay.min(Duration::from_secs(86_400));
+                    futures_timer::Delay::new(segment).await;
+                    delay -= segment;
+                }
                 Ok(true)
             },
             recovery,

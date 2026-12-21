@@ -43,11 +43,18 @@ struct Config {
 }
 
 #[derive(Clone)]
-struct Provider;
+struct Provider {
+    streaming: bool,
+}
+
+const STREAMING: Provider = Provider { streaming: true };
 
 impl CompletionsProvider for Provider {
     type Config = Config;
 
+    fn streaming(&self) -> bool {
+        self.streaming
+    }
     fn provider_name(&self) -> &str {
         "test"
     }
@@ -139,7 +146,7 @@ fn replay_request(
         .map(|config| LogicalDeadline::new(config.retry_budget));
     ReplayRequest {
         client: Http::from_arc(client),
-        provider: Arc::new(Provider),
+        provider: Arc::new(STREAMING),
         body: Bytes::from_static(b"stable request bytes"),
         authentication,
         authentication_attempt: Arc::new(std::sync::Mutex::new(None)),
@@ -244,7 +251,7 @@ fn logical_retry_budget_bounds_authentication_attempt_body_backoff_and_stream() 
         let attempt_config = short();
         let attempt_request = ReplayRequest {
             client: Http::new(HangingClient),
-            provider: Arc::new(Provider),
+            provider: Arc::new(STREAMING),
             body: Bytes::from_static(b"body"),
             authentication: None,
             authentication_attempt: Arc::new(std::sync::Mutex::new(None)),
@@ -411,7 +418,7 @@ impl HttpClient for FaultClient {
 
 async fn fault_turn(attempts: Vec<Result<BodyStream, HttpError>>) -> CompletionsTurn {
     let client = Arc::new(FaultClient(std::sync::Mutex::new(attempts.into())));
-    let adapter = CompletionsAdapter::with_client(Provider, Http::from_arc(client))
+    let adapter = CompletionsAdapter::with_client(STREAMING, Http::from_arc(client))
         .with_resilience(ResilienceConfig {
             initial_backoff: Duration::ZERO,
             stream_idle_timeout: Some(Duration::from_millis(20)),
@@ -421,15 +428,18 @@ async fn fault_turn(attempts: Vec<Result<BodyStream, HttpError>>) -> Completions
         .start_session(SessionConfig::new("session").with_response_attempt_supersession())
         .await
         .unwrap();
-    let request = TurnRequest {
+    session.begin_turn(turn_request(), None).await.unwrap()
+}
+
+fn turn_request() -> TurnRequest {
+    TurnRequest {
         session_id: "session".into(),
         turn_id: "turn".into(),
         transcript: vec![],
         available_tools: vec![],
         cache: None,
         metadata: MetadataMap::new(),
-    };
-    session.begin_turn(request, None).await.unwrap()
+    }
 }
 
 const PARTIAL: Bytes = Bytes::from_static(b"data: {\"id\":\"stale\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"old\"}}]}\n\ndata: \xf0");
@@ -559,6 +569,14 @@ fn unbounded_429_retries_only_transient_rejections() {
     block_on(async {
         for (rejection, expected) in [
             (
+                r#"{"error":{"code":429,"metadata":{"raw":"{\"error\":{\"code\":\"insufficient_quota\"}}"}}}"#,
+                Some(InsufficientQuota),
+            ),
+            (
+                r#"{"error":{"code":"rate_limit_exceeded","metadata":{"raw":{"error":{"type":"invalid_api_key"}}}}}"#,
+                Some(InvalidApiKey),
+            ),
+            (
                 r#"{"error":{"code":"insufficient_quota","type":"rate_limit_error","message":"private"}}"#,
                 Some(InsufficientQuota),
             ),
@@ -616,6 +634,7 @@ fn unbounded_budget_still_limits_authentication_refresh_and_buffered_idle() {
             }),
             Some(Authentication::new(NeverAuth)),
             Some(ResilienceConfig {
+                max_retries: 0,
                 attempt_timeout: Some(Duration::from_millis(50)),
                 stream_idle_timeout: Some(Duration::from_millis(10)),
                 ..ResilienceConfig::unbounded()
@@ -639,6 +658,196 @@ fn unbounded_budget_still_limits_authentication_refresh_and_buffered_idle() {
                 operation: "response stream idle",
                 ..
             })
+        ));
+    });
+}
+
+#[test]
+fn unknown_gateway_rejection_does_not_replay_forever() {
+    block_on(async {
+        let client = Arc::new(RateLimitClient {
+            rejection: r#"{"error":{"code":429,"metadata":{"raw":"private"}}}"#,
+            calls: AtomicUsize::new(0),
+        });
+        let request = replay_request(client.clone(), None, Some(ResilienceConfig::unbounded()));
+        let error = request.open_response().await.unwrap_err();
+        assert!(matches!(error, LoopError::Provider(_)));
+        assert!(!error.to_string().contains("private"));
+        assert_eq!(client.calls.load(Ordering::SeqCst), 1);
+    });
+}
+
+#[test]
+fn only_unconfigured_transport_errors_reach_loop_recovery() {
+    block_on(async {
+        for (streaming, opening) in [(true, true), (true, false), (false, false)] {
+            for policy in [None, Some(ResilienceConfig::no_retries())] {
+                let reset = std::io::Error::other("reset");
+                let fault = if opening {
+                    Err(HttpError::request(reset))
+                } else {
+                    Ok(Box::pin(stream::iter([Err(HttpError::body(reset))])) as BodyStream)
+                };
+                let client = FaultClient(std::sync::Mutex::new([fault].into()));
+                let mut adapter =
+                    CompletionsAdapter::with_client(Provider { streaming }, Http::new(client));
+                if let Some(config) = policy.clone() {
+                    adapter = adapter.with_resilience(config);
+                }
+                let mut session = adapter
+                    .start_session(SessionConfig::new("session"))
+                    .await
+                    .unwrap();
+                let error = match session.begin_turn(turn_request(), None).await {
+                    Ok(mut turn) => turn.next_event(None).await.unwrap_err(),
+                    Err(error) => error,
+                };
+                assert_eq!(
+                    error.provider_failure().map(|failure| failure.reason),
+                    policy.is_none().then_some(ProviderFailureReason::Transport)
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn declared_truncation_takes_precedence_over_partial_utf8() {
+    block_on(async {
+        let request = replay_request(Arc::new(HangingClient), None, None);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("4"));
+        let response = HttpResponse::new(
+            StatusCode::OK,
+            headers,
+            "https://example.test".into(),
+            Box::pin(stream::iter([Ok(Bytes::from_static(b"\xf0"))])),
+        );
+        let error = request.read_response_text(response).await.unwrap_err();
+        assert!(matches!(error, HttpError::TruncatedBody { .. }));
+        assert!(error.is_retryable_transport());
+    });
+}
+
+#[test]
+fn invalid_buffered_utf8_is_terminal() {
+    block_on(async {
+        let body: BodyStream = Box::pin(stream::iter([Ok(Bytes::from_static(b"\xff"))]));
+        let client = FaultClient(std::sync::Mutex::new([Ok(body)].into()));
+        let adapter =
+            CompletionsAdapter::with_client(Provider { streaming: false }, Http::new(client))
+                .with_resilience(ResilienceConfig::unbounded());
+        let mut session = adapter
+            .start_session(SessionConfig::new("session"))
+            .await
+            .unwrap();
+        let Err(error) = session.begin_turn(turn_request(), None).await else {
+            panic!("accepted invalid body")
+        };
+        assert!(error.to_string().contains("invalid UTF-8"));
+    });
+}
+
+struct SlowAuth(AtomicUsize);
+
+#[async_trait]
+impl AuthenticationProvider for SlowAuth {
+    async fn authenticate(
+        &self,
+        previous: Option<&AuthenticationAttempt>,
+    ) -> Result<AuthenticationAttempt, HttpError> {
+        let call = self.0.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(previous.is_some(), call >= 2);
+        if call == 0 || call == 2 {
+            futures_util::future::pending::<()>().await;
+        }
+        Ok(AuthenticationAttempt::new(HeaderMap::new(), ()))
+    }
+}
+
+#[test]
+fn authentication_and_refresh_timeouts_share_retry_budget() {
+    block_on(async {
+        let client = Arc::new(SequenceClient {
+            statuses: std::sync::Mutex::new([StatusCode::UNAUTHORIZED, StatusCode::OK].into()),
+            bodies: std::sync::Mutex::new(Vec::new()),
+        });
+        let request = replay_request(
+            client.clone(),
+            Some(Authentication::new(SlowAuth(AtomicUsize::new(0)))),
+            Some(ResilienceConfig {
+                max_retries: 2,
+                initial_backoff: Duration::ZERO,
+                attempt_timeout: Some(Duration::from_millis(10)),
+                ..ResilienceConfig::unbounded()
+            }),
+        );
+        assert_eq!(
+            request.open_response().await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(request.retries_used.load(Ordering::SeqCst), 2);
+        assert_eq!(client.bodies.lock().unwrap().len(), 2);
+    });
+}
+
+#[test]
+fn comments_do_not_reset_the_progress_timeout() {
+    block_on(async {
+        let started = Instant::now();
+        let comments = stream::repeat_with(move || {
+            assert!(started.elapsed() < Duration::from_secs(2), "keepalive loop");
+            Ok(Bytes::from_static(b": ping\n\n"))
+        });
+        let mut turn = fault_turn(vec![
+            Ok(Box::pin(comments)),
+            Err(HttpError::Other("replacement".into())),
+        ])
+        .await;
+        assert!(
+            turn.next_event(None)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("replacement")
+        );
+    });
+}
+
+#[test]
+fn dropping_a_poll_resumes_the_same_replacement() {
+    use futures_util::FutureExt;
+    block_on(async {
+        let replay: StreamReplay = Box::new(move || {
+            Box::pin(async move {
+                let mut first_poll = true;
+                std::future::poll_fn(|cx| {
+                    if std::mem::take(&mut first_poll) {
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(())
+                    }
+                })
+                .await;
+                let body: BodyStream = Box::pin(stream::iter([Ok(PARTIAL)]));
+                Ok((body, TruncatedStreamDetector::default()))
+            })
+        });
+        let mut turn = CompletionsTurn::streaming(
+            Box::pin(stream::empty()),
+            Arc::new(|_, _, _| {}),
+            None,
+            StreamRecovery::Supersede,
+            None,
+            TruncatedStreamDetector::default(),
+            Some(replay),
+        );
+        assert!(turn.next_event(None).now_or_never().is_none());
+
+        assert!(matches!(
+            turn.next_event(None).await,
+            Ok(Some(ModelTurnEvent::Delta(_)))
         ));
     });
 }

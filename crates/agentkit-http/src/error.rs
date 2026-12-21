@@ -56,9 +56,53 @@ impl HttpError {
     /// Whether the failure is transient at the HTTP transport layer.
     /// The adapter still decides whether replaying its request is safe.
     pub fn is_retryable_transport(&self) -> bool {
-        matches!(
-            self,
-            Self::Request(_) | Self::Body(_) | Self::Timeout { .. } | Self::TruncatedBody { .. }
-        )
+        match self {
+            Self::Request(source) => {
+                #[cfg(any(feature = "reqwest-client", feature = "reqwest-middleware-client"))]
+                if let Some(error) = source.downcast_ref::<reqwest::Error>() {
+                    return !error.is_builder() && !error.is_redirect();
+                }
+                #[cfg(feature = "reqwest-middleware-client")]
+                if let Some(error) = source.downcast_ref::<reqwest_middleware::Error>() {
+                    return !error.is_builder() && !error.is_redirect();
+                }
+                !source.is::<std::str::Utf8Error>()
+            }
+            Self::Body(source) => {
+                !source.is::<std::string::FromUtf8Error>() && !source.is::<std::str::Utf8Error>()
+            }
+            Self::Timeout { .. } | Self::TruncatedBody { .. } => true,
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decoding_errors_are_terminal_but_body_disconnects_are_transient() {
+        let bad = String::from_utf8(vec![0xff]).unwrap_err();
+        assert!(!HttpError::body(bad.utf8_error()).is_retryable_transport());
+        assert!(!HttpError::body(bad).is_retryable_transport());
+        assert!(
+            HttpError::body(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+                .is_retryable_transport()
+        );
+    }
+
+    #[cfg(any(feature = "reqwest-client", feature = "reqwest-middleware-client"))]
+    #[tokio::test]
+    async fn invalid_endpoint_does_not_trigger_retries() {
+        async fn check(client: &dyn crate::HttpClient) {
+            let request = crate::HttpRequest::new(http::Method::GET, "relative");
+            let error = client.execute(request).await.err().unwrap();
+            assert!(!error.is_retryable_transport());
+        }
+        #[cfg(feature = "reqwest-client")]
+        check(&reqwest::Client::new()).await;
+        #[cfg(feature = "reqwest-middleware-client")]
+        check(&reqwest_middleware::ClientBuilder::new(reqwest::Client::new()).build()).await;
     }
 }

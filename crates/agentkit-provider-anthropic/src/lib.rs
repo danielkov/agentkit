@@ -40,7 +40,7 @@ mod usage;
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agentkit_core::TurnCancellation;
 use agentkit_http::{
@@ -143,10 +143,20 @@ enum TurnInner {
     Streaming(Box<StreamingState>),
 }
 
-type StreamReplay = Box<
-    dyn FnMut() -> BoxFuture<'static, Result<(BodyStream, TruncatedStreamDetector), LoopError>>
-        + Send,
->;
+type Replacement = BoxFuture<'static, Result<(BodyStream, TruncatedStreamDetector), LoopError>>;
+type StreamReplay = Box<dyn FnMut() -> Replacement + Send>;
+
+// Only surface a retryable cause when the adapter has no policy of its own.
+fn transport_failure() -> LoopError {
+    use agentkit_loop::{ProviderFailure, ProviderFailureReason, ProviderRoute};
+    LoopError::ProviderFailure(Box::new(ProviderFailure {
+        route: ProviderRoute::Unknown,
+        reason: ProviderFailureReason::Transport,
+        last_attempt_reason: None,
+        upstream: Default::default(),
+        accounting: Default::default(),
+    }))
+}
 
 struct StreamingState {
     body: BodyStream,
@@ -156,11 +166,13 @@ struct StreamingState {
     eof: bool,
     visible_output: bool,
     allow_supersession: bool,
-    detect_truncation: bool,
+    has_retry_policy: bool,
     idle_timeout: Option<Duration>,
+    waiting_since: Option<Instant>,
     deadline: Option<LogicalDeadline>,
     integrity: TruncatedStreamDetector,
     replay: Option<StreamReplay>,
+    replacement: Option<Replacement>,
 }
 
 #[derive(Clone)]
@@ -192,46 +204,49 @@ impl ReplayRequest {
         if let Some(existing) = existing {
             return Ok(existing);
         }
+        self.authenticate(None).await
+    }
+
+    async fn authenticate(
+        &self,
+        previous: Option<&AuthenticationAttempt>,
+    ) -> Result<AuthenticationAttempt, LoopError> {
         let authentication = self
             .authentication
             .as_ref()
             .ok_or_else(|| LoopError::Provider(AnthropicError::MissingCredentials.to_string()))?;
-        let attempt = run_bounded(
-            authentication.authenticate(None),
-            self.attempt_timeout(),
-            self.deadline.as_ref(),
-            "authentication",
-        )
-        .await
-        .map_err(|error| LoopError::Provider(format!("authentication failed: {error}")))?;
+        let operation = if previous.is_some() {
+            "reauthentication"
+        } else {
+            "authentication"
+        };
+        let attempt = loop {
+            match run_bounded(
+                authentication.authenticate(previous),
+                self.attempt_timeout(),
+                self.deadline.as_ref(),
+                operation,
+            )
+            .await
+            {
+                Ok(attempt) => break attempt,
+                Err(error) => {
+                    if matches!(error, HttpError::Timeout { .. })
+                        && let Some(retry_number) = self.reserve_retry()
+                    {
+                        self.wait_before_retry(retry_number, None).await?;
+                        continue;
+                    }
+                    return Err(LoopError::Provider(format!("{operation} failed: {error}")));
+                }
+            }
+        };
         *self
             .authentication_attempt
             .lock()
             .map_err(|_| LoopError::Provider("authentication state lock poisoned".into()))? =
             Some(attempt.clone());
         Ok(attempt)
-    }
-
-    async fn reauthenticate(&self, previous: AuthenticationAttempt) -> Result<(), LoopError> {
-        let authenticate = self
-            .authentication
-            .as_ref()
-            .expect("401 refresh requires authentication")
-            .authenticate(Some(&previous));
-        let next = run_bounded(
-            authenticate,
-            self.attempt_timeout(),
-            self.deadline.as_ref(),
-            "reauthentication",
-        )
-        .await
-        .map_err(|error| LoopError::Provider(format!("reauthentication failed: {error}")))?;
-        *self
-            .authentication_attempt
-            .lock()
-            .map_err(|_| LoopError::Provider("authentication state lock poisoned".into()))? =
-            Some(next);
-        Ok(())
     }
 
     fn reserve_retry(&self) -> Option<usize> {
@@ -398,7 +413,7 @@ impl ReplayRequest {
                         && !self.reauthenticated.swap(true, Ordering::SeqCst)
                     {
                         drop(response);
-                        self.reauthenticate(authentication).await?;
+                        self.authenticate(Some(&authentication)).await?;
                         continue;
                     }
                     // Anthropic uses 529 for temporary overload.
@@ -413,6 +428,9 @@ impl ReplayRequest {
                     return Ok(response);
                 }
                 Err(error) if error.is_retryable_transport() => {
+                    if self.resilience.is_none() {
+                        return Err(transport_failure());
+                    }
                     if let Some(retry_number) = self.reserve_retry() {
                         self.wait_before_retry(retry_number, None).await?;
                         continue;
@@ -527,11 +545,13 @@ impl ModelSession for AnthropicSession {
                             eof: false,
                             visible_output: false,
                             allow_supersession: self.allow_supersession,
-                            detect_truncation: self.resilience.is_some(),
+                            has_retry_policy: self.resilience.is_some(),
                             idle_timeout,
+                            waiting_since: None,
                             deadline: deadline.clone(),
                             integrity,
                             replay,
+                            replacement: None,
                         })),
                     });
                 }
@@ -539,6 +559,9 @@ impl ModelSession for AnthropicSession {
                 let body_text = match replay_request.read_response_text(response).await {
                     Ok(body) => body,
                     Err(error) if is_retryable_body_read(status, &error) => {
+                        if self.resilience.is_none() {
+                            return Err(transport_failure());
+                        }
                         if let Some(retry_number) = replay_request.reserve_retry() {
                             replay_request.wait_before_retry(retry_number, None).await?;
                             continue;
@@ -634,14 +657,31 @@ async fn next_streaming_event(
         eof,
         visible_output,
         allow_supersession,
-        detect_truncation,
+        has_retry_policy,
         idle_timeout,
+        waiting_since,
         deadline,
         integrity,
         replay,
+        replacement,
     } = state;
     loop {
+        // A dropped event poll must not lose a retry reservation or the in-flight request.
+        if let Some(future) = replacement {
+            let result = future.await;
+            *replacement = None;
+            (*body, *integrity) = result?;
+            *decoder = SseDecoder::new();
+            *translator = EventTranslator::new();
+            pending.clear();
+            *eof = false;
+            *waiting_since = None;
+            if std::mem::take(visible_output) {
+                return Ok(Some(ModelTurnEvent::ResponseAttemptSuperseded));
+            }
+        }
         if let Some(event) = pending.pop_front() {
+            *waiting_since = None;
             *visible_output = true;
             return Ok(Some(event));
         }
@@ -649,7 +689,18 @@ async fn next_streaming_event(
             return Ok(None);
         }
 
-        let chunk = next_body_chunk_bounded(body, *idle_timeout, deadline.as_ref()).await;
+        // Measure time to model output, even if keepalive chunks are always ready.
+        let elapsed = waiting_since.get_or_insert_with(Instant::now).elapsed();
+        let chunk = match *idle_timeout {
+            Some(limit) if elapsed >= limit => Err(HttpError::Timeout {
+                operation: "Anthropic stream progress",
+                timeout: limit,
+            }),
+            limit => {
+                let remaining = limit.map(|limit| limit.saturating_sub(elapsed));
+                next_body_chunk_bounded(body, remaining, deadline.as_ref()).await
+            }
+        };
         let failure = match chunk {
             Ok(Some(bytes)) => {
                 integrity.observe(&bytes);
@@ -657,13 +708,22 @@ async fn next_streaming_event(
                     LoopError::Provider(format!("invalid UTF-8 in Anthropic stream: {e}"))
                 })?;
                 for sse in records {
-                    for produced in translator.handle(&sse)? {
-                        pending.push_back(produced);
+                    pending.extend(translator.handle(&sse)?);
+                    // Tool input and signatures accumulate without emitting public events.
+                    if matches!(
+                        sse.name.as_str(),
+                        "message_start"
+                            | "message_delta"
+                            | "content_block_start"
+                            | "content_block_delta"
+                            | "content_block_stop"
+                    ) {
+                        *waiting_since = None;
                     }
                 }
                 None
             }
-            Ok(None) if !*detect_truncation && !decoder.has_incomplete_utf8() => {
+            Ok(None) if !*has_retry_policy && !decoder.has_incomplete_utf8() => {
                 *eof = true;
                 None
             }
@@ -680,6 +740,7 @@ async fn next_streaming_event(
                     "Anthropic stream body error: {error}"
                 )));
             }
+            Err(_) if !*has_retry_policy => return Err(transport_failure()),
             Err(error) => Some(LoopError::Provider(format!(
                 "Anthropic stream body error: {error}"
             ))),
@@ -696,14 +757,7 @@ async fn next_streaming_event(
         };
         // Release the failed connection before waiting for another one.
         *body = Box::pin(futures_util::stream::empty());
-        (*body, *integrity) = reopen().await?;
-        *decoder = SseDecoder::new();
-        *translator = EventTranslator::new();
-        pending.clear();
-        *eof = false;
-        if std::mem::take(visible_output) {
-            return Ok(Some(ModelTurnEvent::ResponseAttemptSuperseded));
-        }
+        *replacement = Some(reopen());
     }
 }
 
@@ -842,15 +896,149 @@ mod tests {
             .start_session(SessionConfig::new("session").with_response_attempt_supersession())
             .await
             .unwrap();
-        let request = TurnRequest {
+        session.begin_turn(test_request(), None).await.unwrap()
+    }
+
+    fn test_request() -> TurnRequest {
+        TurnRequest {
             session_id: agentkit_core::SessionId::new("session"),
             turn_id: agentkit_core::TurnId::new("turn"),
             transcript: vec![],
             available_tools: vec![],
             cache: None,
             metadata: agentkit_core::MetadataMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn transport_failures_are_typed_only_without_adapter_policy() {
+        for (streaming, attempt) in [(true, 0), (false, 0), (true, 1)] {
+            for policy in [false, true] {
+                let mut adapter = AnthropicAdapter::with_client(
+                    AnthropicConfig::new("key", "model", 1024)
+                        .unwrap()
+                        .with_streaming(streaming),
+                    Http::from_arc(Arc::new(StreamFaults(AtomicUsize::new(attempt)))),
+                );
+                if policy {
+                    adapter = adapter.with_resilience(ResilienceConfig {
+                        max_retries: 0,
+                        ..Default::default()
+                    });
+                }
+                let mut session = adapter
+                    .start_session(
+                        SessionConfig::new("session").with_response_attempt_supersession(),
+                    )
+                    .await
+                    .unwrap();
+                let error = match session.begin_turn(test_request(), None).await {
+                    Err(error) => error,
+                    Ok(mut turn) => {
+                        assert!(turn.next_event(None).await.unwrap().is_some());
+                        assert!(turn.next_event(None).await.unwrap().is_some());
+                        turn.next_event(None).await.unwrap_err()
+                    }
+                };
+                assert_eq!(
+                    error.provider_failure().map(|failure| failure.reason),
+                    (!policy).then_some(agentkit_loop::ProviderFailureReason::Transport)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn keepalives_do_not_extend_stream_progress_timeout() {
+        let mut turn = streaming_turn_from(vec![]);
+        let TurnInner::Streaming(state) = &mut turn.inner else {
+            unreachable!()
         };
-        session.begin_turn(request, None).await.unwrap()
+        state.has_retry_policy = true;
+        state.idle_timeout = Some(Duration::from_millis(3));
+        state.body = Box::pin(stream::iter(
+            (0..100_000).map(|_| Ok(Bytes::from_static(b": keepalive\n\n"))),
+        ));
+        state.replay = Some(Box::new(|| {
+            Box::pin(async { Err(LoopError::Provider("replaced".into())) })
+        }));
+        let error = turn.next_event(None).await.unwrap_err();
+        assert!(error.to_string().contains("replaced"));
+        let TurnInner::Streaming(state) = &turn.inner else {
+            unreachable!()
+        };
+        assert!(!state.eof);
+    }
+
+    #[tokio::test]
+    async fn dropped_event_poll_resumes_pending_replacement() {
+        let mut turn = streaming_turn_from(vec![]);
+        let TurnInner::Streaming(state) = &mut turn.inner else {
+            unreachable!()
+        };
+        state.has_retry_policy = true;
+        state.replay = Some(Box::new(|| {
+            Box::pin(async {
+                tokio::task::yield_now().await;
+                Err(LoopError::Provider("replacement failed".into()))
+            })
+        }));
+        assert!(futures_util::poll!(turn.next_event(None)).is_pending());
+        let error = turn.next_event(None).await.unwrap_err();
+        assert!(error.to_string().contains("replacement failed"));
+    }
+
+    #[tokio::test]
+    async fn authentication_timeouts_retry_initial_and_refresh_without_resending_stale_credentials()
+    {
+        struct SlowAuth(Arc<AtomicUsize>);
+        #[async_trait]
+        impl AuthenticationProvider for SlowAuth {
+            async fn authenticate(
+                &self,
+                previous: Option<&AuthenticationAttempt>,
+            ) -> Result<AuthenticationAttempt, HttpError> {
+                let call = self.0.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(previous.is_some(), call >= 2);
+                match call {
+                    0 | 2 => std::future::pending().await,
+                    1 => Authentication::bearer("initial").authenticate(None).await,
+                    3 => Authentication::bearer("refresh").authenticate(None).await,
+                    _ => panic!("unexpected retry"),
+                }
+            }
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let client = Arc::new(AlwaysUnauthorized {
+            authorizations: Default::default(),
+        });
+        let adapter = AnthropicAdapter::with_client(
+            AnthropicConfig::new("unused", "model", 1024)
+                .unwrap()
+                .with_authentication_provider(SlowAuth(calls.clone())),
+            Http::from_arc(client.clone()),
+        )
+        .with_resilience(ResilienceConfig {
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+            attempt_timeout: Some(Duration::from_millis(5)),
+            ..ResilienceConfig::unbounded()
+        });
+        let mut session = adapter
+            .start_session(SessionConfig::new("session"))
+            .await
+            .unwrap();
+        let error = session
+            .begin_turn(test_request(), None)
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("401"));
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            *client.authorizations.lock().unwrap(),
+            ["Bearer initial", "Bearer refresh"]
+        );
     }
 
     #[tokio::test]
@@ -1281,10 +1469,12 @@ mod tests {
                 eof: false,
                 visible_output: false,
                 allow_supersession: false,
-                detect_truncation: false,
+                has_retry_policy: false,
                 idle_timeout: None,
+                waiting_since: None,
                 deadline: None,
                 integrity: TruncatedStreamDetector::from_headers(&agentkit_http::HeaderMap::new()),
+                replacement: None,
                 replay: None,
             })),
         }
@@ -1336,10 +1526,12 @@ mod tests {
                 eof: false,
                 visible_output: false,
                 allow_supersession: false,
-                detect_truncation: false,
+                has_retry_policy: true,
                 idle_timeout: None,
+                waiting_since: None,
                 deadline: None,
                 integrity: TruncatedStreamDetector::from_headers(&agentkit_http::HeaderMap::new()),
+                replacement: None,
                 replay: Some(replay),
             })),
         };
@@ -1376,10 +1568,12 @@ mod tests {
                 eof: false,
                 visible_output: false,
                 allow_supersession: false,
-                detect_truncation: true,
+                has_retry_policy: true,
                 idle_timeout: None,
+                waiting_since: None,
                 deadline: None,
                 integrity: TruncatedStreamDetector::default(),
+                replacement: None,
                 replay: Some(replay),
             })),
         };

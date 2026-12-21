@@ -31,7 +31,7 @@ mod resilience_tests;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agentkit_core::{MetadataMap, TurnCancellation, Usage};
 use agentkit_http::{
@@ -41,7 +41,9 @@ use agentkit_http::{
     sleep as resilience_sleep,
 };
 use agentkit_loop::{
-    LoopError, ModelAdapter, ModelSession, ModelTurn, ModelTurnEvent, SessionConfig, TurnRequest,
+    LoopError, ModelAdapter, ModelSession, ModelTurn, ModelTurnEvent, ProviderClassification,
+    ProviderFailure, ProviderFailureReason, ProviderRoute, RetryAccounting, SessionConfig,
+    TurnRequest, UpstreamErrorKind,
 };
 use async_trait::async_trait;
 use futures_util::future::{BoxFuture, Either, select};
@@ -272,10 +274,8 @@ enum TurnInner {
     Streaming(Box<StreamingState>),
 }
 
-type StreamReplay = Box<
-    dyn FnMut() -> BoxFuture<'static, Result<(BodyStream, TruncatedStreamDetector), LoopError>>
-        + Send,
->;
+type Replacement = BoxFuture<'static, Result<(BodyStream, TruncatedStreamDetector), LoopError>>;
+type StreamReplay = Box<dyn FnMut() -> Replacement + Send>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StreamRecovery {
@@ -296,6 +296,8 @@ struct StreamingState {
     deadline: Option<LogicalDeadline>,
     integrity: TruncatedStreamDetector,
     replay: Option<StreamReplay>,
+    replacement: Option<Replacement>,
+    progress_started: Option<Instant>,
     postprocess: PostprocessResponse,
 }
 
@@ -328,6 +330,8 @@ impl CompletionsTurn {
                 deadline,
                 integrity,
                 replay,
+                replacement: None,
+                progress_started: None,
                 postprocess,
             })),
         }
@@ -347,15 +351,44 @@ struct ReplayRequest<P: CompletionsProvider> {
     retries_used: Arc<AtomicUsize>,
 }
 
-// 429 can indicate a permanent rejection. Never surface raw provider messages.
+fn provider_failure(reason: ProviderFailureReason, upstream: ProviderClassification) -> LoopError {
+    LoopError::ProviderFailure(Box::new(ProviderFailure {
+        route: ProviderRoute::Unknown,
+        reason,
+        last_attempt_reason: Some(reason),
+        upstream,
+        accounting: RetryAccounting::default(),
+    }))
+}
+
+fn transport_failure() -> LoopError {
+    provider_failure(
+        ProviderFailureReason::Transport,
+        ProviderClassification::default(),
+    )
+}
+
+fn classify_rate_limit(value: &Value) -> ProviderClassification {
+    let error = value.get("error").unwrap_or(value);
+    let kind = |field: &str| match error.get(field) {
+        Some(value) if value == "invalid_key" => UpstreamErrorKind::InvalidApiKey,
+        Some(value @ Value::String(_)) => serde_json::from_value(value.clone()).unwrap_or_default(),
+        _ => UpstreamErrorKind::Unknown,
+    };
+    ProviderClassification {
+        code: kind("code"),
+        error_type: kind("type"),
+        http_status: Some(429),
+    }
+}
+
+// Only explicitly transient rejections may be retried indefinitely. OpenRouter
+// wraps the actual provider error inside metadata.raw, often as encoded JSON.
 async fn check_rate_limit(
     response: HttpResponse,
     config: &ResilienceConfig,
 ) -> Result<(), LoopError> {
-    use agentkit_loop::{
-        ProviderClassification, ProviderFailure, ProviderFailureReason, ProviderRoute,
-        RetryAccounting, UpstreamErrorKind,
-    };
+    use UpstreamErrorKind as Kind;
     let read = async move {
         let mut body = response.bytes_stream();
         let mut bytes = Vec::new();
@@ -371,31 +404,41 @@ async fn check_rate_limit(
     };
     let limit = Duration::from_secs(2);
     let timeout = config.attempt_timeout.unwrap_or(limit).min(limit);
+    let unknown = || LoopError::Provider("unclassified completions rate limit (429)".into());
     let Ok(Some(value)) = run_bounded(read, Some(timeout), None, "rejection body").await else {
-        return Ok(());
+        return Err(unknown());
     };
-    let error = value.get("error").unwrap_or(&value);
-    let kind = |field: &str| match error.get(field).and_then(Value::as_str) {
-        Some("insufficient_quota") => UpstreamErrorKind::InsufficientQuota,
-        Some("invalid_key" | "invalid_api_key") => UpstreamErrorKind::InvalidApiKey,
-        _ => UpstreamErrorKind::Unknown,
+    let raw = value.pointer("/error/metadata/raw");
+    let nested = match raw {
+        Some(Value::String(json)) => serde_json::from_str::<Value>(json).ok(),
+        _ => None,
     };
-    let code = kind("code");
-    let error_type = kind("type");
-    if code == UpstreamErrorKind::Unknown && error_type == UpstreamErrorKind::Unknown {
-        return Ok(());
+    let outer = classify_rate_limit(&value);
+    let inner = nested.as_ref().or(raw).map(classify_rate_limit);
+    for upstream in [Some(outer), inner].into_iter().flatten() {
+        for kind in [upstream.code, upstream.error_type] {
+            match kind {
+                Kind::Unknown
+                | Kind::RateLimitExceeded
+                | Kind::RateLimitError
+                | Kind::TemporarilyUnavailable
+                | Kind::ServerIsOverloaded
+                | Kind::ServiceUnavailableError
+                | Kind::ServerError => {}
+                _ => {
+                    return Err(provider_failure(
+                        ProviderFailureReason::HttpStatus,
+                        upstream,
+                    ));
+                }
+            }
+        }
     }
-    Err(LoopError::ProviderFailure(Box::new(ProviderFailure {
-        route: ProviderRoute::Unknown,
-        reason: ProviderFailureReason::HttpStatus,
-        last_attempt_reason: Some(ProviderFailureReason::HttpStatus),
-        upstream: ProviderClassification {
-            code,
-            error_type,
-            http_status: Some(429),
-        },
-        accounting: RetryAccounting::default(),
-    })))
+    let source = inner.unwrap_or(outer);
+    if source.code == Kind::Unknown && source.error_type == Kind::Unknown {
+        return Err(unknown());
+    }
+    Ok(())
 }
 
 impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
@@ -414,47 +457,52 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
         if existing.is_some() || self.authentication.is_none() {
             return Ok(existing);
         }
-        let authenticate = self
-            .authentication
-            .as_ref()
-            .expect("checked above")
-            .authenticate(None);
-        let attempt = run_bounded(
-            authenticate,
-            self.attempt_timeout(),
-            self.deadline.as_ref(),
-            "authentication",
-        )
-        .await
-        .map_err(|error| LoopError::Provider(format!("authentication failed: {error}")))?;
-        *self
-            .authentication_attempt
-            .lock()
-            .map_err(|_| LoopError::Provider("authentication state lock poisoned".into()))? =
-            Some(attempt.clone());
-        Ok(Some(attempt))
+        self.acquire_credentials(None).await.map(Some)
     }
 
     async fn reauthenticate(&self, previous: AuthenticationAttempt) -> Result<(), LoopError> {
-        let authenticate = self
+        self.acquire_credentials(Some(&previous)).await.map(|_| ())
+    }
+
+    async fn acquire_credentials(
+        &self,
+        previous: Option<&AuthenticationAttempt>,
+    ) -> Result<AuthenticationAttempt, LoopError> {
+        let authentication = self
             .authentication
             .as_ref()
-            .expect("401 refresh requires authentication")
-            .authenticate(Some(&previous));
-        let next = run_bounded(
-            authenticate,
-            self.attempt_timeout(),
-            self.deadline.as_ref(),
-            "reauthentication",
-        )
-        .await
-        .map_err(|error| LoopError::Provider(format!("reauthentication failed: {error}")))?;
-        *self
-            .authentication_attempt
-            .lock()
-            .map_err(|_| LoopError::Provider("authentication state lock poisoned".into()))? =
-            Some(next);
-        Ok(())
+            .expect("authentication configured");
+        let operation = if previous.is_some() {
+            "reauthentication"
+        } else {
+            "authentication"
+        };
+        loop {
+            match run_bounded(
+                authentication.authenticate(previous),
+                self.attempt_timeout(),
+                self.deadline.as_ref(),
+                operation,
+            )
+            .await
+            {
+                Ok(attempt) => {
+                    *self.authentication_attempt.lock().map_err(|_| {
+                        LoopError::Provider("authentication state lock poisoned".into())
+                    })? = Some(attempt.clone());
+                    return Ok(attempt);
+                }
+                Err(error) => {
+                    if matches!(error, HttpError::Timeout { operation: timed_out, .. } if timed_out == operation)
+                        && let Some(retry) = self.reserve_retry()
+                    {
+                        self.wait_before_retry(retry, None).await?;
+                        continue;
+                    }
+                    return Err(LoopError::Provider(format!("{operation} failed: {error}")));
+                }
+            }
+        }
     }
 
     fn reserve_retry(&self) -> Option<usize> {
@@ -522,14 +570,18 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
             .and_then(|config| config.stream_idle_timeout);
         run_bounded(
             async {
+                let mut integrity = TruncatedStreamDetector::from_headers(response.headers());
                 let mut body = response.bytes_stream();
                 let mut bytes = Vec::new();
                 while let Some(chunk) =
                     next_body_chunk_bounded(&mut body, idle, self.deadline.as_ref()).await?
                 {
+                    integrity.observe(&chunk);
                     bytes.extend_from_slice(&chunk);
                 }
-                String::from_utf8(bytes).map_err(HttpError::body)
+                integrity.finish()?;
+                String::from_utf8(bytes)
+                    .map_err(|_| HttpError::Other("invalid UTF-8 in completions response".into()))
             },
             timeout,
             self.deadline.as_ref(),
@@ -588,6 +640,9 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
                     if let Some(retry_number) = self.reserve_retry() {
                         self.wait_before_retry(retry_number, None).await?;
                         continue;
+                    }
+                    if self.resilience.is_none() {
+                        return Err(transport_failure());
                     }
                     return Err(LoopError::Provider(format!(
                         "{provider_name} request failed: {error}"
@@ -704,7 +759,7 @@ impl<P: CompletionsProvider + 'static> ModelSession for CompletionsSession<P> {
                     let idle_timeout = self
                         .resilience
                         .as_ref()
-                        .and_then(|config| config.stream_idle_timeout);
+                        .and_then(|config| config.stream_idle_timeout.or(config.attempt_timeout));
                     let replay = self.resilience.as_ref().and_then(|config| {
                         (config.max_retries > 0).then(|| {
                             let replay_request = replay_request.clone();
@@ -733,6 +788,9 @@ impl<P: CompletionsProvider + 'static> ModelSession for CompletionsSession<P> {
                         if let Some(retry_number) = replay_request.reserve_retry() {
                             replay_request.wait_before_retry(retry_number, None).await?;
                             continue;
+                        }
+                        if self.resilience.is_none() {
+                            return Err(transport_failure());
                         }
                         return Err(LoopError::Provider(format!(
                             "failed to read {provider_name} response body: {error}"
@@ -825,13 +883,28 @@ async fn next_streaming_event(
         deadline,
         integrity,
         replay,
+        replacement,
+        progress_started,
         postprocess,
     } = state;
     loop {
         if cancellation.is_some_and(TurnCancellation::is_cancelled) {
             return Err(LoopError::Cancelled);
         }
+        if let Some(future) = replacement.as_mut() {
+            let result = future.await;
+            *replacement = None;
+            (*body, *integrity) = result?;
+            *decoder = SseDecoder::new();
+            *translator = EventTranslator::new();
+            *progress_started = None;
+            *eof = false;
+            if std::mem::take(visible_output) {
+                return Ok(Some(ModelTurnEvent::ResponseAttemptSuperseded));
+            }
+        }
         if let Some(event) = pending.pop_front() {
+            *progress_started = None;
             *visible_output = true;
             return Ok(Some(event));
         }
@@ -839,7 +912,19 @@ async fn next_streaming_event(
             return Ok(None);
         }
 
-        let chunk = next_body_chunk_bounded(body, *idle_timeout, deadline.as_ref()).await;
+        // SSE comments and empty deltas do not count as model progress. Check
+        // elapsed time explicitly even when the body is continuously ready.
+        let remaining = idle_timeout.map(|timeout| {
+            timeout.saturating_sub(progress_started.get_or_insert_with(Instant::now).elapsed())
+        });
+        let chunk = if remaining == Some(Duration::ZERO) {
+            Err(HttpError::Timeout {
+                operation: "completions stream progress",
+                timeout: idle_timeout.unwrap(),
+            })
+        } else {
+            next_body_chunk_bounded(body, remaining, deadline.as_ref()).await
+        };
 
         let failure = match chunk {
             Ok(Some(bytes)) => {
@@ -858,6 +943,9 @@ async fn next_streaming_event(
                 None
             }
             Ok(None) if *recovery == StreamRecovery::Legacy => {
+                if integrity.finish().is_err() {
+                    return Err(transport_failure());
+                }
                 if decoder.has_partial_utf8() {
                     return Err(LoopError::Provider(
                         "incomplete UTF-8 in completions stream".into(),
@@ -879,6 +967,7 @@ async fn next_streaming_event(
                     "completions stream body error: {error}"
                 )));
             }
+            Err(_) if *recovery == StreamRecovery::Legacy => return Err(transport_failure()),
             Err(error) => Some(LoopError::Provider(format!(
                 "completions stream body error: {error}"
             ))),
@@ -896,13 +985,7 @@ async fn next_streaming_event(
 
         // Release a stalled connection before opening the replacement.
         *body = Box::pin(futures_util::stream::empty());
-        (*body, *integrity) = replay().await?;
-        *decoder = SseDecoder::new();
-        *translator = EventTranslator::new();
-        pending.clear();
-        *eof = false;
-        if std::mem::take(visible_output) {
-            return Ok(Some(ModelTurnEvent::ResponseAttemptSuperseded));
-        }
+        // Keep the reservation and backoff alive if next_event is dropped.
+        *replacement = Some(replay());
     }
 }

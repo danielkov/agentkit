@@ -2555,3 +2555,29 @@ async fn unbounded_websocket_does_not_replay_invalid_frames() {
     assert_eq!(turn.context.tracker.snapshot().attempts, 1);
     peer.join().unwrap();
 }
+
+#[tokio::test]
+async fn rejecting_close_is_terminal_even_with_store_false() {
+    let (endpoint, peer) = server(|listener| {
+        let mut ws = socket(&listener);
+        receive(&mut ws);
+        ws.close(Some(tungstenite::protocol::CloseFrame {
+            code: CloseCode::Policy,
+            reason: "rejected".into(),
+        }))
+        .unwrap();
+    });
+    let mut cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket);
+    cfg.request_policy.store = Some(false);
+    let mut session = OpenAIResponsesAdapter::new(cfg)
+        .unwrap()
+        .start_session(SessionConfig::new("session"))
+        .await
+        .unwrap();
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    let error = drain(&mut turn).await.unwrap_err();
+    let failure = error.provider_failure().unwrap();
+    assert_eq!(failure.reason, ProviderFailureReason::Protocol);
+    assert_eq!(failure.accounting.attempts, 1);
+    peer.join().unwrap();
+}

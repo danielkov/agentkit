@@ -2,7 +2,18 @@ mod context_recovery {
     use super::*;
 
     #[derive(Clone, Copy)]
+    enum Replacement {
+        RejectBegin,
+        RejectStream,
+        CancelAfterRetries,
+        Supersede,
+        LongDelay,
+    }
+
+    #[derive(Clone, Copy)]
     enum FailureSite {
+        Partial(Replacement),
+        LongBeginDelay,
         Transient(ProviderFailureReason),
         Eof,
         ContextThenTransport,
@@ -35,6 +46,7 @@ mod context_recovery {
         cancellations: StdArc<AtomicUsize>,
         polls: StdArc<AtomicUsize>,
         hold_when_empty: bool,
+        retry_after: Option<Duration>,
         events: VecDeque<Result<ModelTurnEvent, LoopError>>,
     }
 
@@ -89,6 +101,9 @@ mod context_recovery {
     #[async_trait]
     impl ModelSession for RecoverySession {
         type Turn = RecoveryTurn;
+        fn retry_after(&self) -> Option<Duration> {
+            matches!(self.site, FailureSite::LongBeginDelay).then_some(Duration::from_secs(60))
+        }
         async fn begin_turn(
             &mut self,
             request: TurnRequest,
@@ -109,6 +124,7 @@ mod context_recovery {
                     events.push_back(Ok(event));
                 }
                 return Ok(RecoveryTurn {
+                    retry_after: None,
                     cancellations: self.cancellations.clone(),
                     polls: self.polls.clone(),
                     events,
@@ -119,14 +135,33 @@ mod context_recovery {
                 return Err(failure(ProviderFailureReason::Transport));
             }
             if attempt > 1 && !matches!(self.site, FailureSite::Always) {
+                match self.site {
+                    FailureSite::Partial(Replacement::RejectBegin) => return Err(rejection()),
+                    FailureSite::Partial(Replacement::CancelAfterRetries) if attempt <= 3 => {
+                        return Err(failure(ProviderFailureReason::Transport));
+                    }
+                    FailureSite::Partial(Replacement::CancelAfterRetries) => {
+                        return Err(LoopError::Cancelled);
+                    }
+                    _ => {}
+                }
                 if matches!(self.site, FailureSite::SlowRetry) {
                     std::future::pending::<()>().await;
                 }
                 return Ok(RecoveryTurn {
+                    retry_after: None,
                     cancellations: self.cancellations.clone(),
                     polls: self.polls.clone(),
                     hold_when_empty: matches!(self.site, FailureSite::SlowStream),
-                    events: if matches!(self.site, FailureSite::SlowStream) {
+                    events: if matches!(self.site, FailureSite::Partial(Replacement::RejectStream))
+                    {
+                        VecDeque::from([Err(rejection())])
+                    } else if matches!(self.site, FailureSite::Partial(Replacement::Supersede)) {
+                        VecDeque::from([
+                            Ok(ModelTurnEvent::ResponseAttemptSuperseded),
+                            Ok(finished()),
+                        ])
+                    } else if matches!(self.site, FailureSite::SlowStream) {
                         VecDeque::from([Ok(ModelTurnEvent::Usage(Usage::default()))])
                     } else {
                         VecDeque::from([Ok(finished())])
@@ -137,6 +172,20 @@ mod context_recovery {
                 tokio::time::sleep(Duration::from_millis(40)).await;
             }
             let events = match self.site {
+                FailureSite::LongBeginDelay => {
+                    return Err(failure(ProviderFailureReason::HttpStatus));
+                }
+                FailureSite::Partial(_) => VecDeque::from([
+                    Ok(ModelTurnEvent::Delta(Delta::BeginPart {
+                        part_id: PartId::new("text"),
+                        kind: PartKind::Text,
+                    })),
+                    Ok(ModelTurnEvent::Delta(Delta::AppendText {
+                        part_id: PartId::new("text"),
+                        chunk: "partial".into(),
+                    })),
+                    Err(failure(ProviderFailureReason::HttpStatus)),
+                ]),
                 FailureSite::Transient(ProviderFailureReason::IdleTimeout) => {
                     VecDeque::from([Err(failure(ProviderFailureReason::IdleTimeout))])
                 }
@@ -192,6 +241,8 @@ mod context_recovery {
                 FailureSite::AfterTools => unreachable!(),
             };
             Ok(RecoveryTurn {
+                retry_after: matches!(self.site, FailureSite::Partial(Replacement::LongDelay))
+                    .then_some(Duration::MAX),
                 cancellations: self.cancellations.clone(),
                 polls: self.polls.clone(),
                 events,
@@ -201,6 +252,9 @@ mod context_recovery {
     }
     #[async_trait]
     impl ModelTurn for RecoveryTurn {
+        fn retry_after(&self) -> Option<Duration> {
+            self.retry_after
+        }
         fn on_cancelled(&mut self) {
             self.cancellations.fetch_add(1, Ordering::SeqCst);
         }
@@ -351,7 +405,11 @@ mod context_recovery {
             .cancellation(controller.handle());
         let agent = if matches!(
             site,
-            FailureSite::Transient(_) | FailureSite::Eof | FailureSite::ContextThenTransport
+            FailureSite::LongBeginDelay
+                | FailureSite::Partial(_)
+                | FailureSite::Transient(_)
+                | FailureSite::Eof
+                | FailureSite::ContextThenTransport
         ) {
             builder.inference_recovery(InferenceRecoveryPolicy::unbounded())
         } else {
@@ -460,6 +518,105 @@ mod context_recovery {
                     .count(),
                 usize::from(consent)
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_delays_outlast_local_backoff_but_allow_cancellation() {
+        for site in [
+            FailureSite::LongBeginDelay,
+            FailureSite::Partial(Replacement::LongDelay),
+        ] {
+            let (mut driver, requests, _, _, controller) =
+                driver(site, Edit::Change, 2, Duration::from_secs(1)).await;
+            let events = StdArc::new(StdMutex::new(Vec::new()));
+            driver.observers.push(StdArc::new(RecordingObserver {
+                events: events.clone(),
+            }));
+            let mut step = std::pin::pin!(driver.next());
+            assert!(
+                timeout(Duration::from_millis(400), &mut step)
+                    .await
+                    .is_err()
+            );
+            controller.interrupt();
+            let LoopStep::Finished(result) = timeout(Duration::from_secs(1), step)
+                .await
+                .unwrap()
+                .unwrap()
+            else {
+                panic!("expected interruption")
+            };
+            assert_eq!(result.finish_reason, FinishReason::Cancelled);
+            assert_eq!(requests.lock().unwrap().len(), 1);
+            if matches!(site, FailureSite::Partial(_)) {
+                assert!(
+                    matches!(&result.items[0].parts[0], Part::Text(text) if text.text == "partial")
+                );
+                assert!(
+                    !events
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|event| matches!(event, AgentEvent::ResponseAttemptSuperseded))
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_content_survives_repeated_open_failures_until_replaced() {
+        for replacement in [Replacement::CancelAfterRetries, Replacement::Supersede] {
+            let (mut driver, requests, _, _, _) = driver(
+                FailureSite::Partial(replacement),
+                Edit::Change,
+                2,
+                Duration::from_secs(1),
+            )
+            .await;
+            let events = StdArc::new(StdMutex::new(Vec::new()));
+            driver.observers.push(StdArc::new(RecordingObserver {
+                events: events.clone(),
+            }));
+            let LoopStep::Finished(result) = driver.next().await.unwrap() else {
+                panic!("expected finished")
+            };
+            let cancelled = matches!(replacement, Replacement::CancelAfterRetries);
+            if cancelled {
+                assert_eq!(result.finish_reason, FinishReason::Cancelled);
+                assert_eq!(requests.lock().unwrap().len(), 4);
+                assert!(
+                    matches!(&result.items[0].parts[0], Part::Text(text) if text.text == "partial")
+                );
+            }
+            assert_eq!(
+                events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|event| matches!(event, AgentEvent::ResponseAttemptSuperseded))
+                    .count(),
+                usize::from(!cancelled)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn visible_content_blocks_context_mutation_on_replacement() {
+        for replacement in [Replacement::RejectBegin, Replacement::RejectStream] {
+            let (mut driver, requests, calls, _, _) = driver(
+                FailureSite::Partial(replacement),
+                Edit::Change,
+                2,
+                Duration::from_secs(1),
+            )
+            .await;
+            assert!(matches!(
+                driver.next().await,
+                Err(LoopError::ProviderFailure(_))
+            ));
+            assert_eq!(requests.lock().unwrap().len(), 2);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
         }
     }
 
