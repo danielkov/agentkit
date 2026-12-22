@@ -377,6 +377,30 @@ impl From<OpenRouterConfig> for OpenRouterProvider {
     }
 }
 
+// OpenRouter can encode the upstream error object as JSON in metadata.raw.
+fn context_overflow(body: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    let Some(error) = value.get("error").filter(|v| v.is_object()) else {
+        return false;
+    };
+    let overflow = |v: &Value| {
+        v["code"] == "context_length_exceeded" || v["type"] == "context_length_exceeded"
+    };
+    if overflow(error) {
+        return true;
+    }
+    let Some(raw) = error.pointer("/metadata/raw") else {
+        return false;
+    };
+    let decoded = raw
+        .as_str()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let inner = decoded.as_ref().unwrap_or(raw);
+    overflow(inner.get("error").unwrap_or(inner))
+}
+
 impl CompletionsProvider for OpenRouterProvider {
     type Config = OpenRouterRequestConfig;
 
@@ -486,9 +510,25 @@ impl CompletionsProvider for OpenRouterProvider {
 
     fn preprocess_response(
         &self,
-        _status: agentkit_http::StatusCode,
+        status: agentkit_http::StatusCode,
         body: &str,
     ) -> Result<(), LoopError> {
+        if status == agentkit_http::StatusCode::BAD_REQUEST && context_overflow(body) {
+            use agentkit_loop::{
+                ProviderClassification, ProviderFailure, ProviderFailureReason, UpstreamErrorKind,
+            };
+            return Err(LoopError::ProviderFailure(Box::new(ProviderFailure {
+                route: Default::default(),
+                reason: ProviderFailureReason::InvalidRequest,
+                last_attempt_reason: Some(ProviderFailureReason::HttpStatus),
+                upstream: ProviderClassification {
+                    code: UpstreamErrorKind::ContextLengthExceeded,
+                    http_status: Some(status.as_u16()),
+                    ..Default::default()
+                },
+                accounting: Default::default(),
+            })));
+        }
         #[derive(serde::Deserialize)]
         struct ErrResp {
             error: ErrBody,
@@ -925,6 +965,14 @@ impl OpenRouterAdapter {
         Ok(Self(CompletionsAdapter::new(provider)?))
     }
 
+    /// Creates an adapter using a caller-supplied HTTP transport and retry policy.
+    pub fn with_client(config: OpenRouterConfig, client: agentkit_http::Http) -> Self {
+        Self(CompletionsAdapter::with_client(
+            OpenRouterProvider::from(config),
+            client,
+        ))
+    }
+
     /// Overrides the default API-key authentication.
     pub fn with_authentication(self, authentication: impl Into<Authentication>) -> Self {
         Self(self.0.with_authentication(authentication))
@@ -977,6 +1025,29 @@ mod tests {
     use agentkit_core::{Item, ItemKind, MetadataMap, Part, SessionId, TextPart, TurnId};
 
     use super::*;
+
+    #[test]
+    fn context_rejections_are_typed_only_for_direct_or_wrapped_bad_requests() {
+        use agentkit_http::StatusCode;
+        let provider = OpenRouterProvider::from(OpenRouterConfig::new("key", "model"));
+        for body in [
+            r#"{"error":{"code":"context_length_exceeded","message":"private"}}"#,
+            r#"{"error":{"metadata":{"raw":{"error":{"type":"context_length_exceeded","message":"private"}}}}}"#,
+            r#"{"error":{"metadata":{"raw":"{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"private\"}}"}}}"#,
+        ] {
+            let err = provider
+                .preprocess_response(StatusCode::BAD_REQUEST, body)
+                .unwrap_err();
+            assert!(err.is_context_length_exceeded());
+            assert!(!format!("{err:?}").contains("private"));
+            assert!(
+                !provider
+                    .preprocess_response(StatusCode::TOO_MANY_REQUESTS, body)
+                    .is_err_and(|err| err.is_context_length_exceeded())
+            );
+        }
+        assert!(!context_overflow(r#"{"code":"context_length_exceeded"}"#));
+    }
 
     #[test]
     fn config_debug_redacts_api_key() {

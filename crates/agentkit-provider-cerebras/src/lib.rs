@@ -227,7 +227,7 @@ pub(crate) struct RequestExecutor {
     authentication: Authentication,
     authentication_attempt: Arc<Mutex<Option<AuthenticationAttempt>>>,
     reauthenticated: Arc<AtomicBool>,
-    retry_auth_timeouts: bool,
+    inference: bool,
     resilience: Option<ResilienceConfig>,
     deadline: Option<LogicalDeadline>,
     retries_used: Arc<AtomicUsize>,
@@ -247,7 +247,7 @@ impl RequestExecutor {
             authentication,
             authentication_attempt: Arc::new(Mutex::new(None)),
             reauthenticated: Arc::new(AtomicBool::new(false)),
-            retry_auth_timeouts: false,
+            inference: false,
             resilience,
             deadline,
             retries_used: Arc::new(AtomicUsize::new(0)),
@@ -255,7 +255,7 @@ impl RequestExecutor {
     }
 
     fn for_inference(mut self) -> Self {
-        self.retry_auth_timeouts = true;
+        self.inference = true;
         self
     }
 
@@ -290,7 +290,7 @@ impl RequestExecutor {
                 Err(HttpError::Timeout {
                     operation: "authentication",
                     ..
-                }) if self.retry_auth_timeouts
+                }) if self.inference
                     && let Some(retry) = self.reserve_retry() =>
                 {
                     self.wait_before_retry(retry, None).await?;
@@ -298,6 +298,16 @@ impl RequestExecutor {
                 result => break result?,
             }
         };
+        if let Some(previous) = previous
+            && self.inference
+            && self.resilience.is_some()
+            && self.client.retries_all_rejections()
+            && previous.binding() != attempt.binding()
+        {
+            return Err(HttpError::Other(
+                "Cerebras credential binding changed".into(),
+            ));
+        }
         *self
             .authentication_attempt
             .lock()
@@ -429,13 +439,21 @@ impl RequestExecutor {
                         self.authenticate(Some(&authentication)).await?;
                         continue;
                     }
+                    let refresh = response.status() == StatusCode::UNAUTHORIZED
+                        && self.inference
+                        && self.client.retries_all_rejections();
                     if retry_safe
-                        && is_retryable_status(response.status())
+                        && (refresh || is_retryable_status(response.status()))
                         && let Some(retry_number) = self.reserve_retry()
                     {
                         let delay = self.retry_delay(retry_number, Some(response.headers()));
                         drop(response);
                         self.wait_for_retry_delay(delay).await?;
+                        // The first 401 gets the original one-shot refresh. Later 401s
+                        // must spend a retry slot before replacing the rejected grant.
+                        if refresh {
+                            self.authenticate(Some(&authentication)).await?;
+                        }
                         continue;
                     }
                     return Ok(response);
@@ -620,8 +638,9 @@ impl InferenceRequest {
             }
             Ok(
                 serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|value| {
-                    value["error"]["code"] == "context_length_exceeded"
-                        || value["error"]["type"] == "context_length_exceeded"
+                    let error = value.get("error").unwrap_or(&value);
+                    error["code"] == "context_length_exceeded"
+                        || error["type"] == "context_length_exceeded"
                 }),
             )
         };
@@ -630,9 +649,16 @@ impl InferenceRequest {
             .attempt_timeout()
             .unwrap_or(timeout)
             .min(timeout);
-        if let Ok(true) = run_bounded(inspect, Some(timeout), deadline, "HTTP rejection body").await
-        {
-            return Err(LoopError::ProviderFailure(Box::new(ProviderFailure {
+        match run_bounded(inspect, Some(timeout), deadline, "HTTP rejection body").await {
+            Err(
+                error @ HttpError::Timeout {
+                    operation: "logical request retry budget",
+                    ..
+                },
+            ) => Err(LoopError::Provider(format!(
+                "Cerebras request failed: {error}"
+            ))),
+            Ok(true) => Err(LoopError::ProviderFailure(Box::new(ProviderFailure {
                 route: Default::default(),
                 reason: ProviderFailureReason::InvalidRequest,
                 last_attempt_reason: Some(ProviderFailureReason::HttpStatus),
@@ -642,9 +668,10 @@ impl InferenceRequest {
                     ..Default::default()
                 },
                 accounting: Default::default(),
-            })));
+            }))),
+            // A local inspection limit or unreadable body does not invalidate the status.
+            Ok(false) | Err(_) => Ok(()),
         }
-        Ok(())
     }
 
     async fn send(&self) -> Result<HttpResponse, LoopError> {
@@ -1138,6 +1165,46 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn later_401_refresh_uses_the_rejected_attempt_only_with_a_retry_slot() {
+        let client = Arc::new(AlwaysUnauthorized {
+            authorizations: std::sync::Mutex::new(Vec::new()),
+        });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let http = Http::from_arc(client.clone())
+            .with_retry_policy(agentkit_http::HttpRetryPolicy::AllRejections);
+        let config = CerebrasConfig::new("key", "model").unwrap();
+        let adapter = CerebrasAdapter::with_client(config, http)
+            .unwrap()
+            .with_authentication_provider(RefreshingAuthentication {
+                calls: calls.clone(),
+            })
+            .with_resilience(ResilienceConfig {
+                max_retries: 1,
+                initial_backoff: Duration::ZERO,
+                ..ResilienceConfig::unbounded()
+            });
+        let mut session = adapter
+            .start_session(SessionConfig::new("session"))
+            .await
+            .unwrap();
+        let error = session
+            .begin_turn(test_request(), None)
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("401"));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            *client.authorizations.lock().unwrap(),
+            [
+                "Bearer refreshed-0",
+                "Bearer refreshed-1",
+                "Bearer refreshed-2"
+            ]
+        );
+    }
+
     struct RefreshingAuthentication {
         calls: Arc<AtomicUsize>,
     }
@@ -1389,6 +1456,92 @@ mod tests {
             .await
             .unwrap();
         session.begin_turn(test_request(), None).await.unwrap()
+    }
+
+    struct BadRequest {
+        body: Option<&'static [u8]>,
+        sent: AtomicBool,
+    }
+
+    #[async_trait]
+    impl HttpClient for BadRequest {
+        async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+            assert!(!self.sent.swap(true, Ordering::SeqCst), "unexpected replay");
+            let body: BodyStream = match self.body {
+                Some(bytes) => Box::pin(stream::iter([Ok(Bytes::from_static(bytes))])),
+                None => Box::pin(stream::pending()),
+            };
+            Ok(HttpResponse::new(
+                StatusCode::BAD_REQUEST,
+                HeaderMap::new(),
+                request.url,
+                body,
+            ))
+        }
+    }
+
+    async fn bad_request_error(body: Option<&'static [u8]>, policy: ResilienceConfig) -> LoopError {
+        let http = Http::new(BadRequest {
+            body,
+            sent: AtomicBool::new(false),
+        })
+        .with_retry_policy(agentkit_http::HttpRetryPolicy::AllRejections);
+        let adapter =
+            CerebrasAdapter::with_client(CerebrasConfig::new("key", "model").unwrap(), http)
+                .unwrap()
+                .with_resilience(policy);
+        let mut session = adapter
+            .start_session(SessionConfig::new("session"))
+            .await
+            .unwrap();
+        session
+            .begin_turn(test_request(), None)
+            .await
+            .err()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn context_overflow_accepts_top_level_markers_only_without_an_error_wrapper() {
+        for (body, expected) in [
+            (
+                br#"{"code":"context_length_exceeded","type":"invalid_request_error"}"#.as_slice(),
+                true,
+            ),
+            (br#"{"type":"context_length_exceeded"}"#, true),
+            (
+                br#"{"error":{"code":"other"},"code":"context_length_exceeded"}"#,
+                false,
+            ),
+        ] {
+            let policy = ResilienceConfig {
+                max_retries: if expected { 2 } else { 0 },
+                initial_backoff: Duration::ZERO,
+                ..ResilienceConfig::unbounded()
+            };
+            let error = bad_request_error(Some(body), policy).await;
+            assert_eq!(error.is_context_length_exceeded(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn rejection_inspection_distinguishes_logical_and_local_timeouts_at_the_cap() {
+        let short = Duration::from_millis(50);
+        for (retry_budget, attempt_timeout, expected) in [
+            (short, None, "logical request retry budget"),
+            (Duration::MAX, Some(short), "status 400"),
+        ] {
+            let error = bad_request_error(
+                None,
+                ResilienceConfig {
+                    retry_budget,
+                    attempt_timeout,
+                    ..ResilienceConfig::no_retries()
+                },
+            )
+            .await;
+            assert!(error.to_string().contains(expected), "{error}");
+        }
     }
 
     struct StatusSequence(AtomicUsize);

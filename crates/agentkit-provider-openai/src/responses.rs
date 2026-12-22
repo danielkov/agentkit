@@ -1996,11 +1996,10 @@ impl LiveAttempt {
 }
 
 fn stopped_attempt(context: &ResponsesRequestContext, failure: AttemptFailure) -> LoopError {
-    if failure
-        .error
-        .provider_failure()
-        .is_some_and(|failure| matches!(failure.upstream.http_status, Some(401 | 403)))
-    {
+    if failure.error.provider_failure().is_some_and(|provider| {
+        matches!(provider.upstream.http_status, Some(401 | 403))
+            && !(failure.retryable && provider.reason == ProviderFailureReason::HttpStatus)
+    }) {
         local_error(ProviderFailureReason::Authentication)
     } else if !failure.retryable {
         *failure.error
@@ -2138,6 +2137,12 @@ async fn open_live_attempt(
                 .await?
                 .map_err(http_loop_error)?;
                 context.tracker.completed_wait(delay);
+                // After the one immediate reactive refresh, subsequent 401s
+                // consume normal retry slots. Renew the rejected grant only
+                // after backoff so the next send starts with fresh credentials.
+                if is_unauthorized(&failure.error) {
+                    refresh_authentication(context, cancellation).await?;
+                }
             }
             Err(failure) => return Err(stopped_attempt(context, failure)),
         }
@@ -2325,7 +2330,7 @@ async fn status_failure(
     if config.unbounded() && status == StatusCode::NOT_FOUND {
         retryable = false;
     }
-    if status == StatusCode::BAD_REQUEST || (config.unbounded() && retryable) {
+    if retry_all || status == StatusCode::BAD_REQUEST || (config.unbounded() && retryable) {
         let read = async {
             let mut bytes = Zeroizing::new(Vec::new());
             while let Some(chunk) = futures_util::StreamExt::next(&mut body).await {

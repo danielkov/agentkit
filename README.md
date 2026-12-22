@@ -140,15 +140,17 @@ preserves the existing single-attempt behavior.
 
 By default, resilient adapters retry only failures they classify as transient.
 For unattended inference, pass an HTTP handle with a broader policy to the
-adapter’s `with_client` constructor:
+adapter’s `with_client` constructor. For example, replace the OpenRouter
+adapter setup in the quick start with:
 
 ```rust
-use agentkit_adapter_completions::CompletionsAdapter;
 use agentkit_http::{Http, HttpRetryPolicy, ResilienceConfig};
+use agentkit_provider_openrouter::{OpenRouterAdapter, OpenRouterConfig};
 
+let config = OpenRouterConfig::from_env()?;
 let http = Http::new(reqwest::Client::new())
     .with_retry_policy(HttpRetryPolicy::AllRejections);
-let adapter = CompletionsAdapter::with_client(provider, http)
+let adapter = OpenRouterAdapter::with_client(config, http)
     .with_resilience(ResilienceConfig::unbounded());
 ```
 

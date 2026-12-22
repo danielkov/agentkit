@@ -241,6 +241,15 @@ impl ReplayRequest {
                 }
             }
         };
+        if let Some(previous) = previous
+            && self.resilience.is_some()
+            && self.client.retries_all_rejections()
+            && previous.binding() != attempt.binding()
+        {
+            return Err(LoopError::Provider(
+                "Anthropic credential binding changed".into(),
+            ));
+        }
         *self
             .authentication_attempt
             .lock()
@@ -409,17 +418,17 @@ impl ReplayRequest {
 
             match self.execute_attempt(request).await {
                 Ok(response) => {
-                    if response.status() == StatusCode::UNAUTHORIZED
+                    let status = response.status();
+                    let all_rejections = self.client.retries_all_rejections()
+                        && self.resilience.is_some()
+                        && !status.is_success();
+                    if status == StatusCode::UNAUTHORIZED
                         && !self.reauthenticated.swap(true, Ordering::SeqCst)
                     {
                         drop(response);
                         self.authenticate(Some(&authentication)).await?;
                         continue;
                     }
-                    let status = response.status();
-                    let all_rejections = self.client.retries_all_rejections()
-                        && self.resilience.is_some()
-                        && !status.is_success();
                     // Anthropic uses 529 for temporary overload.
                     if all_rejections || is_retryable_status(status) || status.as_u16() == 529 {
                         if let Some(retry_number) = self.reserve_retry() {
@@ -433,6 +442,11 @@ impl ReplayRequest {
                                 drop(response);
                             }
                             self.wait_for_retry_delay(delay).await?;
+                            // The first 401 gets the original one-shot refresh. Later 401s
+                            // must spend a retry slot before replacing the rejected grant.
+                            if status == StatusCode::UNAUTHORIZED {
+                                self.authenticate(Some(&authentication)).await?;
+                            }
                             continue;
                         }
                         if all_rejections {
@@ -1305,6 +1319,45 @@ mod tests {
                 Box::pin(stream::empty()),
             ))
         }
+    }
+
+    #[tokio::test]
+    async fn later_401_refresh_uses_the_rejected_attempt_only_with_a_retry_slot() {
+        let client = Arc::new(AlwaysUnauthorized {
+            authorizations: std::sync::Mutex::new(Vec::new()),
+        });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let http = Http::from_arc(client.clone())
+            .with_retry_policy(agentkit_http::HttpRetryPolicy::AllRejections);
+        let config = AnthropicConfig::new("key", "model", 1024).unwrap();
+        let adapter = AnthropicAdapter::with_client(config, http)
+            .with_authentication_provider(RefreshingAuthentication {
+                calls: calls.clone(),
+            })
+            .with_resilience(ResilienceConfig {
+                max_retries: 1,
+                initial_backoff: Duration::ZERO,
+                ..ResilienceConfig::unbounded()
+            });
+        let mut session = adapter
+            .start_session(SessionConfig::new("session"))
+            .await
+            .unwrap();
+        let error = session
+            .begin_turn(test_request(), None)
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("401"));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            *client.authorizations.lock().unwrap(),
+            [
+                "Bearer refreshed-0",
+                "Bearer refreshed-1",
+                "Bearer refreshed-2"
+            ]
+        );
     }
 
     struct RefreshingAuthentication {

@@ -150,6 +150,7 @@ fn replay_request(
         body: Bytes::from_static(b"stable request bytes"),
         authentication,
         authentication_attempt: Arc::new(std::sync::Mutex::new(None)),
+        initial_binding: Arc::default(),
         reauthenticated: Arc::new(AtomicBool::new(false)),
         resilience,
         deadline,
@@ -256,6 +257,7 @@ fn logical_retry_budget_bounds_authentication_attempt_body_backoff_and_stream() 
             body: Bytes::from_static(b"body"),
             authentication: None,
             authentication_attempt: Arc::new(std::sync::Mutex::new(None)),
+            initial_binding: Arc::default(),
             reauthenticated: Arc::new(AtomicBool::new(false)),
             deadline: Some(LogicalDeadline::new(attempt_config.retry_budget)),
             resilience: Some(attempt_config),
@@ -907,18 +909,22 @@ impl AuthenticationProvider for ExpiringCredentials {
         previous: Option<&AuthenticationAttempt>,
     ) -> Result<AuthenticationAttempt, HttpError> {
         let generation = self.0.fetch_add(1, Ordering::SeqCst);
-        // The second send was refused with a 401. Only that refresh should
-        // receive the rejected grant. Every other check is proactive.
+        // Both 401s, including the one on stream reopen, identify the exact
+        // rejected grant. Other checks must be proactive.
         assert_eq!(
             previous.and_then(|p| p.state::<usize>()).copied(),
-            (generation == 2).then_some(1)
+            match generation {
+                2 => Some(1),
+                5 => Some(4),
+                _ => None,
+            }
         );
         let mut headers = HeaderMap::new();
         headers.insert(
             header::AUTHORIZATION,
             HeaderValue::from_str(&format!("Bearer {generation}")).unwrap(),
         );
-        Ok(AuthenticationAttempt::new(headers, generation))
+        Ok(AuthenticationAttempt::new(headers, generation).with_binding("same-account"))
     }
 }
 
@@ -945,7 +951,50 @@ impl HttpClient for Rejections {
     }
 }
 
+#[derive(Clone)]
+struct NamedProvider(&'static str);
+
+impl CompletionsProvider for NamedProvider {
+    type Config = Config;
+    fn provider_name(&self) -> &str {
+        self.0
+    }
+    fn endpoint_url(&self) -> &str {
+        STREAMING.endpoint_url()
+    }
+    fn config(&self) -> &Config {
+        STREAMING.config()
+    }
+    fn streaming(&self) -> bool {
+        true
+    }
+    fn preprocess_response(&self, status: StatusCode, body: &str) -> Result<(), LoopError> {
+        // Match the OpenAI adapter's strict envelope, plus a custom non-JSON provider.
+        let overflow = match self.0 {
+            "OpenAI" => {
+                status == StatusCode::BAD_REQUEST
+                    && serde_json::from_str::<Value>(body)
+                        .is_ok_and(|v| v["error"]["code"] == "context_length_exceeded")
+            }
+            "custom" => status.as_u16() == 422 && body == "oversized prompt",
+            _ => false,
+        };
+        if overflow {
+            return Err(provider_failure(
+                ProviderFailureReason::InvalidRequest,
+                ProviderClassification {
+                    code: UpstreamErrorKind::ContextLengthExceeded,
+                    http_status: Some(status.as_u16()),
+                    ..Default::default()
+                },
+            ));
+        }
+        Err(LoopError::Provider(body.to_owned()))
+    }
+}
+
 async fn all_rejections(
+    name: &'static str,
     replies: Vec<(u16, &'static str)>,
     retries: usize,
 ) -> Result<CompletionsTurn, LoopError> {
@@ -954,7 +1003,7 @@ async fn all_rejections(
         replies,
     })
     .with_retry_policy(agentkit_http::HttpRetryPolicy::AllRejections);
-    let mut session = CompletionsAdapter::with_client(STREAMING, client)
+    let mut session = CompletionsAdapter::with_client(NamedProvider(name), client)
         .with_authentication(Authentication::new(ExpiringCredentials::default()))
         .with_resilience(ResilienceConfig {
             initial_backoff: Duration::ZERO,
@@ -975,6 +1024,7 @@ fn retries_rejections_before_and_during_stream_reopen_with_current_credentials()
             (401, "expired"),
             (429, r#"{"error":{"code":"insufficient_quota"}}"#),
             (200, ""),
+            (401, "new grant expired"),
             (530, "gateway"),
             (400, r#"{"error":{"message":"context_length_exceeded"}}"#),
             (
@@ -982,7 +1032,7 @@ fn retries_rejections_before_and_during_stream_reopen_with_current_credentials()
                 "data: {\"id\":\"ok\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fresh\"}}]}\n\ndata: [DONE]\n\n",
             ),
         ];
-        let mut turn = all_rejections(replies, 6).await.unwrap();
+        let mut turn = all_rejections("OpenRouter", replies, 7).await.unwrap();
         while let Some(event) = turn.next_event(None).await.unwrap() {
             if matches!(event, ModelTurnEvent::Finished(_)) {
                 return;
@@ -993,36 +1043,118 @@ fn retries_rejections_before_and_during_stream_reopen_with_current_credentials()
 }
 
 #[test]
-fn all_rejections_preserves_context_recovery_without_leaking_provider_input() {
+fn all_rejections_respects_send_cap_and_redacts_final_failure() {
     block_on(async {
-        for body in [
-            r#"{"error":{"code":"context_length_exceeded","message":"private"}}"#,
-            r#"{"error":{"metadata":{"raw":{"error":{"type":"context_length_exceeded","message":"private"}}}}}"#,
-            r#"{"error":{"metadata":{"raw":"{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"private\"}}"}}}"#,
+        for (status, body, expected) in [
+            (
+                429,
+                r#"{"error":{"code":"insufficient_quota","message":"private"}}"#,
+                UpstreamErrorKind::InsufficientQuota,
+            ),
+            (503, "private", UpstreamErrorKind::Unknown),
         ] {
-            let error = all_rejections(vec![(400, body)], 2).await.err().unwrap();
-            assert!(error.is_context_length_exceeded());
+            let error = all_rejections("OpenAI", vec![(status, body); 2], 1)
+                .await
+                .err()
+                .unwrap();
+            let failure = error.provider_failure().unwrap();
+            assert_eq!(failure.reason, ProviderFailureReason::RetryExhausted);
             assert_eq!(
-                error.provider_failure().unwrap().upstream.http_status,
-                Some(400)
+                failure.last_attempt_reason,
+                Some(ProviderFailureReason::HttpStatus)
             );
+            assert_eq!(failure.upstream.http_status, Some(status));
+            assert_eq!(failure.upstream.code, expected);
             assert!(!format!("{error:?}").contains("private"));
         }
     });
 }
 
 #[test]
-fn all_rejections_respects_send_cap_and_redacts_final_failure() {
+fn only_provider_recognized_overflow_is_terminal_before_exhaustion() {
     block_on(async {
-        let error = all_rejections(vec![(530, "private"), (404, "private")], 1)
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(
-            error.provider_failure().unwrap().upstream.http_status,
-            Some(404)
-        );
-        assert!(!format!("{error:?}").contains("private"));
+        let nested = r#"{"error":{"code":"context_length_exceeded"}}"#;
+        let top = r#"{"code":"context_length_exceeded"}"#;
+        for (name, status, body) in [("OpenAI", 400, nested), ("custom", 422, "oversized prompt")] {
+            let error = all_rejections(name, vec![(status, body)], 1)
+                .await
+                .err()
+                .unwrap();
+            assert!(error.is_context_length_exceeded());
+        }
+        for (name, status, body) in [
+            ("OpenAI", 429, nested),
+            ("OpenAI", 400, top),
+            ("OpenRouter", 429, nested),
+            ("custom", 400, nested),
+        ] {
+            let error = all_rejections(name, vec![(status, body); 2], 1)
+                .await
+                .err()
+                .unwrap();
+            assert!(!error.is_context_length_exceeded());
+            assert_eq!(
+                error.provider_failure().unwrap().reason,
+                ProviderFailureReason::RetryExhausted
+            );
+        }
+    });
+}
+
+#[test]
+fn proactive_authentication_cannot_change_account_on_retry_or_reopen() {
+    struct Switched(AtomicUsize);
+    #[async_trait]
+    impl AuthenticationProvider for Switched {
+        fn refresh_before_retry(&self) -> bool {
+            true
+        }
+        async fn authenticate(
+            &self,
+            _: Option<&AuthenticationAttempt>,
+        ) -> Result<AuthenticationAttempt, HttpError> {
+            let account = if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                "private-account-a"
+            } else {
+                "private-account-b"
+            };
+            Ok(AuthenticationAttempt::stateless(HeaderMap::new()).with_binding(account))
+        }
+    }
+    block_on(async {
+        for status in [
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::OK,
+            StatusCode::UNAUTHORIZED,
+        ] {
+            let client = Arc::new(SequenceClient {
+                statuses: std::sync::Mutex::new(VecDeque::from([status])),
+                bodies: std::sync::Mutex::new(Vec::new()),
+            });
+            let mut request = replay_request(
+                client.clone(),
+                Some(Authentication::new(Switched(AtomicUsize::new(0)))),
+                Some(ResilienceConfig {
+                    initial_backoff: Duration::ZERO,
+                    ..ResilienceConfig::unbounded()
+                }),
+            );
+            request.client = request
+                .client
+                .with_retry_policy(agentkit_http::HttpRetryPolicy::AllRejections);
+            let error = if status.is_success() {
+                request.open_response().await.unwrap();
+                request.clone().replay_stream().await.err().unwrap()
+            } else {
+                request.open_response().await.unwrap_err()
+            };
+            assert_eq!(
+                error.provider_failure().unwrap().reason,
+                ProviderFailureReason::Authentication
+            );
+            assert_eq!(client.bodies.lock().unwrap().len(), 1);
+            assert!(!format!("{error:?}").contains("private-account"));
+        }
     });
 }
 

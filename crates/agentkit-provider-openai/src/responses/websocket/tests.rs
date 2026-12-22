@@ -2597,6 +2597,16 @@ async fn opt_in_rejections_honor_private_delays_on_both_transports() {
                 429,
                 90,
             ),
+            (
+                "429 Throttled\r\nratelimit-reset: 120\r\nx-ratelimit-reset-tokens: 1s",
+                429,
+                120,
+            ),
+            (
+                "429 Throttled\r\nx-rate-limit-reset: 180\r\nx-ratelimit-reset-tokens: 1s",
+                429,
+                180,
+            ),
             ("530 Origin Error\r\nRetry-After: 120", 530, 120),
             (
                 "429 Throttled\r\nx-ratelimit-reset-requests: 10s\r\nx-ratelimit-reset-tokens: 1m30s",

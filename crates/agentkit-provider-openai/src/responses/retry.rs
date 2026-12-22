@@ -15,7 +15,10 @@ pub(super) fn rejection_headers(
     let reset = if status == StatusCode::TOO_MANY_REQUESTS {
         headers
             .iter()
-            .filter(|(name, _)| name.as_str().starts_with("x-ratelimit-reset"))
+            .filter(|(name, _)| {
+                matches!(name.as_str(), "ratelimit-reset" | "x-rate-limit-reset")
+                    || name.as_str().starts_with("x-ratelimit-reset")
+            })
             .filter_map(|(_, value)| parse_chatgpt_reset(value.to_str().ok()?))
             .max()
     } else {

@@ -29,8 +29,8 @@ mod stream;
 mod resilience_tests;
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use agentkit_core::{MetadataMap, TurnCancellation, Usage};
@@ -345,6 +345,7 @@ struct ReplayRequest<P: CompletionsProvider> {
     body: Bytes,
     authentication: Option<Authentication>,
     authentication_attempt: Arc<std::sync::Mutex<Option<AuthenticationAttempt>>>,
+    initial_binding: Arc<OnceLock<Option<String>>>,
     reauthenticated: Arc<AtomicBool>,
     resilience: Option<ResilienceConfig>,
     deadline: Option<LogicalDeadline>,
@@ -383,14 +384,12 @@ fn classify_rejection(value: &Value, status: StatusCode) -> ProviderClassificati
     }
 }
 
-// OpenRouter wraps the provider error in metadata.raw, often as encoded JSON.
-// Read only a bounded prefix and never retain the body in a terminal error.
-async fn rejection_kinds(
+// Bound both the time and memory spent inspecting a rejected request.
+async fn rejection_body(
     response: HttpResponse,
     config: &ResilienceConfig,
     deadline: Option<&LogicalDeadline>,
-) -> Option<(ProviderClassification, Option<ProviderClassification>)> {
-    let status = response.status();
+) -> Option<String> {
     let read = async move {
         let mut body = response.bytes_stream();
         let mut bytes = Vec::new();
@@ -402,24 +401,31 @@ async fn rejection_kinds(
             }
             bytes.extend_from_slice(&chunk);
         }
-        Ok(serde_json::from_slice::<Value>(&bytes).ok())
+        Ok(String::from_utf8(bytes).ok())
     };
     let limit = Duration::from_secs(2);
     let timeout = config.attempt_timeout.unwrap_or(limit).min(limit);
-    let value = run_bounded(read, Some(timeout), deadline, "rejection body")
+    run_bounded(read, Some(timeout), deadline, "rejection body")
         .await
-        .ok()??;
+        .ok()?
+}
+
+// OpenRouter wraps the provider error in metadata.raw, often as encoded JSON.
+fn rejection_kinds(
+    value: &Value,
+    status: StatusCode,
+) -> (ProviderClassification, Option<ProviderClassification>) {
     let raw = value.pointer("/error/metadata/raw");
     let nested = match raw {
         Some(Value::String(json)) => serde_json::from_str::<Value>(json).ok(),
         _ => None,
     };
-    let outer = classify_rejection(&value, status);
+    let outer = classify_rejection(value, status);
     let inner = nested
         .as_ref()
         .or(raw)
         .map(|v| classify_rejection(v, status));
-    Some((outer, inner))
+    (outer, inner)
 }
 
 // In the default policy, retry only explicitly transient rejections indefinitely.
@@ -440,9 +446,13 @@ async fn check_rate_limit(
             ))
         }
     };
-    let Some((outer, inner)) = rejection_kinds(response, config, None).await else {
+    let Some(value) = rejection_body(response, config, None)
+        .await
+        .and_then(|body| serde_json::from_str(&body).ok())
+    else {
         return unknown();
     };
+    let (outer, inner) = rejection_kinds(&value, StatusCode::TOO_MANY_REQUESTS);
     for upstream in [Some(outer), inner].into_iter().flatten() {
         for kind in [upstream.code, upstream.error_type] {
             match kind {
@@ -629,8 +639,36 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
         .await
     }
 
-    // An explicitly classified overflow requires a different request, not a retry.
-    // Even at the send cap, return a structured error without the provider body.
+    // Only the provider can identify a context failure. Its hook can also
+    // return raw provider text, so propagate only typed context failures.
+    fn classify_status(
+        &self,
+        status: StatusCode,
+        body: &str,
+    ) -> Result<ProviderClassification, LoopError> {
+        use UpstreamErrorKind::{ContextLengthExceeded, Unknown};
+        if let Err(error) = self.provider.preprocess_response(status, body)
+            && error.is_context_length_exceeded()
+        {
+            return Err(error);
+        }
+
+        let value = serde_json::from_str::<Value>(body).unwrap_or_default();
+        let (outer, inner) = rejection_kinds(&value, status);
+        // An unrecognized envelope must not trigger compaction via the
+        // retained code on an exhausted request either.
+        let mut upstream = inner
+            .filter(|v| v.code != Unknown || v.error_type != Unknown)
+            .unwrap_or(outer);
+        if upstream.code == ContextLengthExceeded {
+            upstream.code = Unknown;
+        }
+        if upstream.error_type == ContextLengthExceeded {
+            upstream.error_type = Unknown;
+        }
+        Ok(upstream)
+    }
+
     async fn retry_rejection(
         &self,
         response: HttpResponse,
@@ -638,41 +676,56 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
     ) -> Result<(), LoopError> {
         let status = response.status();
         let headers = response.headers().clone();
-        if let Some((outer, inner)) =
-            rejection_kinds(response, config, self.deadline.as_ref()).await
-        {
-            for mut upstream in [Some(outer), inner].into_iter().flatten() {
-                if [upstream.code, upstream.error_type]
-                    .contains(&UpstreamErrorKind::ContextLengthExceeded)
-                {
-                    upstream.code = UpstreamErrorKind::ContextLengthExceeded;
-                    return Err(provider_failure(
-                        ProviderFailureReason::HttpStatus,
-                        upstream,
-                    ));
-                }
-            }
-        }
-        let retry = self.reserve_retry().ok_or_else(|| {
-            provider_failure(
-                ProviderFailureReason::HttpStatus,
-                ProviderClassification {
-                    http_status: Some(status.as_u16()),
-                    ..Default::default()
-                },
-            )
-        })?;
+        let upstream = match rejection_body(response, config, self.deadline.as_ref()).await {
+            Some(body) => self.classify_status(status, &body)?,
+            None => ProviderClassification {
+                http_status: Some(status.as_u16()),
+                ..Default::default()
+            },
+        };
+        let Some(retry) = self.reserve_retry() else {
+            return Err(LoopError::ProviderFailure(Box::new(ProviderFailure {
+                route: ProviderRoute::Unknown,
+                reason: ProviderFailureReason::RetryExhausted,
+                last_attempt_reason: Some(ProviderFailureReason::HttpStatus),
+                upstream,
+                accounting: RetryAccounting::default(),
+            })));
+        };
         self.wait_before_retry(retry, Some(&headers)).await
     }
 
     async fn open_response(&self) -> Result<HttpResponse, LoopError> {
         let provider_name = self.provider.provider_name().to_owned();
+        let proactive = self
+            .authentication
+            .as_ref()
+            .is_some_and(Authentication::refresh_before_retry);
+        let all_rejections = self
+            .resilience
+            .as_ref()
+            .filter(|_| self.client.retries_all_rejections());
         let mut refreshed = None;
         loop {
             let authentication = match refreshed.take() {
                 Some(attempt) => Some(attempt),
                 None => self.authentication_attempt().await?,
             };
+            // Preserve the original identity across retries and stream reopens.
+            // None is also a binding: it cannot silently become a named account.
+            if (proactive || all_rejections.is_some())
+                && let Some(attempt) = &authentication
+            {
+                let binding = self
+                    .initial_binding
+                    .get_or_init(|| attempt.binding().map(str::to_owned));
+                if binding.as_deref() != attempt.binding() {
+                    return Err(provider_failure(
+                        ProviderFailureReason::Authentication,
+                        ProviderClassification::default(),
+                    ));
+                }
+            }
             let mut builder = self
                 .client
                 .post(self.provider.endpoint_url())
@@ -696,11 +749,10 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
                     }
                     let refresh = authentication.filter(|_| {
                         status == StatusCode::UNAUTHORIZED
-                            && !self.reauthenticated.swap(true, Ordering::SeqCst)
+                            && ((proactive && all_rejections.is_some())
+                                || !self.reauthenticated.swap(true, Ordering::SeqCst))
                     });
-                    if self.client.retries_all_rejections()
-                        && let Some(config) = &self.resilience
-                    {
+                    if let Some(config) = all_rejections {
                         self.retry_rejection(response, config).await?;
                     } else if refresh.is_some() {
                         drop(response);
@@ -829,6 +881,7 @@ impl<P: CompletionsProvider + 'static> ModelSession for CompletionsSession<P> {
                 body,
                 authentication: self.authentication.clone(),
                 authentication_attempt: Arc::new(std::sync::Mutex::new(None)),
+                initial_binding: Arc::default(),
                 reauthenticated: Arc::new(AtomicBool::new(false)),
                 resilience: self.resilience.clone(),
                 deadline: deadline.clone(),
