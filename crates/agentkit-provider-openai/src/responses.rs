@@ -2753,29 +2753,170 @@ fn consume_frame_slice(
     )
 }
 
-fn deserialize_present_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    <u64 as serde::Deserialize>::deserialize(deserializer).map(Some)
+struct BorrowedStr<'a>(std::borrow::Cow<'a, str>);
+
+impl<'a> BorrowedStr<'a> {
+    fn as_str(&self) -> &str {
+        self.0.as_ref()
+    }
 }
 
-#[derive(serde::Deserialize)]
+impl<'de: 'a, 'a> serde::Deserialize<'de> for BorrowedStr<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = BorrowedStr<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a string")
+            }
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                v: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(BorrowedStr(std::borrow::Cow::Borrowed(v)))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(BorrowedStr(std::borrow::Cow::Owned(v.to_owned())))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(BorrowedStr(std::borrow::Cow::Owned(v)))
+            }
+        }
+        deserializer.deserialize_str(Visitor)
+    }
+}
+
+struct ValidJson;
+
+impl<'de> serde::Deserialize<'de> for ValidJson {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ValidJson;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any valid JSON value")
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_borrowed_str<E>(self, _: &'de str) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_string<E>(self, _: String) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<ValidJson>()?.is_some() {}
+                Ok(ValidJson)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<ValidJson, ValidJson>()?.is_some() {}
+                Ok(ValidJson)
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+fn is_fast_delta_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "response.output_text.delta"
+            | "response.refusal.delta"
+            | "response.reasoning_summary_text.delta"
+            | "response.function_call_arguments.delta"
+    )
+}
+
 struct FastDeltaEvent<'a> {
-    #[serde(rename = "type", borrow)]
-    kind: std::borrow::Cow<'a, str>,
-    #[serde(default, deserialize_with = "deserialize_present_u64")]
+    kind: BorrowedStr<'a>,
     sequence_number: Option<u64>,
-    #[serde(default, borrow)]
-    item_id: Option<std::borrow::Cow<'a, str>>,
-    #[serde(default)]
+    item_id: Option<BorrowedStr<'a>>,
     output_index: Option<u64>,
-    #[serde(default)]
     content_index: Option<u64>,
-    #[serde(default)]
     summary_index: Option<u64>,
-    #[serde(default, borrow)]
-    delta: Option<std::borrow::Cow<'a, str>>,
+    delta: Option<BorrowedStr<'a>>,
+}
+
+impl<'de: 'a, 'a> serde::Deserialize<'de> for FastDeltaEvent<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = FastDeltaEvent<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a Responses delta event object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut kind: Option<BorrowedStr<'de>> = None;
+                let mut sequence_number: Option<u64> = None;
+                let mut item_id: Option<BorrowedStr<'de>> = None;
+                let mut output_index: Option<u64> = None;
+                let mut content_index: Option<u64> = None;
+                let mut summary_index: Option<u64> = None;
+                let mut delta: Option<BorrowedStr<'de>> = None;
+                while let Some(key) = map.next_key::<BorrowedStr<'de>>()? {
+                    match key.as_str() {
+                        "type" => {
+                            let parsed: BorrowedStr<'de> = map.next_value()?;
+                            if !is_fast_delta_kind(parsed.as_str()) {
+                                // Bail before scanning large lifecycle payloads on fallback events.
+                                return Err(serde::de::Error::custom("fallback"));
+                            }
+                            kind = Some(parsed);
+                        }
+                        // Explicit `null` must fail so Value path rejects non-u64 sequence_number.
+                        "sequence_number" => sequence_number = Some(map.next_value::<u64>()?),
+                        "item_id" => item_id = map.next_value()?,
+                        "output_index" => output_index = map.next_value()?,
+                        "content_index" => content_index = map.next_value()?,
+                        "summary_index" => summary_index = map.next_value()?,
+                        "delta" => delta = map.next_value()?,
+                        _ => {
+                            map.next_value::<ValidJson>()?;
+                        }
+                    }
+                }
+                let kind = kind.ok_or_else(|| serde::de::Error::missing_field("type"))?;
+                Ok(FastDeltaEvent {
+                    kind,
+                    sequence_number,
+                    item_id,
+                    output_index,
+                    content_index,
+                    summary_index,
+                    delta,
+                })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
 }
 
 fn consume_json_into(
@@ -2786,22 +2927,16 @@ fn consume_json_into(
     previous_response_missing: &mut Option<String>,
     observer: impl FnOnce(&str, &Value, &ResponsesState),
 ) -> Result<(), AttemptFailure> {
-    if let Ok(fast) = serde_json::from_slice::<FastDeltaEvent<'_>>(data)
-        && matches!(
-            fast.kind.as_ref(),
-            "response.output_text.delta"
-                | "response.refusal.delta"
-                | "response.reasoning_summary_text.delta"
-                | "response.function_call_arguments.delta"
-        )
+    if event.is_none_or(is_fast_delta_kind)
+        && let Ok(fast) = serde_json::from_slice::<FastDeltaEvent<'_>>(data)
     {
-        if event.is_some_and(|name| name != fast.kind.as_ref()) {
+        if event.is_some_and(|name| name != fast.kind.as_str()) {
             return Err(protocol_failure("Responses SSE event name/type mismatch"));
         }
         if let (Some(item_id), Some(output_index), Some(delta)) =
             (fast.item_id, fast.output_index, fast.delta)
         {
-            let sub_index = match fast.kind.as_ref() {
+            let sub_index = match fast.kind.as_str() {
                 "response.reasoning_summary_text.delta" => fast.summary_index,
                 "response.output_text.delta" | "response.refusal.delta" => fast.content_index,
                 "response.function_call_arguments.delta" => Some(output_index),
@@ -2810,12 +2945,12 @@ fn consume_json_into(
             if let Some(sub_index) = sub_index {
                 *previous_response_missing = None;
                 return state.consume_fast_delta(
-                    fast.kind.as_ref(),
+                    fast.kind.as_str(),
                     fast.sequence_number,
-                    item_id.as_ref(),
+                    item_id.as_str(),
                     output_index,
                     sub_index,
-                    delta.as_ref(),
+                    delta.as_str(),
                 );
             }
         }
@@ -3073,21 +3208,19 @@ impl ResponsesState {
         }
     }
 
-    fn consume_fast_delta(
+    fn begin_event(
         &mut self,
-        kind: &str,
+        counts_as_progress: bool,
         sequence: Option<u64>,
-        item_id: &str,
-        output_index: u64,
-        sub_index: u64,
-        delta: &str,
     ) -> Result<(), AttemptFailure> {
         if self.terminal {
             return Err(protocol_failure(
                 "Responses event followed a terminal event",
             ));
         }
-        self.progress = self.progress.saturating_add(1);
+        if counts_as_progress {
+            self.progress = self.progress.saturating_add(1);
+        }
         if let Some(sequence) = sequence {
             if self
                 .sequence
@@ -3099,58 +3232,59 @@ impl ResponsesState {
             }
             self.sequence = Some(sequence);
         }
+        Ok(())
+    }
+
+    fn validate_event_item(
+        &self,
+        id: &str,
+        output_index: u64,
+        sub_index: u64,
+    ) -> Result<(), AttemptFailure> {
         self.require_created()?;
-        if item_id.is_empty() || item_id.len() > 512 {
+        if id.is_empty() || id.len() > 512 {
             return Err(protocol_failure(
                 "Responses ID is missing or outside bounds",
             ));
         }
-        if output_index >= self.limits.max_items as u64 || sub_index >= self.limits.max_items as u64
-        {
+        if output_index >= self.limits.max_items as u64 {
             return Err(protocol_failure(
                 "Responses index is missing or outside bounds",
             ));
         }
-        if self.item_indices.get(item_id).copied() != Some(output_index) {
+        if self.item_indices.get(id).copied() != Some(output_index) {
             return Err(protocol_failure(
                 "content event refers to an unknown or inconsistent output item",
             ));
         }
-        if delta.len() > self.limits.max_text_bytes {
+        if sub_index >= self.limits.max_items as u64 {
             return Err(protocol_failure(
-                "Responses text field is missing or too large",
+                "Responses index is missing or outside bounds",
             ));
         }
+        Ok(())
+    }
 
-        if kind == "response.function_call_arguments.delta" {
-            if self
-                .item_types
-                .get(item_id)
-                .is_some_and(|item_kind| item_kind != "function_call")
-            {
-                return Err(protocol_failure(
-                    "function arguments referred to a non-call item",
-                ));
-            }
-            return append_bounded(
-                &mut self.function_arguments,
-                item_id,
-                delta,
-                self.limits.max_text_bytes,
-            );
-        }
-
-        let reasoning = kind == "response.reasoning_summary_text.delta";
+    fn apply_text_delta_for_item(
+        &mut self,
+        id: &str,
+        sub_index: u64,
+        delta: Option<&str>,
+        reasoning: bool,
+    ) -> Result<(), AttemptFailure> {
         let added = if reasoning {
             &self.summary_added
         } else {
             &self.content_added
         };
-        if !added.contains(item_id, sub_index) {
+        if !added.contains(id, sub_index) {
             return Err(protocol_failure(
                 "Responses text delta preceded content-part add",
             ));
         }
+        let delta = delta
+            .filter(|text| text.len() <= self.limits.max_text_bytes)
+            .ok_or_else(|| protocol_failure("Responses text field is missing or too large"))?;
         let target = if reasoning {
             &mut self.reasoning
         } else {
@@ -3158,7 +3292,7 @@ impl ResponsesState {
         };
         append_part(
             target,
-            item_id,
+            id,
             sub_index,
             delta,
             if reasoning {
@@ -3171,34 +3305,67 @@ impl ResponsesState {
         )
     }
 
-    fn consume(&mut self, kind: &str, value: &Value) -> Result<(), AttemptFailure> {
-        if self.terminal {
+    fn apply_arguments_delta_for_item(
+        &mut self,
+        id: &str,
+        delta: Option<&str>,
+    ) -> Result<(), AttemptFailure> {
+        if self
+            .item_types
+            .get(id)
+            .is_some_and(|item_kind| item_kind != "function_call")
+        {
             return Err(protocol_failure(
-                "Responses event followed a terminal event",
+                "function arguments referred to a non-call item",
             ));
         }
-        if kind.starts_with("response.")
+        let delta = delta
+            .filter(|text| text.len() <= self.limits.max_text_bytes)
+            .ok_or_else(|| protocol_failure("Responses text field is missing or too large"))?;
+        append_bounded(
+            &mut self.function_arguments,
+            id,
+            delta,
+            self.limits.max_text_bytes,
+        )
+    }
+
+    fn consume_fast_delta(
+        &mut self,
+        kind: &str,
+        sequence: Option<u64>,
+        item_id: &str,
+        output_index: u64,
+        sub_index: u64,
+        delta: &str,
+    ) -> Result<(), AttemptFailure> {
+        self.begin_event(true, sequence)?;
+        self.validate_event_item(item_id, output_index, sub_index)?;
+        if kind == "response.function_call_arguments.delta" {
+            self.apply_arguments_delta_for_item(item_id, Some(delta))
+        } else {
+            self.apply_text_delta_for_item(
+                item_id,
+                sub_index,
+                Some(delta),
+                kind == "response.reasoning_summary_text.delta",
+            )
+        }
+    }
+
+    fn consume(&mut self, kind: &str, value: &Value) -> Result<(), AttemptFailure> {
+        let counts_as_progress = kind.starts_with("response.")
             && !matches!(
                 kind,
                 "response.queued" | "response.in_progress" | "response.metadata"
-            )
-        {
-            self.progress = self.progress.saturating_add(1);
-        }
-        if let Some(sequence) = value.get("sequence_number") {
-            let sequence = sequence.as_u64().ok_or_else(|| {
+            );
+        let sequence = match value.get("sequence_number") {
+            Some(sequence) => Some(sequence.as_u64().ok_or_else(|| {
                 protocol_failure("Responses SSE sequence is not an unsigned integer")
-            })?;
-            if self
-                .sequence
-                .is_some_and(|last| last.checked_add(1) != Some(sequence))
-            {
-                return Err(protocol_failure(
-                    "Responses SSE sequence is duplicate or out of order",
-                ));
-            }
-            self.sequence = Some(sequence);
-        }
+            })?),
+            None => None,
+        };
+        self.begin_event(counts_as_progress, sequence)?;
 
         match kind {
             "response.created" => self.created(value),
@@ -3480,34 +3647,11 @@ impl ResponsesState {
             "content_index"
         };
         let (id, sub_index) = self.event_item(value, field)?;
-        let added = if reasoning {
-            &self.summary_added
-        } else {
-            &self.content_added
-        };
-        if !added.contains(id, sub_index) {
-            return Err(protocol_failure(
-                "Responses text delta preceded content-part add",
-            ));
-        }
-        let delta = bounded_field(value, "delta", self.limits.max_text_bytes)?;
-        let target = if reasoning {
-            &mut self.reasoning
-        } else {
-            &mut self.text
-        };
-        append_part(
-            target,
+        self.apply_text_delta_for_item(
             id,
             sub_index,
-            delta,
-            if reasoning {
-                PartKind::Reasoning
-            } else {
-                PartKind::Text
-            },
-            &mut self.events,
-            self.limits,
+            value.get("delta").and_then(Value::as_str),
+            reasoning,
         )
     }
 
@@ -3554,21 +3698,7 @@ impl ResponsesState {
 
     fn arguments_delta(&mut self, value: &Value) -> Result<(), AttemptFailure> {
         let (id, _) = self.event_item(value, "output_index")?;
-        if self
-            .item_types
-            .get(id)
-            .is_some_and(|kind| kind != "function_call")
-        {
-            return Err(protocol_failure(
-                "function arguments referred to a non-call item",
-            ));
-        }
-        append_bounded(
-            &mut self.function_arguments,
-            id,
-            bounded_field(value, "delta", self.limits.max_text_bytes)?,
-            self.limits.max_text_bytes,
-        )
+        self.apply_arguments_delta_for_item(id, value.get("delta").and_then(Value::as_str))
     }
 
     fn arguments_done(&mut self, value: &Value) -> Result<(), AttemptFailure> {
@@ -6456,6 +6586,55 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
             err.error.to_string().contains("event name/type mismatch"),
             "unexpected error: {}",
             err.error
+        );
+    }
+
+    #[test]
+    fn fast_delta_borrows_strings_rejects_arrays_and_validates_skipped_fields() {
+        let plain: FastDeltaEvent<'_> = serde_json::from_slice(
+            br#"{"type":"response.output_text.delta","item_id":"msg","delta":"hi"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            plain.item_id.unwrap().0,
+            std::borrow::Cow::Borrowed("msg")
+        ));
+        assert!(matches!(
+            plain.delta.unwrap().0,
+            std::borrow::Cow::Borrowed("hi")
+        ));
+        let escaped: FastDeltaEvent<'_> = serde_json::from_slice(
+            br#"{"type":"response.output_text.delta","item_id":"m\u0073g","delta":"h\u0069"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            escaped.item_id.unwrap().0,
+            std::borrow::Cow::Owned(ref s) if s == "msg"
+        ));
+
+        let mut decoder = ResponsesSseDecoder::new("gpt-5", "sess-1");
+        decoder
+            .push_json(br#"{"type":"response.created","sequence_number":0,"response":{"id":"resp_1","model":"gpt-5","status":"in_progress","output":[]}}"#)
+            .unwrap();
+        decoder
+            .push_json(br#"{"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"type":"message","id":"msg_1","status":"in_progress","role":"assistant","content":[]}}"#)
+            .unwrap();
+        decoder
+            .push_json(br#"{"type":"response.content_part.added","sequence_number":2,"item_id":"msg_1","output_index":0,"content_index":0,"part":{"type":"output_text","text":""}}"#)
+            .unwrap();
+
+        // Positional array must be rejected instead of accepted as FastDeltaEvent.
+        assert!(
+            decoder
+                .push_json(br#"["response.output_text.delta",3,"msg_1",0,0,null,"hello"]"#)
+                .is_err()
+        );
+
+        // Out-of-range skipped number must fail frame validation.
+        assert!(
+            decoder
+                .push_json(br#"{"type":"response.output_text.delta","sequence_number":3,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"hello","extra":1e400}"#)
+                .is_err()
         );
     }
 }

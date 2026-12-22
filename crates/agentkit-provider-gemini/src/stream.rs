@@ -26,12 +26,6 @@ struct OneOrMany<T> {
 }
 
 impl<T> OneOrMany<T> {
-    fn first(&self) -> Option<&T> {
-        self.first.as_ref()
-    }
-    fn iter(&self) -> impl Iterator<Item = &T> {
-        self.first.iter().chain(self.rest.iter())
-    }
     fn into_iter(self) -> impl Iterator<Item = T> {
         self.first.into_iter().chain(self.rest)
     }
@@ -61,54 +55,286 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for OneOrMany<T> {
     }
 }
 
-#[derive(Deserialize)]
+struct BorrowedStr<'a>(Cow<'a, str>);
+
+impl<'a> BorrowedStr<'a> {
+    fn as_str(&self) -> &str {
+        self.0.as_ref()
+    }
+
+    fn into_owned(self) -> String {
+        self.0.into_owned()
+    }
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for BorrowedStr<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = BorrowedStr<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a string")
+            }
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                v: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(BorrowedStr(Cow::Borrowed(v)))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(BorrowedStr(Cow::Owned(v.to_owned())))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(BorrowedStr(Cow::Owned(v)))
+            }
+        }
+        deserializer.deserialize_str(Visitor)
+    }
+}
+
+struct ValidJson;
+
+impl<'de> Deserialize<'de> for ValidJson {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ValidJson;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any valid JSON value")
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_borrowed_str<E>(self, _: &'de str) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_string<E>(self, _: String) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<ValidJson>()?.is_some() {}
+                Ok(ValidJson)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<ValidJson, ValidJson>()?.is_some() {}
+                Ok(ValidJson)
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// Decodes only the first candidate while validating remaining elements without materializing them.
+struct FirstCandidate<'a>(Option<GeminiCandidateFast<'a>>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for FirstCandidate<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = FirstCandidate<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a candidates array")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let first = seq.next_element::<GeminiCandidateFast<'de>>()?;
+                while seq.next_element::<ValidJson>()?.is_some() {}
+                Ok(FirstCandidate(first))
+            }
+        }
+        deserializer.deserialize_seq(Visitor)
+    }
+}
+
 struct GeminiStreamChunk<'a> {
-    #[serde(default)]
-    error: Option<Value>,
-    #[serde(default, rename = "responseId", borrow)]
-    response_id: Option<Cow<'a, str>>,
-    #[serde(default, rename = "modelVersion", borrow)]
-    model_version: Option<Cow<'a, str>>,
-    #[serde(default, rename = "promptFeedback")]
-    prompt_feedback: Option<Value>,
-    #[serde(default, rename = "usageMetadata")]
-    usage_metadata: Option<Value>,
-    #[serde(default, borrow)]
-    candidates: Option<OneOrMany<GeminiCandidateFast<'a>>>,
+    response_id: Option<BorrowedStr<'a>>,
+    model_version: Option<BorrowedStr<'a>>,
+    candidate: Option<GeminiCandidateFast<'a>>,
 }
 
-#[derive(Deserialize)]
+impl<'de: 'a, 'a> Deserialize<'de> for GeminiStreamChunk<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = GeminiStreamChunk<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a Gemini stream chunk object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut response_id = None;
+                let mut model_version = None;
+                let mut candidate = None;
+                while let Some(key) = map.next_key::<BorrowedStr<'de>>()? {
+                    match key.as_str() {
+                        // Bail immediately before decoding complex or presence-sensitive fallback fields.
+                        "error" | "promptFeedback" | "usageMetadata" => {
+                            return Err(serde::de::Error::custom("fallback"));
+                        }
+                        "responseId" => response_id = map.next_value()?,
+                        "modelVersion" => model_version = map.next_value()?,
+                        "candidates" => {
+                            candidate = map
+                                .next_value::<Option<FirstCandidate<'de>>>()?
+                                .and_then(|c| c.0);
+                        }
+                        _ => {
+                            map.next_value::<ValidJson>()?;
+                        }
+                    }
+                }
+                Ok(GeminiStreamChunk {
+                    response_id,
+                    model_version,
+                    candidate,
+                })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
 struct GeminiCandidateFast<'a> {
-    #[serde(default, borrow)]
     content: Option<GeminiContentFast<'a>>,
-    #[serde(default, rename = "finishReason", borrow)]
-    finish_reason: Option<Cow<'a, str>>,
-    #[serde(default, rename = "groundingMetadata")]
-    grounding_metadata: Option<Value>,
-    #[serde(default, rename = "urlContextMetadata")]
-    url_context_metadata: Option<Value>,
-    #[serde(default, rename = "safetyRatings")]
-    safety_ratings: Option<Value>,
-    #[serde(default, rename = "citationMetadata")]
-    citation_metadata: Option<Value>,
+    finish_reason: Option<BorrowedStr<'a>>,
 }
 
-#[derive(Deserialize)]
+impl<'de: 'a, 'a> Deserialize<'de> for GeminiCandidateFast<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = GeminiCandidateFast<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a Gemini candidate object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut content = None;
+                let mut finish_reason = None;
+                while let Some(key) = map.next_key::<BorrowedStr<'de>>()? {
+                    match key.as_str() {
+                        // Bail immediately before materializing metadata trees (and preserve explicit null).
+                        "groundingMetadata" | "urlContextMetadata" | "safetyRatings"
+                        | "citationMetadata" => {
+                            return Err(serde::de::Error::custom("fallback"));
+                        }
+                        "content" => content = map.next_value()?,
+                        "finishReason" => finish_reason = map.next_value()?,
+                        _ => {
+                            map.next_value::<ValidJson>()?;
+                        }
+                    }
+                }
+                Ok(GeminiCandidateFast {
+                    content,
+                    finish_reason,
+                })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
 struct GeminiContentFast<'a> {
-    #[serde(default, borrow)]
     parts: Option<OneOrMany<GeminiPartFast<'a>>>,
 }
 
-#[derive(Deserialize)]
+impl<'de: 'a, 'a> Deserialize<'de> for GeminiContentFast<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = GeminiContentFast<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a Gemini content object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut parts = None;
+                while let Some(key) = map.next_key::<BorrowedStr<'de>>()? {
+                    match key.as_str() {
+                        "parts" => parts = map.next_value()?,
+                        _ => {
+                            map.next_value::<ValidJson>()?;
+                        }
+                    }
+                }
+                Ok(GeminiContentFast { parts })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
 struct GeminiPartFast<'a> {
-    #[serde(default, borrow)]
-    text: Option<Cow<'a, str>>,
-    #[serde(default)]
-    thought: Option<bool>,
-    #[serde(default, rename = "thoughtSignature")]
-    thought_signature: Option<Value>,
-    #[serde(default, rename = "functionCall")]
-    function_call: Option<Value>,
+    text: BorrowedStr<'a>,
+    thought: bool,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for GeminiPartFast<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = GeminiPartFast<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a Gemini plain text part object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut text = None;
+                let mut thought = false;
+                while let Some(key) = map.next_key::<BorrowedStr<'de>>()? {
+                    match key.as_str() {
+                        // Any presence (even `null`) routes to the Value path without materializing.
+                        "thoughtSignature" | "functionCall" => {
+                            return Err(serde::de::Error::custom("fallback"));
+                        }
+                        "text" => text = map.next_value()?,
+                        "thought" => thought = map.next_value::<Option<bool>>()?.unwrap_or(false),
+                        _ => {
+                            map.next_value::<ValidJson>()?;
+                        }
+                    }
+                }
+                let text = text.ok_or_else(|| serde::de::Error::custom("fallback"))?;
+                Ok(GeminiPartFast { text, thought })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
 }
 
 enum ActivePart {
@@ -180,16 +406,24 @@ impl EventTranslator {
             return Ok(());
         }
 
-        if let Ok(chunk) = serde_json::from_str::<GeminiStreamChunk<'_>>(trimmed)
-            && chunk.error.is_none()
-            && chunk.prompt_feedback.is_none()
-            && chunk.usage_metadata.is_none()
-            && Self::is_plain_text_chunk(&chunk)
-        {
+        if let Ok(chunk) = serde_json::from_str::<GeminiStreamChunk<'_>>(trimmed) {
             self.handle_fast_chunk(chunk, events);
             return Ok(());
         }
 
+        let checkpoint = events.len();
+        let res = self.handle_value_chunk(trimmed, events);
+        if res.is_err() {
+            events.truncate(checkpoint);
+        }
+        res
+    }
+
+    fn handle_value_chunk(
+        &mut self,
+        trimmed: &str,
+        events: &mut VecDeque<ModelTurnEvent>,
+    ) -> Result<(), LoopError> {
         let raw: Value = serde_json::from_str(trimmed)
             .map_err(|e| LoopError::Provider(format!("invalid Gemini SSE JSON: {e}")))?;
 
@@ -277,55 +511,33 @@ impl EventTranslator {
         Ok(())
     }
 
-    fn is_plain_text_chunk(chunk: &GeminiStreamChunk<'_>) -> bool {
-        let Some(candidate) = chunk.candidates.as_ref().and_then(OneOrMany::first) else {
-            return true;
-        };
-        if candidate.grounding_metadata.is_some()
-            || candidate.url_context_metadata.is_some()
-            || candidate.safety_ratings.is_some()
-            || candidate.citation_metadata.is_some()
-        {
-            return false;
-        }
-        let Some(parts) = candidate.content.as_ref().and_then(|c| c.parts.as_ref()) else {
-            return true;
-        };
-        parts.iter().all(|part| {
-            part.text.is_some() && part.thought_signature.is_none() && part.function_call.is_none()
-        })
-    }
-
     fn handle_fast_chunk(
         &mut self,
         chunk: GeminiStreamChunk<'_>,
         events: &mut VecDeque<ModelTurnEvent>,
     ) {
         if let Some(id) = chunk.response_id
-            && self.response_id.as_deref() != Some(id.as_ref())
+            && self.response_id.as_deref() != Some(id.as_str())
         {
             self.response_id = Some(id.into_owned());
         }
         if let Some(model) = chunk.model_version
-            && self.model.as_deref() != Some(model.as_ref())
+            && self.model.as_deref() != Some(model.as_str())
         {
             let owned = model.into_owned();
             self.metadata
                 .insert("gemini.model_version".into(), Value::String(owned.clone()));
             self.model = Some(owned);
         }
-        if let Some(candidate) = chunk.candidates.and_then(|c| c.first) {
+        if let Some(candidate) = chunk.candidate {
             if let Some(parts) = candidate.content.and_then(|c| c.parts) {
                 for part in parts.into_iter() {
-                    let thought = part.thought.unwrap_or(false);
-                    if let Some(text) = part.text {
-                        self.push_incremental_text(thought, text, events);
-                    }
+                    self.push_incremental_text(part.thought, part.text.0, events);
                 }
             }
             if let Some(reason) = candidate.finish_reason
-                && !reason.is_empty()
-                && reason.as_ref() != "FINISH_REASON_UNSPECIFIED"
+                && !reason.as_str().is_empty()
+                && reason.as_str() != "FINISH_REASON_UNSPECIFIED"
             {
                 let owned = reason.into_owned();
                 self.metadata
@@ -681,5 +893,64 @@ mod tests {
         assert_eq!(s1.metadata["gemini.thought_signature"], "sig-1");
         assert!(s2.text.is_empty());
         assert_eq!(s2.metadata["gemini.thought_signature"], "sig-2");
+    }
+
+    #[test]
+    fn fast_decoder_preserves_null_keys_borrows_strings_and_validates_skipped_fields() {
+        let mut translator = EventTranslator::new();
+        let mut out = VecDeque::new();
+
+        // Explicit `"error": null` must trigger error handling.
+        assert!(
+            translator
+                .handle_into(
+                    &SseEvent {
+                        data: r#"{"error":null}"#.into()
+                    },
+                    &mut out
+                )
+                .is_err()
+        );
+        assert!(out.is_empty());
+
+        // Explicit `"functionCall": null` on a text part must fall back to Value parser (not emit text).
+        let mut t2 = EventTranslator::new();
+        let mut out2 = VecDeque::new();
+        let res = t2.handle_into(
+            &SseEvent {
+                data:
+                    r#"{"candidates":[{"content":{"parts":[{"text":"hi","functionCall":null}]}}]}"#
+                        .into(),
+            },
+            &mut out2,
+        );
+        assert!(res.is_err());
+        assert!(out2.is_empty());
+
+        // Out-of-range skipped number must fail frame parsing.
+        let mut t3 = EventTranslator::new();
+        let mut out3 = VecDeque::new();
+        assert!(
+            t3.handle_into(
+                &SseEvent {
+                    data: r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]}}],"extra":1e400}"#
+                        .into(),
+                },
+                &mut out3,
+            )
+            .is_err()
+        );
+        assert!(out3.is_empty());
+
+        // Borrowed string check + array rejection.
+        let parsed: GeminiStreamChunk<'_> = serde_json::from_str(
+            r#"{"responseId":"resp-1","candidates":[{"content":{"parts":[{"text":"hello"}]}}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            parsed.response_id.unwrap().0,
+            Cow::Borrowed("resp-1")
+        ));
+        assert!(serde_json::from_str::<GeminiStreamChunk<'_>>(r#"["resp-1"]"#).is_err());
     }
 }

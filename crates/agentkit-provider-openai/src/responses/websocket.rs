@@ -2,7 +2,6 @@
 use super::*;
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde::Deserialize;
-use std::borrow::Cow;
 use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{
@@ -270,50 +269,16 @@ impl Connection {
     }
 
     pub(super) async fn recv(&mut self) -> Result<Option<agentkit_http::Bytes>, HttpError> {
-        #[derive(Deserialize)]
-        struct StaleCheck<'a> {
-            #[serde(default, borrow)]
-            response_id: Option<Cow<'a, str>>,
-            #[serde(default, borrow)]
-            response: Option<StaleResponseId<'a>>,
-        }
-
-        #[derive(Deserialize)]
-        struct StaleResponseId<'a> {
-            #[serde(default, borrow)]
-            id: Option<Cow<'a, str>>,
-        }
-
         // Bound control traffic as well as data, including peers that only ping.
         for _ in 0..128 {
             match self.stream.next().await {
                 Some(Ok(Message::Text(text))) => {
-                    if !self.completed_ids.is_empty() {
-                        let stale = match serde_json::from_str::<StaleCheck<'_>>(&text) {
-                            Ok(check) => check
-                                .response
-                                .and_then(|r| r.id)
-                                .or(check.response_id)
-                                .is_some_and(|id| self.completed_ids.contains(id.as_ref())),
-                            Err(_) => {
-                                let mut value: Value =
-                                    serde_json::from_str(&text).map_err(|_| {
-                                        HttpError::Other("invalid WebSocket JSON".into())
-                                    })?;
-                                let stale = value
-                                    .pointer("/response/id")
-                                    .or_else(|| value.get("response_id"))
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|id| self.completed_ids.contains(id));
-                                zeroize_encrypted_content(&mut value);
-                                stale
-                            }
-                        };
-                        if stale {
-                            return Err(HttpError::Other(
-                                "stale Responses WebSocket response".into(),
-                            ));
-                        }
+                    if !self.completed_ids.is_empty()
+                        && check_stale_frame(&text, &self.completed_ids)?
+                    {
+                        return Err(HttpError::Other(
+                            "stale Responses WebSocket response".into(),
+                        ));
                     }
                     return Ok(Some(agentkit_http::Bytes::from(text)));
                 }
@@ -589,6 +554,118 @@ fn validate_handshake(headers: &HeaderMap, key: &str) -> Result<(), AttemptFailu
         return Err(protocol_failure("invalid Responses WebSocket handshake"));
     }
     Ok(())
+}
+
+#[derive(Default)]
+enum StaleIdField<'a> {
+    #[default]
+    Missing,
+    Null,
+    Value(BorrowedStr<'a>),
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for StaleIdField<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match Option::<BorrowedStr<'de>>::deserialize(deserializer)? {
+            Some(v) => Ok(StaleIdField::Value(v)),
+            None => Ok(StaleIdField::Null),
+        }
+    }
+}
+
+struct StaleResponseId<'a> {
+    id: StaleIdField<'a>,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for StaleResponseId<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = StaleResponseId<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a response object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut id = StaleIdField::Missing;
+                while let Some(key) = map.next_key::<BorrowedStr<'de>>()? {
+                    match key.as_str() {
+                        "id" => id = map.next_value()?,
+                        _ => {
+                            map.next_value::<ValidJson>()?;
+                        }
+                    }
+                }
+                Ok(StaleResponseId { id })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+struct StaleCheck<'a> {
+    response_id: Option<BorrowedStr<'a>>,
+    response: Option<StaleResponseId<'a>>,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for StaleCheck<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = StaleCheck<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a WebSocket event object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut response_id = None;
+                let mut response = None;
+                while let Some(key) = map.next_key::<BorrowedStr<'de>>()? {
+                    match key.as_str() {
+                        "response_id" => response_id = map.next_value()?,
+                        "response" => response = map.next_value()?,
+                        _ => {
+                            map.next_value::<ValidJson>()?;
+                        }
+                    }
+                }
+                Ok(StaleCheck {
+                    response_id,
+                    response,
+                })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+fn check_stale_frame(text: &str, completed_ids: &BTreeSet<String>) -> Result<bool, HttpError> {
+    match serde_json::from_str::<StaleCheck<'_>>(text) {
+        Ok(check) => {
+            // Preserve exact `/response/id` precedence: explicit `null` shadows `response_id`.
+            let candidate = match check.response.map(|r| r.id) {
+                Some(StaleIdField::Value(id)) => Some(id),
+                Some(StaleIdField::Null) => None,
+                Some(StaleIdField::Missing) | None => check.response_id,
+            };
+            Ok(candidate.is_some_and(|id| completed_ids.contains(id.as_str())))
+        }
+        Err(_) => {
+            let mut value: Value = serde_json::from_str(text)
+                .map_err(|_| HttpError::Other("invalid WebSocket JSON".into()))?;
+            let stale = value
+                .pointer("/response/id")
+                .or_else(|| value.get("response_id"))
+                .and_then(Value::as_str)
+                .is_some_and(|id| completed_ids.contains(id));
+            zeroize_encrypted_content(&mut value);
+            Ok(stale)
+        }
+    }
 }
 
 #[cfg(test)]

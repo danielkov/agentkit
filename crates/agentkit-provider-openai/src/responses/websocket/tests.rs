@@ -2661,3 +2661,35 @@ async fn opt_in_rejections_honor_private_delays_on_both_transports() {
         }
     }
 }
+
+#[test]
+fn stale_check_borrows_strings_preserves_null_precedence_and_validates_skipped_fields() {
+    let mut completed = BTreeSet::new();
+    completed.insert("resp-old".to_owned());
+
+    // Borrowed string check.
+    let parsed: StaleCheck<'_> =
+        serde_json::from_str(r#"{"response":{"id":"resp-old"},"response_id":"resp-other"}"#)
+            .unwrap();
+    let Some(StaleIdField::Value(id)) = parsed.response.map(|r| r.id) else {
+        panic!("expected nested response.id");
+    };
+    assert!(matches!(id.0, std::borrow::Cow::Borrowed("resp-old")));
+
+    // Explicit `response.id: null` must shadow `response_id` (matching Value::pointer precedence).
+    assert!(
+        !check_stale_frame(
+            r#"{"response":{"id":null},"response_id":"resp-old"}"#,
+            &completed
+        )
+        .unwrap()
+    );
+    assert!(check_stale_frame(r#"{"response_id":"resp-old"}"#, &completed).unwrap());
+
+    // Positional array must not match as a stale object.
+    assert!(serde_json::from_str::<StaleCheck<'_>>(r#"["resp-old",null]"#).is_err());
+    assert!(!check_stale_frame(r#"["resp-old",null]"#, &completed).unwrap());
+
+    // Out-of-range skipped number must still be rejected as invalid WebSocket JSON.
+    assert!(check_stale_frame(r#"{"response_id":"resp-new","extra":1e400}"#, &completed).is_err());
+}
