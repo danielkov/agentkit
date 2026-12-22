@@ -44,8 +44,8 @@ use agentkit_core::TurnCancellation;
 use agentkit_http::{
     Authentication, AuthenticationAttempt, AuthenticationProvider, BodyStream, Bytes, Http,
     HttpError, HttpResponse, LogicalDeadline, ResilienceConfig, StatusCode, StreamIdleTimer,
-    TruncatedStreamDetector, is_retryable_body_read, is_retryable_status, next_body_chunk_bounded,
-    retry_hint, run_bounded, sleep as resilience_sleep,
+    TruncatedStreamDetector, is_retryable_body_read, is_retryable_status, retry_hint, run_bounded,
+    sleep as resilience_sleep,
 };
 use agentkit_loop::{
     LoopError, ModelAdapter, ModelSession, ModelTurn, ModelTurnEvent, ProviderFailureReason,
@@ -383,6 +383,7 @@ impl ReplayRequest {
     }
 
     async fn read_response_text(&self, response: HttpResponse) -> Result<String, HttpError> {
+        const MAX_PREALLOC: usize = 16 * 1024 * 1024;
         let timeout = self.attempt_timeout();
         let idle = self
             .resilience
@@ -390,13 +391,22 @@ impl ReplayRequest {
             .and_then(|config| config.stream_idle_timeout);
         let max_attempt = self.config.limits.max_attempt_bytes;
         let max_wire = self.config.limits.max_wire_bytes;
+        let hint = response
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|n| n.min(MAX_PREALLOC).min(max_attempt))
+            .unwrap_or(0);
         let wire_bytes = self.wire_bytes.clone();
         let read_all = async {
             let mut integrity = TruncatedStreamDetector::from_headers(response.headers());
             let mut body = response.bytes_stream();
+            let mut idle_timer = StreamIdleTimer::new();
             let mut bytes = Vec::new();
-            while let Some(chunk) =
-                next_body_chunk_bounded(&mut body, idle, self.deadline.as_ref()).await?
+            while let Some(chunk) = idle_timer
+                .next_chunk(&mut body, idle, self.deadline.as_ref())
+                .await?
             {
                 let next_attempt = bytes.len().saturating_add(chunk.len());
                 let prev_wire = wire_bytes.fetch_add(chunk.len(), Ordering::SeqCst);
@@ -406,7 +416,14 @@ impl ReplayRequest {
                     ));
                 }
                 integrity.observe(&chunk);
-                bytes.extend_from_slice(&chunk);
+                if !chunk.is_empty() {
+                    if next_attempt > bytes.capacity() && hint > next_attempt {
+                        let target = hint.min(next_attempt.saturating_mul(2));
+                        bytes.reserve(target.saturating_sub(bytes.len()));
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                drop(chunk);
             }
             integrity.finish()?;
             String::from_utf8(bytes).map_err(|error| {

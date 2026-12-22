@@ -49,7 +49,7 @@ use agentkit_http::{
     Authentication, AuthenticationAttempt, AuthenticationProvider, BodyStream, Bytes, Http,
     HttpError, HttpRequestBuilder, HttpResponse, LogicalDeadline, ResilienceConfig, StatusCode,
     StreamIdleTimer, TruncatedStreamDetector, is_retryable_body_read, is_retryable_status,
-    next_body_chunk_bounded, retry_hint, run_bounded, sleep as resilience_sleep,
+    retry_hint, run_bounded, sleep as resilience_sleep,
 };
 use agentkit_loop::{
     LoopError, ModelAdapter, ModelSession, ModelTurn, ModelTurnEvent, ProviderClassification,
@@ -194,12 +194,51 @@ struct StreamingState {
 }
 
 #[cfg(any(feature = "batch", test))]
-struct GuardedBodyState {
+struct GuardedBodyStream {
     body: BodyStream,
     idle_timeout: Option<Duration>,
+    idle_timer: StreamIdleTimer,
     deadline: Option<LogicalDeadline>,
     integrity: TruncatedStreamDetector,
     done: bool,
+}
+
+#[cfg(any(feature = "batch", test))]
+impl futures_util::Stream for GuardedBodyStream {
+    type Item = Result<Bytes, HttpError>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if this.done {
+            return std::task::Poll::Ready(None);
+        }
+        match this.idle_timer.poll_next_chunk(
+            cx,
+            &mut this.body,
+            this.idle_timeout,
+            this.deadline.as_ref(),
+        ) {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(Ok(Some(bytes))) => {
+                this.integrity.observe(&bytes);
+                std::task::Poll::Ready(Some(Ok(bytes)))
+            }
+            std::task::Poll::Ready(Ok(None)) => {
+                this.done = true;
+                match this.integrity.finish() {
+                    Ok(()) => std::task::Poll::Ready(None),
+                    Err(error) => std::task::Poll::Ready(Some(Err(error))),
+                }
+            }
+            std::task::Poll::Ready(Err(error)) => {
+                this.done = true;
+                std::task::Poll::Ready(Some(Err(error)))
+            }
+        }
+    }
 }
 
 pub(crate) struct BufferedResponse {
@@ -543,47 +582,17 @@ impl RequestExecutor {
         if self.resilience.is_none() {
             return response.bytes_stream();
         }
-        let state = GuardedBodyState {
+        Box::pin(GuardedBodyStream {
             idle_timeout: self
                 .resilience
                 .as_ref()
                 .and_then(|resilience| resilience.stream_idle_timeout),
+            idle_timer: StreamIdleTimer::new(),
             deadline: self.deadline.clone(),
             integrity: TruncatedStreamDetector::from_headers(response.headers()),
             body: response.bytes_stream(),
             done: false,
-        };
-        Box::pin(futures_util::stream::unfold(
-            state,
-            |mut state| async move {
-                if state.done {
-                    return None;
-                }
-                let next = next_body_chunk_bounded(
-                    &mut state.body,
-                    state.idle_timeout,
-                    state.deadline.as_ref(),
-                )
-                .await;
-                match next {
-                    Ok(Some(bytes)) => {
-                        state.integrity.observe(&bytes);
-                        Some((Ok(bytes), state))
-                    }
-                    Ok(None) => match state.integrity.finish() {
-                        Ok(()) => None,
-                        Err(error) => {
-                            state.done = true;
-                            Some((Err(error), state))
-                        }
-                    },
-                    Err(error) => {
-                        state.done = true;
-                        Some((Err(error), state))
-                    }
-                }
-            },
-        ))
+        })
     }
 }
 
@@ -651,8 +660,9 @@ impl InferenceRequest {
         let timeout = Duration::from_secs(2);
         let inspect = async {
             let mut body = response.bytes_stream();
+            let mut idle_timer = StreamIdleTimer::new();
             let mut bytes = Vec::new();
-            while let Some(chunk) = next_body_chunk_bounded(&mut body, None, deadline).await? {
+            while let Some(chunk) = idle_timer.next_chunk(&mut body, None, deadline).await? {
                 if bytes.len().saturating_add(chunk.len()) > 64 * 1024 {
                     return Ok(false);
                 }
