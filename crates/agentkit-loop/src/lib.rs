@@ -1864,7 +1864,7 @@ where
                 .start_task(
                     TaskLaunchRequest {
                         task_id,
-                        request: tool_request.clone(),
+                        request: tool_request,
                         kind,
                     },
                     TaskStartContext {
@@ -1944,13 +1944,19 @@ where
         turn_id
     }
 
+    fn emit_with(&self, build: impl FnOnce() -> AgentEvent) {
+        if !self.observers.is_empty() {
+            self.emit(build());
+        }
+    }
+
     fn finish_logical_turn(&mut self, result: &TurnResult) {
         if self.pending_round_resume.as_ref() == Some(&result.turn_id) {
             self.pending_round_resume = None;
         }
         if self.lifecycle.active_turn.as_ref() == Some(&result.turn_id) {
             self.lifecycle.active_turn = None;
-            self.emit(AgentEvent::TurnFinished(result.clone()));
+            self.emit_with(|| AgentEvent::TurnFinished(result.clone()));
         }
     }
 
@@ -1995,8 +2001,11 @@ where
     }
 
     fn take_next_unsurfaced_approval_interrupt(&mut self) -> Option<LoopStep> {
-        for call_id in self.pending_approval_order.clone() {
-            let Some(pending) = self.pending_approvals.get_mut(&call_id) else {
+        if self.pending_approvals.is_empty() {
+            return None;
+        }
+        for call_id in &self.pending_approval_order {
+            let Some(pending) = self.pending_approvals.get_mut(call_id) else {
                 continue;
             };
             if pending.decision.is_none() && !pending.surfaced {
@@ -2116,19 +2125,15 @@ where
         {
             return Err(LoopError::Cancelled);
         }
-        let mutators = self.mutators.clone();
-        let session_id = self.session_id.clone();
-        let observed_session_id = Arc::clone(&self.observed_session_id);
-        let observers = self.observers.clone();
         let emitter = DriverEmitter {
-            session_id: &observed_session_id,
-            observers: &observers,
+            session_id: &self.observed_session_id,
+            observers: &self.observers,
         };
         let mut cursor = TranscriptCursor {
             items: &mut self.transcript,
             dirty: false,
         };
-        for mutator in &mutators {
+        for mutator in &self.mutators {
             if cancellation
                 .as_ref()
                 .is_some_and(TurnCancellation::is_cancelled)
@@ -2136,7 +2141,7 @@ where
                 return Err(LoopError::Cancelled);
             }
             let ctx = LoopCtx {
-                session_id: &session_id,
+                session_id: &self.session_id,
                 turn_id,
                 point,
                 recovery: None,
@@ -2212,9 +2217,10 @@ where
                     )
                     .await?;
             }
-            validate_transcript_invariants(cursor.items)
+            validate_transcript_invariants(cursor.items)?;
+            Ok(cursor.dirty)
         };
-        recovery_bound(mutation, Some(info), cancellation.clone()).await?;
+        let dirty = recovery_bound(mutation, Some(info), cancellation.clone()).await?;
         if cancellation
             .as_ref()
             .is_some_and(TurnCancellation::is_cancelled)
@@ -2224,7 +2230,7 @@ where
         if std::time::Instant::now() >= deadline {
             return Err(LoopError::ContextRecoveryDeadlineExceeded);
         }
-        if candidate == self.transcript || !transcript_has_pending_input(&candidate) {
+        if !dirty || candidate == self.transcript || !transcript_has_pending_input(&candidate) {
             return Ok(false);
         }
         self.transcript = candidate;
@@ -2273,7 +2279,7 @@ where
                 match self
                     .start_task_via_manager(
                         None,
-                        tool_request.clone(),
+                        tool_request,
                         TaskLaunchKind::Plain,
                         cancellation.clone(),
                     )
@@ -2285,7 +2291,7 @@ where
                         match resolution {
                             TaskResolution::Item(item) => {
                                 if !tool_result_not_started(&item) {
-                                    self.emit(AgentEvent::ToolExecutionStarted(call.clone()));
+                                    self.emit_with(|| AgentEvent::ToolExecutionStarted(call));
                                 }
                                 if tool_result_is_error(&item) {
                                     dispatch_span.record("error.type", "tool_error");
@@ -2306,9 +2312,9 @@ where
                         continue;
                     }
                     TaskStartOutcome::Pending { kind, .. } => {
-                        self.emit(AgentEvent::ToolExecutionStarted(call.clone()));
+                        self.emit_with(|| AgentEvent::ToolExecutionStarted(call.clone()));
                         if kind == agentkit_task_manager::TaskKind::Background {
-                            self.append_detach_placeholder(call.id.clone(), &call.name);
+                            self.append_detach_placeholder(call.id, &call.name);
                             if let Some(active) = self.active_tool_round.as_mut() {
                                 active.background_pending = true;
                             }
@@ -2465,11 +2471,12 @@ where
         let catalog_events = self.tool_executor.drain_catalog_events();
         self.emit_tool_catalog_events(catalog_events);
 
-        let available_tools = self.tool_executor.specs();
-        let cache = self
+        let mut available_tools = Some(self.tool_executor.specs());
+        let mut cache = self
             .next_turn_cache
             .take()
             .or_else(|| self.default_cache.clone());
+        let may_retry = self.inference_recovery.is_some() || self.context_recovery.is_some();
 
         use tracing::Instrument;
         let mut recovery = None;
@@ -2517,19 +2524,30 @@ where
             // Seed known identity before begin_turn so request setup failures and
             // cancellation remain attributable. Successful per-turn routing below
             // overwrites these values with the effective selection.
-            let initial_provider_name =
-                effective_provider_name(session.provider_name(), self.provider_name.as_deref());
-            if let Some(provider) = &initial_provider_name {
-                chat_span.record("gen_ai.provider.name", provider.as_str());
-                tracing::Span::current().record("gen_ai.provider.name", provider.as_str());
-            }
-            match session.model_name() {
-                Some(model) => {
-                    chat_span.record("gen_ai.request.model", model);
-                    chat_span.record("otel.name", format!("chat {model}").as_str());
+            let current_span = tracing::Span::current();
+            let chat_enabled = !chat_span.is_disabled();
+            let parent_enabled = !current_span.is_disabled();
+            if chat_enabled || parent_enabled {
+                let initial_provider_name =
+                    effective_provider_name(session.provider_name(), self.provider_name.as_deref());
+                if let Some(provider) = &initial_provider_name {
+                    if chat_enabled {
+                        chat_span.record("gen_ai.provider.name", provider.as_str());
+                    }
+                    if parent_enabled {
+                        current_span.record("gen_ai.provider.name", provider.as_str());
+                    }
                 }
-                None => {
-                    chat_span.record("otel.name", "chat");
+                if chat_enabled {
+                    match session.model_name() {
+                        Some(model) => {
+                            chat_span.record("gen_ai.request.model", model);
+                            chat_span.record("otel.name", format!("chat {model}").as_str());
+                        }
+                        None => {
+                            chat_span.record("otel.name", "chat");
+                        }
+                    }
                 }
             }
 
@@ -2537,13 +2555,23 @@ where
                 session_id: self.session_id.clone(),
                 turn_id: turn_id.clone(),
                 transcript: self.transcript.clone(),
-                available_tools: available_tools.clone(),
-                cache: cache.clone(),
+                available_tools: if may_retry {
+                    available_tools.clone().unwrap_or_default()
+                } else {
+                    available_tools.take().unwrap_or_default()
+                },
+                cache: if may_retry {
+                    cache.clone()
+                } else {
+                    cache.take()
+                },
                 metadata: MetadataMap::new(),
             };
             let mut turn = match recovery_bound(
                 async {
-                    if let Some(capture) = self.telemetry.input_messages {
+                    if !chat_span.is_disabled()
+                        && let Some(capture) = self.telemetry.input_messages
+                    {
                         record_string_array_attribute(
                             &chat_span,
                             "gen_ai.input.messages",
@@ -2797,38 +2825,44 @@ where
             break 'generation (result, saw_tool_call, latest_usage, chat_span);
         };
         result.usage = merge_usage(result.usage, latest_usage);
-        if let Some(model) = &result.model {
-            chat_span.record("gen_ai.response.model", model.as_str());
-        }
-        if let Some(id) = &result.response_id {
-            chat_span.record("gen_ai.response.id", id.as_str());
-        }
-        if let Some(tokens) = result
-            .usage
-            .as_ref()
-            .and_then(|usage| usage.tokens.as_ref())
-        {
-            record_token_attribute(&chat_span, "gen_ai.usage.input_tokens", tokens.input_tokens);
-            record_token_attribute(
-                &chat_span,
-                "gen_ai.usage.output_tokens",
-                tokens.output_tokens,
-            );
-        }
-        if let Some(cost) = result.usage.as_ref().and_then(|usage| usage.cost.as_ref()) {
-            record_f64_attribute(&chat_span, "gen_ai.usage.cost", cost.amount);
-        }
-        record_string_array_attribute(
-            &chat_span,
-            "gen_ai.response.finish_reasons",
-            provider_finish_reasons(&result.metadata, &result.finish_reason),
-        );
-        if let Some(capture) = self.telemetry.output_messages {
+        if !chat_span.is_disabled() {
+            if let Some(model) = &result.model {
+                chat_span.record("gen_ai.response.model", model.as_str());
+            }
+            if let Some(id) = &result.response_id {
+                chat_span.record("gen_ai.response.id", id.as_str());
+            }
+            if let Some(tokens) = result
+                .usage
+                .as_ref()
+                .and_then(|usage| usage.tokens.as_ref())
+            {
+                record_token_attribute(
+                    &chat_span,
+                    "gen_ai.usage.input_tokens",
+                    tokens.input_tokens,
+                );
+                record_token_attribute(
+                    &chat_span,
+                    "gen_ai.usage.output_tokens",
+                    tokens.output_tokens,
+                );
+            }
+            if let Some(cost) = result.usage.as_ref().and_then(|usage| usage.cost.as_ref()) {
+                record_f64_attribute(&chat_span, "gen_ai.usage.cost", cost.amount);
+            }
             record_string_array_attribute(
                 &chat_span,
-                "gen_ai.output.messages",
-                capture_messages(&result.output_items, capture, CaptureOrder::OldestHead),
+                "gen_ai.response.finish_reasons",
+                provider_finish_reasons(&result.metadata, &result.finish_reason),
             );
+            if let Some(capture) = self.telemetry.output_messages {
+                record_string_array_attribute(
+                    &chat_span,
+                    "gen_ai.output.messages",
+                    capture_messages(&result.output_items, capture, CaptureOrder::OldestHead),
+                );
+            }
         }
         drop(chat_span);
         tracing::Span::current().record("saw_tool_call", saw_tool_call);
@@ -2860,18 +2894,22 @@ where
         self.extend_transcript(output_items.clone());
 
         if saw_tool_call {
-            let pending_calls = extract_tool_calls(&output_items)
-                .into_iter()
-                .map(|call| {
-                    let tool_request = ToolRequest {
-                        call_id: call.id.clone(),
-                        tool_name: agentkit_tools_core::ToolName::new(call.name.clone()),
-                        input: call.input.clone(),
-                        session_id: self.session_id.clone(),
-                        turn_id: turn_id.clone(),
-                        metadata: call.metadata.clone(),
-                    };
-                    (call, tool_request)
+            let pending_calls = output_items
+                .iter()
+                .flat_map(|item| item.parts.iter())
+                .filter_map(|part| match part {
+                    Part::ToolCall(call) => {
+                        let tool_request = ToolRequest {
+                            call_id: call.id.clone(),
+                            tool_name: agentkit_tools_core::ToolName::new(call.name.clone()),
+                            input: call.input.clone(),
+                            session_id: self.session_id.clone(),
+                            turn_id: turn_id.clone(),
+                            metadata: call.metadata.clone(),
+                        };
+                        Some((call.clone(), tool_request))
+                    }
+                    _ => None,
                 })
                 .collect();
             self.active_tool_round = Some(ActiveToolRound {
@@ -3111,7 +3149,7 @@ where
                 "cannot submit input while an interrupt is pending".into(),
             ));
         }
-        self.emit(AgentEvent::InputAccepted {
+        self.emit_with(|| AgentEvent::InputAccepted {
             session_id: self.session_id.clone(),
             items: input.clone(),
         });
@@ -3144,7 +3182,7 @@ where
             ));
         }
         if !input.is_empty() {
-            self.emit(AgentEvent::InputAccepted {
+            self.emit_with(|| AgentEvent::InputAccepted {
                 session_id: self.session_id.clone(),
                 items: input.clone(),
             });
@@ -3638,7 +3676,7 @@ where
             is_error: false,
             metadata: MetadataMap::new(),
         };
-        self.emit(AgentEvent::ToolExecutionProgress(detached_result.clone()));
+        self.emit_with(|| AgentEvent::ToolExecutionProgress(detached_result.clone()));
         self.append_item(Item {
             id: None,
             kind: ItemKind::Tool,
@@ -3670,7 +3708,7 @@ where
                     .interrupted_background_call_ids
                     .contains(&result.call_id)
                 {
-                    self.emit(AgentEvent::ToolResultReceived(result.clone()));
+                    self.emit_with(|| AgentEvent::ToolResultReceived(result.clone()));
                 }
                 self.background_call_ids.remove(&result.call_id);
                 self.clear_tool_cancellation(&result.call_id);
@@ -3728,10 +3766,9 @@ where
     /// are converted to notifications; calls that never started or were
     /// cancelled in the foreground are not retained as detached work.
     fn close_interrupted_tool_calls(&mut self) {
-        for call in unanswered_tool_calls(&self.transcript) {
-            let call_id = call.id.clone();
+        for call_id in unanswered_tool_call_ids(&self.transcript) {
             let completes_in_background = self.background_call_ids.contains(&call_id);
-            self.append_tool_result_item(interrupted_tool_result_item(call));
+            self.append_tool_result_item(interrupted_tool_result_item_for_id(call_id.clone()));
             if completes_in_background {
                 self.detached_call_ids.insert(call_id.clone());
                 self.interrupted_background_call_ids.insert(call_id);
@@ -4790,6 +4827,11 @@ impl StreamedAssistantContent {
     }
 
     fn open_part_index(&self, id: &PartId) -> Option<usize> {
+        if let Some(last_idx) = self.parts.len().checked_sub(1)
+            && matches!(&self.parts[last_idx], StreamedPart::Open { id: open_id, .. } if open_id == id)
+        {
+            return Some(last_idx);
+        }
         self.parts.iter().position(
             |part| matches!(part, StreamedPart::Open { id: open_id, .. } if open_id == id),
         )
@@ -4800,33 +4842,50 @@ impl StreamedAssistantContent {
             return;
         }
 
-        let duplicate_tool_call = if let Part::ToolCall(call) = part {
-            self.parts.iter().position(|slot| {
-                matches!(
-                    slot,
-                    StreamedPart::Committed {
-                        part: Part::ToolCall(existing),
-                        ..
-                    } if existing.id == call.id
-                )
-            })
-        } else {
-            None
-        };
-
         let kind = part_kind(part);
-        let matching_open = self
-            .parts
-            .iter()
-            .position(|slot| slot.open_matches_part(part));
-        let mut open_with_kind = self.parts.iter().enumerate().filter_map(|(index, slot)| {
-            matches!(slot, StreamedPart::Open { kind: open_kind, .. } if *open_kind == kind)
-                .then_some(index)
-        });
-        let only_open_with_kind = match (open_with_kind.next(), open_with_kind.next()) {
-            (Some(index), None) => Some(index),
+        let call_id = match part {
+            Part::ToolCall(call) => Some(&call.id),
             _ => None,
         };
+
+        let mut duplicate_tool_call = None;
+        let mut matching_open = None;
+        let mut first_open_with_kind = None;
+        let mut multiple_open_with_kind = false;
+
+        for (index, slot) in self.parts.iter().enumerate() {
+            match slot {
+                StreamedPart::Committed {
+                    part: Part::ToolCall(existing),
+                    ..
+                } if duplicate_tool_call.is_none() && call_id == Some(&existing.id) => {
+                    duplicate_tool_call = Some(index);
+                    break;
+                }
+                StreamedPart::Open {
+                    kind: open_kind, ..
+                } => {
+                    if matching_open.is_none() && slot.open_matches_part(part) {
+                        matching_open = Some(index);
+                        if call_id.is_none() {
+                            break;
+                        }
+                    }
+                    if *open_kind == kind {
+                        if first_open_with_kind.is_none() {
+                            first_open_with_kind = Some(index);
+                        } else {
+                            multiple_open_with_kind = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let only_open_with_kind = (!multiple_open_with_kind)
+            .then_some(first_open_with_kind)
+            .flatten();
         let index = duplicate_tool_call
             .or(matching_open)
             .or(only_open_with_kind);
@@ -5148,29 +5207,108 @@ fn interrupted_assistant_items() -> Vec<Item> {
     ]
 }
 
-/// Tool calls in `transcript` that no `tool_result` answers, in call order.
-fn unanswered_tool_calls(transcript: &[Item]) -> Vec<ToolCallPart> {
-    let mut open: Vec<ToolCallPart> = Vec::new();
+fn unanswered_tool_call_refs(transcript: &[Item]) -> Vec<&ToolCallPart> {
+    enum OpenSlots {
+        One(usize),
+        Many(Vec<usize>),
+    }
+
+    let mut small: Vec<&ToolCallPart> = Vec::new();
+    let mut indexed: Option<(Vec<Option<&ToolCallPart>>, HashMap<&str, OpenSlots>)> = None;
+
     for part in transcript.iter().flat_map(|item| &item.parts) {
         match part {
-            Part::ToolCall(call) => open.push(call.clone()),
-            Part::ToolResult(result) => open.retain(|call| call.id != result.call_id),
+            Part::ToolCall(call) => {
+                if let Some((slots, by_id)) = &mut indexed {
+                    let idx = slots.len();
+                    slots.push(Some(call));
+                    by_id
+                        .entry(call.id.0.as_str())
+                        .and_modify(|entry| match entry {
+                            OpenSlots::One(first) => {
+                                *entry = OpenSlots::Many(vec![*first, idx]);
+                            }
+                            OpenSlots::Many(list) => list.push(idx),
+                        })
+                        .or_insert(OpenSlots::One(idx));
+                } else {
+                    small.push(call);
+                    if small.len() > 16 {
+                        let mut slots = Vec::with_capacity(small.len());
+                        let mut by_id: HashMap<&str, OpenSlots> =
+                            HashMap::with_capacity(small.len());
+                        for (idx, open_call) in small.drain(..).enumerate() {
+                            slots.push(Some(open_call));
+                            by_id
+                                .entry(open_call.id.0.as_str())
+                                .and_modify(|entry| match entry {
+                                    OpenSlots::One(first) => {
+                                        *entry = OpenSlots::Many(vec![*first, idx]);
+                                    }
+                                    OpenSlots::Many(list) => list.push(idx),
+                                })
+                                .or_insert(OpenSlots::One(idx));
+                        }
+                        indexed = Some((slots, by_id));
+                    }
+                }
+            }
+            Part::ToolResult(result) => {
+                if let Some((slots, by_id)) = &mut indexed {
+                    if let Some(entry) = by_id.remove(result.call_id.0.as_str()) {
+                        match entry {
+                            OpenSlots::One(idx) => slots[idx] = None,
+                            OpenSlots::Many(list) => {
+                                for idx in list {
+                                    slots[idx] = None;
+                                }
+                            }
+                        }
+                        if by_id.is_empty() {
+                            slots.clear();
+                        }
+                    }
+                } else if !small.is_empty() {
+                    small.retain(|call| call.id != result.call_id);
+                }
+            }
             _ => {}
         }
     }
-    open
+
+    if let Some((slots, _)) = indexed {
+        slots.into_iter().flatten().collect()
+    } else {
+        small
+    }
+}
+
+fn unanswered_tool_call_ids(transcript: &[Item]) -> Vec<ToolCallId> {
+    unanswered_tool_call_refs(transcript)
+        .into_iter()
+        .map(|call| call.id.clone())
+        .collect()
+}
+
+/// Tool calls in `transcript` that no `tool_result` answers, in call order.
+#[cfg(test)]
+fn unanswered_tool_calls(transcript: &[Item]) -> Vec<ToolCallPart> {
+    unanswered_tool_call_refs(transcript)
+        .into_iter()
+        .cloned()
+        .collect()
 }
 
 /// The result recorded for a call the cancelled turn abandoned.
 ///
 /// It is an error result: the call produced no output, and the work it started
 /// may or may not have run to completion.
-fn interrupted_tool_result_item(call: ToolCallPart) -> Item {
+fn interrupted_tool_result_item_for_id(call_id: ToolCallId) -> Item {
     Item {
         id: None,
         kind: ItemKind::Tool,
         parts: vec![Part::ToolResult(ToolResultPart {
-            call_id: call.id,
+            call_id,
             output: ToolOutput::Text("tool call interrupted before it reported a result".into()),
             is_error: true,
             metadata: interrupted_metadata("tool"),
@@ -5209,18 +5347,6 @@ fn transcript_has_pending_input(transcript: &[Item]) -> bool {
         transcript.last().map(|item| item.kind),
         Some(ItemKind::User | ItemKind::Tool | ItemKind::Notification)
     )
-}
-
-fn extract_tool_calls(items: &[Item]) -> Vec<ToolCallPart> {
-    let mut calls = Vec::new();
-    for item in items {
-        for part in &item.parts {
-            if let Part::ToolCall(call) = part {
-                calls.push(call.clone());
-            }
-        }
-    }
-    calls
 }
 
 fn tool_result_is_error(item: &Item) -> bool {
@@ -5412,41 +5538,48 @@ fn fan_out_observed_event(
 /// — every [`Part::ToolCall`] must be followed (in transcript order) by a
 /// matching [`Part::ToolResult`] with the same `call_id`.
 fn validate_transcript_invariants(transcript: &[Item]) -> Result<(), LoopError> {
-    let mut pending: HashSet<ToolCallId> = HashSet::new();
-    let mut seen_calls: HashSet<ToolCallId> = HashSet::new();
-    let mut seen_results: HashSet<ToolCallId> = HashSet::new();
+    // Maps call_id -> resolved (`false` = pending, `true` = answered).
+    let mut calls: HashMap<&str, bool> = HashMap::new();
+    let mut pending_count = 0usize;
     for item in transcript {
         for part in &item.parts {
             match part {
                 Part::ToolCall(call) => {
-                    if !seen_calls.insert(call.id.clone()) {
+                    if calls.insert(call.id.0.as_str(), false).is_some() {
                         return Err(LoopError::Mutator(format!(
                             "transcript invariant violation: duplicate tool_use: {}",
                             call.id.0
                         )));
                     }
-                    pending.insert(call.id.clone());
+                    pending_count += 1;
                 }
-                Part::ToolResult(result) => {
-                    if !pending.remove(&result.call_id) {
-                        let kind = if seen_results.contains(&result.call_id) {
-                            "duplicate"
-                        } else {
-                            "orphaned"
-                        };
+                Part::ToolResult(result) => match calls.get_mut(result.call_id.0.as_str()) {
+                    Some(resolved @ false) => {
+                        *resolved = true;
+                        pending_count -= 1;
+                    }
+                    Some(true) => {
                         return Err(LoopError::Mutator(format!(
-                            "transcript invariant violation: {kind} tool_result: {}",
+                            "transcript invariant violation: duplicate tool_result: {}",
                             result.call_id.0
                         )));
                     }
-                    seen_results.insert(result.call_id.clone());
-                }
+                    None => {
+                        return Err(LoopError::Mutator(format!(
+                            "transcript invariant violation: orphaned tool_result: {}",
+                            result.call_id.0
+                        )));
+                    }
+                },
                 _ => {}
             }
         }
     }
-    if !pending.is_empty() {
-        let missing: Vec<String> = pending.into_iter().map(|id| id.0).collect();
+    if pending_count > 0 {
+        let missing: Vec<&str> = calls
+            .into_iter()
+            .filter_map(|(id, resolved)| (!resolved).then_some(id))
+            .collect();
         return Err(LoopError::Mutator(format!(
             "transcript invariant violation: tool_use(s) without matching tool_result: {}",
             missing.join(", ")

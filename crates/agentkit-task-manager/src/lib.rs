@@ -11,7 +11,7 @@ use agentkit_tools_core::{
 };
 use async_trait::async_trait;
 use thiserror::Error;
-use tokio::sync::{Mutex, Notify, mpsc, oneshot};
+use tokio::sync::{Mutex, Notify, mpsc};
 use tokio::task::JoinHandle;
 
 pub const TOOL_RESULT_FAILURE_KIND_METADATA_KEY: &str = "agentkit.tool.failure_kind";
@@ -422,6 +422,7 @@ impl AsyncTaskManager {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         Self {
             inner: Arc::new(AsyncInner {
+                next_task_index: AtomicU64::new(0),
                 state: Mutex::new(AsyncState::default()),
                 host_event_tx: event_tx,
                 host_event_rx: Mutex::new(event_rx),
@@ -445,8 +446,8 @@ impl Default for AsyncTaskManager {
 
 #[derive(Default)]
 struct AsyncState {
-    next_task_index: u64,
     tasks: BTreeMap<TaskId, TaskRecord>,
+    running_count: usize,
     per_turn_running: BTreeMap<TurnId, usize>,
     per_turn_updates: BTreeMap<TurnId, VecDeque<TurnTaskUpdate>>,
     pending_loop_updates: VecDeque<TaskResolution>,
@@ -463,6 +464,7 @@ struct TaskRecord {
 }
 
 struct AsyncInner {
+    next_task_index: AtomicU64,
     state: Mutex<AsyncState>,
     host_event_tx: mpsc::UnboundedSender<TaskEvent>,
     host_event_rx: Mutex<mpsc::UnboundedReceiver<TaskEvent>>,
@@ -470,10 +472,9 @@ struct AsyncInner {
 }
 
 impl AsyncInner {
-    async fn next_task_id(&self) -> TaskId {
-        let mut state = self.state.lock().await;
-        state.next_task_index += 1;
-        TaskId::new(format!("task-{}", state.next_task_index))
+    fn next_task_id(&self) -> TaskId {
+        let index = self.next_task_index.fetch_add(1, Ordering::Relaxed) + 1;
+        TaskId::new(format!("task-{index}"))
     }
 
     async fn detach_running_foreground(&self, task_id: &TaskId) -> Result<(), TaskManagerError> {
@@ -511,26 +512,23 @@ impl AsyncInner {
 
     async fn interrupt_turn(&self, turn_id: &TurnId) {
         let mut state = self.state.lock().await;
-        let interrupted: Vec<TaskId> = state
-            .tasks
-            .iter()
-            .filter_map(|(id, record)| {
-                (record.snapshot.turn_id == *turn_id
-                    && record.snapshot.kind == TaskKind::Foreground
-                    && record.running)
-                    .then_some(id.clone())
-            })
-            .collect();
-        for task_id in interrupted {
-            if let Some(record) = state.tasks.get_mut(&task_id) {
+        let mut stopped = 0usize;
+        for record in state.tasks.values_mut() {
+            if record.snapshot.turn_id == *turn_id
+                && record.snapshot.kind == TaskKind::Foreground
+                && record.running
+            {
                 record.running = false;
+                stopped += 1;
                 if let Some(join) = record.join.take() {
                     join.abort();
                 }
-                let snapshot = record.snapshot.clone();
-                let _ = self.host_event_tx.send(TaskEvent::Cancelled(snapshot));
+                let _ = self
+                    .host_event_tx
+                    .send(TaskEvent::Cancelled(record.snapshot.clone()));
             }
         }
+        state.running_count = state.running_count.saturating_sub(stopped);
         state.per_turn_running.remove(turn_id);
         self.notify.notify_waiters();
     }
@@ -544,61 +542,41 @@ impl TaskManager for AsyncTaskManager {
         ctx: TaskStartContext,
     ) -> Result<TaskStartOutcome, TaskManagerError> {
         let route = self.routing.route(&request.request);
-        let task_id = match request.task_id.clone() {
-            Some(existing) => existing,
-            None => self.inner.next_task_id().await,
-        };
+        let TaskLaunchRequest {
+            task_id,
+            request: exec_request,
+            kind,
+        } = request;
+        let TaskStartContext {
+            executor,
+            tool_context: owned_ctx,
+        } = ctx;
+        let task_id = task_id.unwrap_or_else(|| self.inner.next_task_id());
         let initial_kind = match route {
             RoutingDecision::Background => TaskKind::Background,
             _ => TaskKind::Foreground,
         };
         let snapshot = TaskSnapshot {
             id: task_id.clone(),
-            turn_id: request.request.turn_id.clone(),
-            call_id: request.request.call_id.clone(),
-            tool_name: request.request.tool_name.to_string(),
+            turn_id: exec_request.turn_id.clone(),
+            call_id: exec_request.call_id.clone(),
+            tool_name: exec_request.tool_name.to_string(),
             kind: initial_kind,
-            metadata: request.request.metadata.clone(),
+            metadata: exec_request.metadata.clone(),
         };
-        let mut state = self.inner.state.lock().await;
-        state.tasks.insert(
-            task_id.clone(),
-            TaskRecord {
-                snapshot: snapshot.clone(),
-                continue_policy: ContinuePolicy::NotifyOnly,
-                delivery_mode: DeliveryMode::ToLoop,
-                running: true,
-                completed: false,
-                join: None,
-            },
-        );
-        if initial_kind == TaskKind::Foreground {
-            *state
-                .per_turn_running
-                .entry(snapshot.turn_id.clone())
-                .or_default() += 1;
-        }
-        drop(state);
-        let _ = self
-            .inner
-            .host_event_tx
-            .send(TaskEvent::Started(snapshot.clone()));
 
         let event_tx = self.inner.host_event_tx.clone();
         let inner = self.inner.clone();
         let task_id_for_future = task_id.clone();
         let turn_id = snapshot.turn_id.clone();
-        let kind = request.kind.clone();
-        let exec_request = request.request.clone();
-        let owned_ctx = ctx.tool_context.clone();
-        let executor = ctx.executor.clone();
-        let route_copy = route;
-        let (start_tx, start_rx) = oneshot::channel();
+
+        let (start_tx, start_rx) = tokio::sync::oneshot::channel();
+        let mut state = self.inner.state.lock().await;
         let join = tokio::spawn(async move {
             if start_rx.await.is_err() {
                 return;
             }
-            if let RoutingDecision::ForegroundThenDetachAfter(duration) = route_copy {
+            if let RoutingDecision::ForegroundThenDetachAfter(duration) = route {
                 let inner = inner.clone();
                 let task_id = task_id_for_future.clone();
                 tokio::spawn(async move {
@@ -632,14 +610,22 @@ impl TaskManager for AsyncTaskManager {
 
             let (snapshot, should_request_continue) = {
                 let mut state = inner.state.lock().await;
-                let Some(record) = state.tasks.get_mut(&task_id_for_future) else {
-                    return;
+                let (was_running, snapshot, continue_policy, delivery_mode) = {
+                    let Some(record) = state.tasks.get_mut(&task_id_for_future) else {
+                        return;
+                    };
+                    let was_running = std::mem::replace(&mut record.running, false);
+                    record.completed = true;
+                    (
+                        was_running,
+                        record.snapshot.clone(),
+                        record.continue_policy,
+                        record.delivery_mode,
+                    )
                 };
-                record.running = false;
-                record.completed = true;
-                let snapshot = record.snapshot.clone();
-                let continue_policy = record.continue_policy;
-                let delivery_mode = record.delivery_mode;
+                if was_running {
+                    state.running_count = state.running_count.saturating_sub(1);
+                }
                 let current_kind = snapshot.kind;
 
                 if current_kind == TaskKind::Foreground {
@@ -651,19 +637,18 @@ impl TaskManager for AsyncTaskManager {
                     }
                     state
                         .per_turn_updates
-                        .entry(turn_id.clone())
+                        .entry(turn_id)
                         .or_default()
-                        .push_back(TurnTaskUpdate::Resolution(Box::new(resolution.clone())));
+                        .push_back(TurnTaskUpdate::Resolution(Box::new(resolution)));
                 } else {
-                    match &resolution {
-                        TaskResolution::Item(_) if delivery_mode == DeliveryMode::ToLoop => {
-                            state.pending_loop_updates.push_back(resolution.clone());
-                        }
-                        TaskResolution::Approval(_) if delivery_mode == DeliveryMode::ToLoop => {
-                            state.pending_loop_updates.push_back(resolution.clone());
+                    match resolution {
+                        resolution @ (TaskResolution::Item(_) | TaskResolution::Approval(_))
+                            if delivery_mode == DeliveryMode::ToLoop =>
+                        {
+                            state.pending_loop_updates.push_back(resolution);
                         }
                         TaskResolution::Item(item) => {
-                            state.manual_ready_items.push(item.clone());
+                            state.manual_ready_items.push(item);
                         }
                         TaskResolution::Approval(_) => {}
                     }
@@ -678,7 +663,7 @@ impl TaskManager for AsyncTaskManager {
             };
 
             if let Some(result) = completed_result {
-                let _ = event_tx.send(TaskEvent::Completed(snapshot.clone(), result));
+                let _ = event_tx.send(TaskEvent::Completed(snapshot, result));
             }
             if should_request_continue {
                 let _ = event_tx.send(TaskEvent::ContinueRequested);
@@ -686,19 +671,30 @@ impl TaskManager for AsyncTaskManager {
             inner.notify.notify_waiters();
         });
 
-        let mut state = self.inner.state.lock().await;
-        let mut join = Some(join);
-        if let Some(record) = state.tasks.get_mut(&task_id)
-            && record.running
-        {
-            record.join = join.take();
+        let previous = state.tasks.insert(
+            task_id.clone(),
+            TaskRecord {
+                snapshot: snapshot.clone(),
+                continue_policy: ContinuePolicy::NotifyOnly,
+                delivery_mode: DeliveryMode::ToLoop,
+                running: true,
+                completed: false,
+                join: Some(join),
+            },
+        );
+        if !previous.is_some_and(|record| record.running) {
+            state.running_count += 1;
         }
+        if initial_kind == TaskKind::Foreground {
+            *state
+                .per_turn_running
+                .entry(snapshot.turn_id.clone())
+                .or_default() += 1;
+        }
+        let _ = self.inner.host_event_tx.send(TaskEvent::Started(snapshot));
         drop(state);
-        if let Some(join) = join {
-            join.abort();
-        } else {
-            let _ = start_tx.send(());
-        }
+        let _ = start_tx.send(());
+
         Ok(TaskStartOutcome::Pending {
             task_id,
             kind: initial_kind,
@@ -719,6 +715,9 @@ impl TaskManager for AsyncTaskManager {
                 if let Some(queue) = state.per_turn_updates.get_mut(turn_id)
                     && let Some(update) = queue.pop_front()
                 {
+                    if queue.is_empty() {
+                        state.per_turn_updates.remove(turn_id);
+                    }
                     return Ok(Some(update));
                 }
                 if state
@@ -805,9 +804,12 @@ impl TaskManagerControl for AsyncInner {
         if let Some(join) = record.join.take() {
             join.abort();
         }
-        record.running = false;
+        let was_running = std::mem::replace(&mut record.running, false);
         let snapshot = record.snapshot.clone();
-        if record.snapshot.kind == TaskKind::Foreground
+        if was_running {
+            state.running_count = state.running_count.saturating_sub(1);
+        }
+        if snapshot.kind == TaskKind::Foreground
             && let Some(count) = state.per_turn_running.get_mut(&snapshot.turn_id)
         {
             *count = count.saturating_sub(1);
@@ -881,7 +883,7 @@ impl TaskManagerControl for AsyncInner {
         loop {
             {
                 let state = self.state.lock().await;
-                if !state.tasks.values().any(|r| r.running) {
+                if state.running_count == 0 {
                     return;
                 }
             }
