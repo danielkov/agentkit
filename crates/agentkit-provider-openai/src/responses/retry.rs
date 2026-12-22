@@ -12,24 +12,10 @@ pub(super) fn rejection_headers(
     {
         return retry_headers(headers);
     }
-    let reset = if status == StatusCode::TOO_MANY_REQUESTS {
-        headers
-            .iter()
-            .filter(|(name, _)| {
-                matches!(name.as_str(), "ratelimit-reset" | "x-rate-limit-reset")
-                    || name.as_str().starts_with("x-ratelimit-reset")
-            })
-            .filter_map(|(_, value)| parse_chatgpt_reset(value.to_str().ok()?))
-            .max()
+    let delay = if status == StatusCode::TOO_MANY_REQUESTS {
+        private_rate_limit_delay(headers)?
     } else {
-        None
-    };
-    let delay = match reset {
-        Some(window) if headers.contains_key("retry-after") => {
-            window.max(agentkit_http::retry_hint(headers).unwrap_or_default())
-        }
-        Some(window) => window,
-        None => agentkit_http::retry_hint(headers)?,
+        agentkit_http::retry_hint(headers)?
     }
     .min(Duration::from_secs(10 * 60));
     let mut normalized = HeaderMap::new();
@@ -40,9 +26,47 @@ pub(super) fn rejection_headers(
     Some(normalized)
 }
 
+fn private_rate_limit_delay(headers: &HeaderMap) -> Option<Duration> {
+    headers
+        .iter()
+        .filter_map(|(name, value)| match name.as_str() {
+            // Parse each legacy window independently so a shorter first header
+            // cannot mask another, and preserve the shared Unix timestamp rules.
+            "retry-after" | "ratelimit-reset" | "x-rate-limit-reset" => {
+                let mut single = HeaderMap::with_capacity(1);
+                single.insert(name.clone(), value.clone());
+                agentkit_http::retry_hint(&single)
+            }
+            key if key.starts_with("x-ratelimit-reset") => {
+                parse_chatgpt_reset(value.to_str().ok()?)
+            }
+            _ => None,
+        })
+        .max()
+}
+
+#[test]
+fn legacy_reset_timestamps_compete_with_compound_windows_as_delays() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    for alias in ["ratelimit-reset", "x-rate-limit-reset"] {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            alias,
+            HeaderValue::from_str(&format!("{}s", now + 20)).unwrap(),
+        );
+        headers.insert("x-ratelimit-reset-tokens", HeaderValue::from_static("1s"));
+        headers.insert("retry-after", HeaderValue::from_static("2"));
+        let delay = private_rate_limit_delay(&headers).unwrap();
+        assert!((Duration::from_secs(15)..=Duration::from_secs(20)).contains(&delay));
+    }
+}
+
 fn parse_chatgpt_reset(value: &str) -> Option<Duration> {
     let value = value.trim();
-    if let Ok(number) = value.parse::<f64>() {
+    if let Ok(number) = value.strip_suffix('s').unwrap_or(value).parse::<f64>() {
         if !number.is_finite() || number < 0.0 {
             return None;
         }
