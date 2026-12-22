@@ -1199,9 +1199,18 @@ impl InputRequest {
     pub fn submit<S: ModelSession>(
         self,
         driver: &mut LoopDriver<S>,
-        items: impl IntoIterator<Item = impl Into<Arc<Item>>>,
+        items: Vec<Item>,
     ) -> Result<(), LoopError> {
         driver.submit_input(items)
+    }
+
+    /// Submit pre-shared `Arc<Item>` input items to the driver without re-wrapping.
+    pub fn submit_shared<S: ModelSession>(
+        self,
+        driver: &mut LoopDriver<S>,
+        items: Vec<Arc<Item>>,
+    ) -> Result<(), LoopError> {
+        driver.submit_input_shared(items)
     }
 }
 
@@ -1305,9 +1314,18 @@ impl ToolRoundInfo {
     pub fn submit<S: ModelSession>(
         self,
         driver: &mut LoopDriver<S>,
-        items: impl IntoIterator<Item = impl Into<Arc<Item>>>,
+        items: Vec<Item>,
     ) -> Result<(), LoopError> {
         driver.submit_input(items)
+    }
+
+    /// Interject pre-shared `Arc<Item>` user input between tool rounds.
+    pub fn submit_shared<S: ModelSession>(
+        self,
+        driver: &mut LoopDriver<S>,
+        items: Vec<Arc<Item>>,
+    ) -> Result<(), LoopError> {
+        driver.submit_input_shared(items)
     }
 }
 
@@ -1705,11 +1723,14 @@ where
     /// [`TranscriptObserver::on_transcript_event`] — the host is expected to
     /// already know about (and have persisted) anything it preloads. Use
     /// this for resumed sessions or to seed a system prompt.
-    pub fn transcript(
-        mut self,
-        transcript: impl IntoIterator<Item = impl Into<Arc<Item>>>,
-    ) -> Self {
-        self.transcript = transcript.into_iter().map(Into::into).collect();
+    pub fn transcript(mut self, transcript: Vec<Item>) -> Self {
+        self.transcript = transcript.into_iter().map(Arc::new).collect();
+        self
+    }
+
+    /// Preload the driver's transcript with pre-shared `Arc<Item>` values.
+    pub fn transcript_shared(mut self, transcript: Vec<Arc<Item>>) -> Self {
+        self.transcript = transcript;
         self
     }
 
@@ -1721,8 +1742,14 @@ where
     /// this for one-shot calls and scripts where the first user turn is
     /// known up front. Items move to the transcript on turn dispatch the
     /// same way submitted input does, firing transcript observers.
-    pub fn input(mut self, input: impl IntoIterator<Item = impl Into<Arc<Item>>>) -> Self {
-        self.input = input.into_iter().map(Into::into).collect();
+    pub fn input(mut self, input: Vec<Item>) -> Self {
+        self.input = input.into_iter().map(Arc::new).collect();
+        self
+    }
+
+    /// Preload the driver's pending-input queue with pre-shared `Arc<Item>` values.
+    pub fn input_shared(mut self, input: Vec<Arc<Item>>) -> Self {
+        self.input = input;
         self
     }
 
@@ -3205,16 +3232,17 @@ where
     /// one-shot calls is preloaded via [`AgentBuilder::input`]. New input
     /// after start-up always flows through one of the typed `submit`
     /// handles.
-    pub fn submit_input(
-        &mut self,
-        input: impl IntoIterator<Item = impl Into<Arc<Item>>>,
-    ) -> Result<(), LoopError> {
+    pub fn submit_input(&mut self, input: Vec<Item>) -> Result<(), LoopError> {
+        self.submit_input_shared(input.into_iter().map(Arc::new).collect())
+    }
+
+    /// Submit pre-shared `Arc<Item>` input items to the driver without re-wrapping.
+    pub fn submit_input_shared(&mut self, input: Vec<Arc<Item>>) -> Result<(), LoopError> {
         if self.has_pending_interrupts() {
             return Err(LoopError::InvalidState(
                 "cannot submit input while an interrupt is pending".into(),
             ));
         }
-        let input: Vec<Arc<Item>> = input.into_iter().map(Into::into).collect();
         self.emit_with(|| AgentEvent::InputAccepted {
             session_id: self.session_id.clone(),
             items: input.clone(),
@@ -3239,7 +3267,17 @@ where
     /// Returns [`LoopError::InvalidState`] if an interrupt requires resolution.
     pub fn commit_input(
         &mut self,
-        input: impl IntoIterator<Item = impl Into<Arc<Item>>>,
+        input: Vec<Item>,
+        cancellation: TurnCancellation,
+    ) -> Result<(), LoopError> {
+        self.commit_input_shared(input.into_iter().map(Arc::new).collect(), cancellation)
+    }
+
+    /// Commit pre-shared `Arc<Item>` input items to the transcript before
+    /// advancing the loop.
+    pub fn commit_input_shared(
+        &mut self,
+        input: Vec<Arc<Item>>,
         cancellation: TurnCancellation,
     ) -> Result<(), LoopError> {
         if self.has_pending_interrupts() {
@@ -3247,7 +3285,6 @@ where
                 "cannot commit input while an interrupt is pending".into(),
             ));
         }
-        let input: Vec<Arc<Item>> = input.into_iter().map(Into::into).collect();
         if !input.is_empty() {
             self.emit_with(|| AgentEvent::InputAccepted {
                 session_id: self.session_id.clone(),
@@ -10426,7 +10463,7 @@ mod tests {
         };
         let transcript = driver.snapshot().transcript;
         let queued = vec![Arc::new(Item::text(ItemKind::User, "fresh request"))];
-        driver.submit_input(queued.clone()).unwrap();
+        driver.submit_input_shared(queued.clone()).unwrap();
         let retired = driver.retire_interrupted_turn().await.unwrap().unwrap();
         assert_eq!(retired.turn_id, turn_id);
         assert_eq!(retired.finish_reason, FinishReason::Cancelled);

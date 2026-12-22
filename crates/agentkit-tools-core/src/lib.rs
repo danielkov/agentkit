@@ -2291,18 +2291,12 @@ pub trait Tool: Send + Sync {
     ///
     /// Return `Some(None)` to temporarily hide the tool from the model, or
     /// `Some(Some(spec))` to advertise a runtime-derived spec.
+    ///
+    /// This is the single override point for runtime tool specifications;
+    /// callers that want the resolved spec should use [`resolve_tool_spec`] or
+    /// `dyn Tool::current_spec`.
     fn dynamic_spec(&self) -> Option<Option<Arc<ToolSpec>>> {
         None
-    }
-
-    /// Resolves the current specification for this tool, preferring
-    /// [`dynamic_spec`](Self::dynamic_spec) when overridden and falling back to
-    /// [`spec`](Self::spec).
-    fn current_spec(&self) -> Option<Arc<ToolSpec>> {
-        match self.dynamic_spec() {
-            Some(spec) => spec,
-            None => Some(Arc::new(self.spec().clone())),
-        }
     }
 
     /// Returns permission requests the executor should evaluate before calling
@@ -2354,6 +2348,78 @@ pub trait Tool: Send + Sync {
     }
 }
 
+/// Resolves the current specification for `tool`, preferring
+/// [`Tool::dynamic_spec`] when overridden and falling back to [`Tool::spec`].
+///
+/// This is a non-overridable resolver so every catalog consumer observes the
+/// exact same spec override contract.
+pub fn resolve_tool_spec(tool: &(impl Tool + ?Sized)) -> Option<Arc<ToolSpec>> {
+    match tool.dynamic_spec() {
+        Some(spec) => spec,
+        None => Some(Arc::new(tool.spec().clone())),
+    }
+}
+
+impl dyn Tool + '_ {
+    /// Resolves the current specification for this tool via
+    /// [`resolve_tool_spec`].
+    pub fn current_spec(&self) -> Option<Arc<ToolSpec>> {
+        resolve_tool_spec(self)
+    }
+}
+
+#[derive(Clone)]
+struct RegisteredTool {
+    tool: Arc<dyn Tool>,
+    static_spec: Arc<ToolSpec>,
+}
+
+impl RegisteredTool {
+    fn new(tool: Arc<dyn Tool>) -> Self {
+        let static_spec = Arc::new(tool.spec().clone());
+        Self { tool, static_spec }
+    }
+
+    fn current_spec(&self) -> Option<Arc<ToolSpec>> {
+        match self.tool.dynamic_spec() {
+            Some(spec) => spec,
+            None => Some(Arc::clone(&self.static_spec)),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum SpecsCache {
+    Static(Arc<[Arc<ToolSpec>]>),
+    Dynamic,
+}
+
+fn empty_specs_arc() -> Arc<[Arc<ToolSpec>]> {
+    static EMPTY: OnceLock<Arc<[Arc<ToolSpec>]>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from([])))
+}
+
+fn resolve_entries_once<'a>(
+    entries: impl IntoIterator<Item = &'a RegisteredTool>,
+    len_hint: usize,
+) -> (Arc<[Arc<ToolSpec>]>, bool) {
+    let mut out = Vec::with_capacity(len_hint);
+    let mut any_dynamic = false;
+    for entry in entries {
+        match entry.tool.dynamic_spec() {
+            None => out.push(Arc::clone(&entry.static_spec)),
+            Some(Some(spec)) => {
+                any_dynamic = true;
+                out.push(spec);
+            }
+            Some(None) => {
+                any_dynamic = true;
+            }
+        }
+    }
+    (Arc::from(out), any_dynamic)
+}
+
 /// A name-keyed collection of [`Tool`] implementations.
 ///
 /// The registry owns `Arc`-wrapped tools and is passed to a
@@ -2384,51 +2450,10 @@ pub trait Tool: Send + Sync {
 /// assert!(registry.get(&ToolName::new("noop")).is_some());
 /// assert_eq!(registry.specs().len(), 1);
 /// ```
-#[derive(Clone)]
-struct RegisteredTool {
-    tool: Arc<dyn Tool>,
-    static_spec: Arc<ToolSpec>,
-}
-
-impl RegisteredTool {
-    fn new(tool: Arc<dyn Tool>) -> Self {
-        let static_spec = Arc::new(tool.spec().clone());
-        Self { tool, static_spec }
-    }
-}
-
-fn empty_specs_arc() -> Arc<[Arc<ToolSpec>]> {
-    static EMPTY: OnceLock<Arc<[Arc<ToolSpec>]>> = OnceLock::new();
-    Arc::clone(EMPTY.get_or_init(|| Arc::from([])))
-}
-
-fn build_static_specs(tools: &BTreeMap<ToolName, RegisteredTool>) -> Option<Arc<[Arc<ToolSpec>]>> {
-    let mut out = Vec::with_capacity(tools.len());
-    for entry in tools.values() {
-        if entry.tool.dynamic_spec().is_some() {
-            return None;
-        }
-        out.push(Arc::clone(&entry.static_spec));
-    }
-    Some(Arc::from(out))
-}
-
-fn resolve_specs(tools: &BTreeMap<ToolName, RegisteredTool>) -> Arc<[Arc<ToolSpec>]> {
-    let mut out = Vec::with_capacity(tools.len());
-    for entry in tools.values() {
-        match entry.tool.dynamic_spec() {
-            None => out.push(Arc::clone(&entry.static_spec)),
-            Some(Some(spec)) => out.push(spec),
-            Some(None) => {}
-        }
-    }
-    Arc::from(out)
-}
-
 #[derive(Default)]
 pub struct ToolRegistry {
     tools: BTreeMap<ToolName, RegisteredTool>,
-    cached_specs: OnceLock<Option<Arc<[Arc<ToolSpec>]>>>,
+    cached_specs: OnceLock<SpecsCache>,
 }
 
 impl Clone for ToolRegistry {
@@ -2504,13 +2529,22 @@ impl ToolRegistry {
 
     /// Returns the [`ToolSpec`] for every registered tool.
     pub fn specs(&self) -> Arc<[Arc<ToolSpec>]> {
-        if let Some(cached) = self
-            .cached_specs
-            .get_or_init(|| build_static_specs(&self.tools))
-        {
-            return Arc::clone(cached);
+        match self.cached_specs.get() {
+            Some(SpecsCache::Static(cached)) => Arc::clone(cached),
+            Some(SpecsCache::Dynamic) => {
+                resolve_entries_once(self.tools.values(), self.tools.len()).0
+            }
+            None => {
+                let (resolved, any_dynamic) =
+                    resolve_entries_once(self.tools.values(), self.tools.len());
+                let _ = self.cached_specs.set(if any_dynamic {
+                    SpecsCache::Dynamic
+                } else {
+                    SpecsCache::Static(Arc::clone(&resolved))
+                });
+                resolved
+            }
         }
-        resolve_specs(&self.tools)
     }
 }
 
@@ -2731,21 +2765,25 @@ where
 {
     fn specs(&self) -> Arc<[Arc<ToolSpec>]> {
         let inner_specs = self.inner.specs();
-        {
-            let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((cached_in, cached_out)) = guard.as_ref()
-                && Arc::ptr_eq(cached_in, &inner_specs)
-            {
-                return Arc::clone(cached_out);
+        let mut selected = Vec::with_capacity(inner_specs.len());
+        for spec in inner_specs.iter() {
+            if (self.predicate)(&spec.name) {
+                selected.push(Arc::clone(spec));
             }
         }
-        let out: Arc<[Arc<ToolSpec>]> = inner_specs
-            .iter()
-            .filter(|spec| (self.predicate)(&spec.name))
-            .cloned()
-            .collect();
-        *self.cache.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some((inner_specs, Arc::clone(&out)));
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_in, cached_out)) = guard.as_ref()
+            && Arc::ptr_eq(cached_in, &inner_specs)
+            && cached_out.len() == selected.len()
+            && cached_out
+                .iter()
+                .zip(selected.iter())
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+        {
+            return Arc::clone(cached_out);
+        }
+        let out: Arc<[Arc<ToolSpec>]> = Arc::from(selected);
+        *guard = Some((inner_specs, Arc::clone(&out)));
         out
     }
 
@@ -3034,7 +3072,8 @@ impl Tool for RewrittenTool {
 /// computes-then-mutates.
 struct CatalogState {
     tools: BTreeMap<ToolName, RegisteredTool>,
-    static_specs: OnceLock<Option<Arc<[Arc<ToolSpec>]>>>,
+    generation: u64,
+    specs_cache: OnceLock<SpecsCache>,
 }
 
 struct ToolMap {
@@ -3043,12 +3082,13 @@ struct ToolMap {
 
 impl ToolMap {
     fn new() -> Self {
-        let static_specs = OnceLock::new();
-        let _ = static_specs.set(Some(empty_specs_arc()));
+        let specs_cache = OnceLock::new();
+        let _ = specs_cache.set(SpecsCache::Static(empty_specs_arc()));
         Self {
             inner: std::sync::RwLock::new(CatalogState {
                 tools: BTreeMap::new(),
-                static_specs,
+                generation: 0,
+                specs_cache,
             }),
         }
     }
@@ -3138,7 +3178,8 @@ impl CatalogWriter {
         let name = entry.static_spec.name.clone();
         let mut guard = self.inner.tools.write();
         let existed = guard.tools.insert(name.clone(), entry).is_some();
-        guard.static_specs = OnceLock::new();
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.specs_cache = OnceLock::new();
         drop(guard);
         let mut event = ToolCatalogEvent::new(self.inner.source_id.clone());
         if existed {
@@ -3155,7 +3196,8 @@ impl CatalogWriter {
         let mut guard = self.inner.tools.write();
         let removed = guard.tools.remove(name).is_some();
         if removed {
-            guard.static_specs = OnceLock::new();
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.specs_cache = OnceLock::new();
         }
         drop(guard);
         if removed {
@@ -3185,7 +3227,7 @@ impl CatalogWriter {
                 None => event.added.push(name.0.clone()),
                 Some(existing)
                     if !Arc::ptr_eq(&existing.tool, &new_entry.tool)
-                        && existing.tool.current_spec() != new_entry.tool.current_spec() =>
+                        && existing.current_spec() != new_entry.current_spec() =>
                 {
                     event.changed.push(name.0.clone());
                 }
@@ -3199,7 +3241,8 @@ impl CatalogWriter {
         }
 
         guard.tools = new_map;
-        guard.static_specs = OnceLock::new();
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.specs_cache = OnceLock::new();
         drop(guard);
 
         if !event.added.is_empty() || !event.removed.is_empty() || !event.changed.is_empty() {
@@ -3248,14 +3291,34 @@ impl Clone for CatalogReader {
 
 impl ToolSource for CatalogReader {
     fn specs(&self) -> Arc<[Arc<ToolSpec>]> {
-        let guard = self.inner.tools.read();
-        if let Some(static_specs) = guard
-            .static_specs
-            .get_or_init(|| build_static_specs(&guard.tools))
-        {
-            return Arc::clone(static_specs);
+        let (entries, generation, needs_init): (Vec<RegisteredTool>, u64, bool) = {
+            let guard = self.inner.tools.read();
+            match guard.specs_cache.get() {
+                Some(SpecsCache::Static(cached)) => return Arc::clone(cached),
+                Some(SpecsCache::Dynamic) => (
+                    guard.tools.values().cloned().collect(),
+                    guard.generation,
+                    false,
+                ),
+                None => (
+                    guard.tools.values().cloned().collect(),
+                    guard.generation,
+                    true,
+                ),
+            }
+        };
+        let (resolved, any_dynamic) = resolve_entries_once(entries.iter(), entries.len());
+        if needs_init {
+            let guard = self.inner.tools.read();
+            if guard.generation == generation {
+                let _ = guard.specs_cache.set(if any_dynamic {
+                    SpecsCache::Dynamic
+                } else {
+                    SpecsCache::Static(Arc::clone(&resolved))
+                });
+            }
         }
-        resolve_specs(&guard.tools)
+        resolved
     }
 
     fn get(&self, name: &ToolName) -> Option<Arc<dyn Tool>> {
@@ -3605,6 +3668,8 @@ pub enum CollisionPolicy {
     LastWins,
 }
 
+type FederatedSpecCache = Mutex<Option<(Vec<Arc<[Arc<ToolSpec>]>>, Arc<[Arc<ToolSpec>]>)>>;
+
 /// The default [`ToolExecutor`] that walks one or more [`ToolSource`]s,
 /// checks permissions via [`Tool::proposed_requests`], and invokes the tool.
 ///
@@ -3623,8 +3688,6 @@ pub enum CollisionPolicy {
 /// let executor = BasicToolExecutor::new([static_registry]);
 /// // Pass `executor` to the agent loop.
 /// ```
-type FederatedSpecCache = Mutex<Option<(Vec<Arc<[Arc<ToolSpec>]>>, Arc<[Arc<ToolSpec>]>)>>;
-
 pub struct BasicToolExecutor {
     sources: Vec<Arc<dyn ToolSource>>,
     collision: CollisionPolicy,
@@ -5085,5 +5148,96 @@ mod tests {
         let slice = store.read(&meta.id, 0, body.len() + 10).await.unwrap();
         assert_eq!(slice.content, body);
         assert!(slice.eof);
+    }
+
+    #[test]
+    fn filtered_catalog_refreshes_when_runtime_policy_changes() {
+        let enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let policy = Arc::clone(&enabled);
+        let filtered = registry_with(&["alpha"])
+            .filtered(move |_| policy.load(std::sync::atomic::Ordering::SeqCst));
+
+        let first = filtered.specs();
+        let second = filtered.specs();
+        assert_eq!(first.len(), 1);
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "unchanged filter selection should reuse cached Arc slice"
+        );
+
+        enabled.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(filtered.get(&ToolName::new("alpha")).is_none());
+        assert!(filtered.specs().is_empty());
+
+        enabled.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(filtered.specs().len(), 1);
+    }
+
+    #[test]
+    fn dynamic_tool_spec_evaluated_once_and_allows_reentrant_catalog_read() {
+        struct CountingReentrantTool {
+            spec: ToolSpec,
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+            reader: Option<CatalogReader>,
+            in_callback: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait]
+        impl Tool for CountingReentrantTool {
+            fn spec(&self) -> &ToolSpec {
+                &self.spec
+            }
+
+            fn dynamic_spec(&self) -> Option<Option<Arc<ToolSpec>>> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(reader) = &self.reader
+                    && !self
+                        .in_callback
+                        .swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    let _ = reader.specs();
+                    self.in_callback
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+                Some(Some(Arc::new(self.spec.clone())))
+            }
+
+            async fn invoke(
+                &self,
+                request: ToolRequest,
+                _ctx: &mut ToolContext<'_>,
+            ) -> Result<ToolResult, ToolError> {
+                Ok(ToolResult::new(ToolResultPart::success(
+                    request.call_id,
+                    ToolOutput::text("ok"),
+                )))
+            }
+        }
+
+        // ToolRegistry: first specs() evaluates dynamic_spec() exactly once.
+        let reg_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(CountingReentrantTool {
+            spec: ToolSpec::new(ToolName::new("dyn"), "d", json!({"type": "object"})),
+            calls: Arc::clone(&reg_calls),
+            reader: None,
+            in_callback: std::sync::atomic::AtomicBool::new(false),
+        });
+        assert_eq!(registry.specs().len(), 1);
+        assert_eq!(reg_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // CatalogReader: dynamic_spec() runs outside the read lock and OnceLock,
+        // so a guarded re-entrant reader.specs() completes without deadlocking.
+        let (writer, reader) = dynamic_catalog("reentrant");
+        let cat_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        writer.upsert(Arc::new(CountingReentrantTool {
+            spec: ToolSpec::new(ToolName::new("dyn"), "d", json!({"type": "object"})),
+            calls: Arc::clone(&cat_calls),
+            reader: Some(reader.clone()),
+            in_callback: std::sync::atomic::AtomicBool::new(false),
+        }));
+        assert_eq!(reader.specs().len(), 1);
+        // 1 outer call + 1 guarded re-entrant call (not 2+ from OnceLock discard).
+        assert_eq!(cat_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }

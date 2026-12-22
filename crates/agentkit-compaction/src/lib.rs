@@ -61,12 +61,9 @@ pub struct CompactionRequest {
 
 impl CompactionRequest {
     /// Build a compaction request with empty metadata.
-    pub fn new(
-        transcript: impl IntoIterator<Item = impl Into<Arc<Item>>>,
-        reason: CompactionReason,
-    ) -> Self {
+    pub fn new(transcript: Vec<Arc<Item>>, reason: CompactionReason) -> Self {
         Self {
-            transcript: transcript.into_iter().map(Into::into).collect(),
+            transcript,
             reason,
             metadata: MetadataMap::new(),
         }
@@ -94,12 +91,9 @@ pub struct CompactionResult {
 
 impl CompactionResult {
     /// Builds a compaction result with empty metadata.
-    pub fn new(
-        transcript: impl IntoIterator<Item = impl Into<Arc<Item>>>,
-        replaced_items: usize,
-    ) -> Self {
+    pub fn new(transcript: Vec<Arc<Item>>, replaced_items: usize) -> Self {
         Self {
-            transcript: transcript.into_iter().map(Into::into).collect(),
+            transcript,
             replaced_items,
             metadata: MetadataMap::new(),
         }
@@ -126,12 +120,9 @@ pub struct SummaryRequest {
 
 impl SummaryRequest {
     /// Build a summary request with empty metadata.
-    pub fn new(
-        items: impl IntoIterator<Item = impl Into<Arc<Item>>>,
-        reason: CompactionReason,
-    ) -> Self {
+    pub fn new(items: Vec<Arc<Item>>, reason: CompactionReason) -> Self {
         Self {
-            items: items.into_iter().map(Into::into).collect(),
+            items,
             reason,
             metadata: MetadataMap::new(),
         }
@@ -155,9 +146,9 @@ pub struct SummaryResult {
 
 impl SummaryResult {
     /// Builds a summary result with empty metadata.
-    pub fn new(items: impl IntoIterator<Item = impl Into<Arc<Item>>>) -> Self {
+    pub fn new(items: Vec<Arc<Item>>) -> Self {
         Self {
-            items: items.into_iter().map(Into::into).collect(),
+            items,
             metadata: MetadataMap::new(),
         }
     }

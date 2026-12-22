@@ -24,7 +24,7 @@ let agent = Agent::builder()
 
 ## Triggers
 
-A trigger is a closure with the shape `Fn(&[Item], MutationPoint) -> Option<CompactionReason> + Send + Sync` (aliased as `TriggerFn`). Returning `Some(reason)` fires compaction; `None` skips. Built-in helpers:
+A trigger is a closure with the shape `Fn(&[Arc<Item>], MutationPoint) -> Option<CompactionReason> + Send + Sync` (aliased as `TriggerFn`). Returning `Some(reason)` fires compaction; `None` skips. Built-in helpers:
 
 - `item_count_trigger(max_items)` — fires when the transcript grows beyond `max_items`
 - `context_window_trigger(window, percent)` — fires when the latest item's reported `input_tokens` reaches `window * percent / 100` (only at `AfterTurnEnded`)

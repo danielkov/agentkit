@@ -110,9 +110,11 @@ pub enum ModelTurnEvent {
     ToolCall(ToolCallPart),
     Usage(Usage),
     ResponseAttemptSuperseded,
-    Finished(ModelTurnResult),
+    Finished(Box<ModelTurnResult>),
 }
 ```
+
+Use `ModelTurnEvent::finished(result)` as a shorthand for `ModelTurnEvent::Finished(Box::new(result))`.
 
 The adapter is responsible for converting provider-native wire formats into these normalized events. This is where the translation happens — the loop never sees provider-specific response shapes.
 
@@ -137,7 +139,7 @@ Turn event timeline:
   ResponseAttemptSuperseded ← optional; invalidates every event above
   Delta(...)                 ← replacement attempt starts after the marker
 
-  Finished(ModelTurnResult) ← always last
+  Finished(Box<ModelTurnResult>) ← always last
 ```
 
 `Finished` always comes last. `Usage` typically comes just before `Finished` but some providers interleave it with deltas. `ToolCall` events represent fully assembled tool calls — the adapter has already accumulated the streaming chunks internally.
@@ -154,7 +156,7 @@ state from the preceding attempt.
 ```rust
 pub struct ModelTurnResult {
     pub finish_reason: FinishReason,
-    pub output_items: Vec<Item>,
+    pub output_items: Vec<Arc<Item>>,
     pub usage: Option<Usage>,
     pub metadata: MetadataMap,
 }
