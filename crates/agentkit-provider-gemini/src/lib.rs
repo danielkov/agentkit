@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 use agentkit_core::TurnCancellation;
 use agentkit_http::{
     Authentication, AuthenticationAttempt, AuthenticationProvider, BodyStream, Bytes, Http,
-    HttpError, HttpResponse, LogicalDeadline, ResilienceConfig, StatusCode,
+    HttpError, HttpResponse, LogicalDeadline, ResilienceConfig, StatusCode, StreamIdleTimer,
     TruncatedStreamDetector, is_retryable_body_read, is_retryable_status, next_body_chunk_bounded,
     retry_hint, run_bounded, sleep as resilience_sleep,
 };
@@ -153,6 +153,7 @@ struct StreamingState {
     visible_output: bool,
     can_supersede: bool,
     idle_timeout: Option<Duration>,
+    idle_timer: StreamIdleTimer,
     deadline: Option<LogicalDeadline>,
     integrity: TruncatedStreamDetector,
     replay: Option<ReplayRequest>,
@@ -733,6 +734,7 @@ impl ModelSession for GeminiSession {
                             visible_output: false,
                             can_supersede: self.can_supersede,
                             idle_timeout,
+                            idle_timer: StreamIdleTimer::new(),
                             deadline: deadline.clone(),
                             integrity,
                             replay: self.resilience.as_ref().map(|_| replay_request),
@@ -887,11 +889,12 @@ impl ModelTurn for GeminiTurn {
 
 async fn next_stream_chunk(
     body: &mut BodyStream,
+    idle_timer: &mut StreamIdleTimer,
     idle_timeout: Option<Duration>,
     deadline: Option<&LogicalDeadline>,
     cancellation: Option<&TurnCancellation>,
 ) -> Result<Result<Option<Bytes>, HttpError>, LoopError> {
-    let next = next_body_chunk_bounded(body, idle_timeout, deadline);
+    let next = idle_timer.next_chunk(body, idle_timeout, deadline);
     futures_util::pin_mut!(next);
     if let Some(cancellation) = cancellation {
         let cancelled = cancellation.cancelled();
@@ -964,6 +967,7 @@ async fn next_streaming_event(
         } else {
             next_stream_chunk(
                 &mut state.body,
+                &mut state.idle_timer,
                 remaining,
                 state.deadline.as_ref(),
                 cancellation.as_ref(),

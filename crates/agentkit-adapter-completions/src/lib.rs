@@ -36,9 +36,9 @@ use std::time::{Duration, Instant};
 use agentkit_core::{MetadataMap, TurnCancellation, Usage};
 use agentkit_http::{
     Authentication, AuthenticationAttempt, BodyStream, Bytes, Http, HttpError, HttpRequestBuilder,
-    HttpResponse, LogicalDeadline, ResilienceConfig, StatusCode, TruncatedStreamDetector,
-    is_retryable_body_read, is_retryable_status, next_body_chunk_bounded, run_bounded,
-    sleep as resilience_sleep,
+    HttpResponse, LogicalDeadline, ResilienceConfig, StatusCode, StreamIdleTimer,
+    TruncatedStreamDetector, is_retryable_body_read, is_retryable_status, next_body_chunk_bounded,
+    run_bounded, sleep as resilience_sleep,
 };
 use agentkit_loop::{
     LoopError, ModelAdapter, ModelSession, ModelTurn, ModelTurnEvent, ProviderClassification,
@@ -293,6 +293,7 @@ struct StreamingState {
     visible_output: bool,
     recovery: StreamRecovery,
     idle_timeout: Option<Duration>,
+    idle_timer: StreamIdleTimer,
     deadline: Option<LogicalDeadline>,
     integrity: TruncatedStreamDetector,
     replay: Option<StreamReplay>,
@@ -327,6 +328,7 @@ impl CompletionsTurn {
                 visible_output: false,
                 recovery,
                 idle_timeout,
+                idle_timer: StreamIdleTimer::new(),
                 deadline,
                 integrity,
                 replay,
@@ -984,6 +986,13 @@ impl ModelTurn for CompletionsTurn {
         match &mut self.inner {
             TurnInner::Buffered { events } => Ok(events.pop_front()),
             TurnInner::Streaming(state) => {
+                if state.replacement.is_none()
+                    && let Some(event) = state.pending.pop_front()
+                {
+                    state.progress_started = None;
+                    state.visible_output = true;
+                    return Ok(Some(event));
+                }
                 cancellable(
                     next_streaming_event(state, cancellation.as_ref()),
                     cancellation.as_ref(),
@@ -1022,6 +1031,7 @@ async fn next_streaming_event(
         visible_output,
         recovery,
         idle_timeout,
+        idle_timer,
         deadline,
         integrity,
         replay,
@@ -1065,7 +1075,9 @@ async fn next_streaming_event(
                 timeout: idle_timeout.unwrap(),
             })
         } else {
-            next_body_chunk_bounded(body, remaining, deadline.as_ref()).await
+            idle_timer
+                .next_chunk(body, remaining, deadline.as_ref())
+                .await
         };
 
         let failure = match chunk {

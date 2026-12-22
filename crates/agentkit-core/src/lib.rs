@@ -34,11 +34,12 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 
-use futures_timer::Delay;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -182,6 +183,8 @@ pub type MetadataMap = BTreeMap<String, Value>;
 #[derive(Default)]
 struct CancellationState {
     generation: AtomicU64,
+    next_waiter_id: AtomicU64,
+    waiters: Mutex<Vec<(u64, Waker)>>,
 }
 
 /// Owner-side handle for broadcasting cancellation to running turns.
@@ -268,7 +271,15 @@ impl CancellationController {
     /// Returns the new generation value. All [`TurnCancellation`] checkpoints
     /// created before this call will report themselves as cancelled.
     pub fn interrupt(&self) -> u64 {
-        self.state.generation.fetch_add(1, Ordering::SeqCst) + 1
+        let next = self.state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let waiters = {
+            let mut guard = self.state.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for (_, waker) in waiters {
+            waker.wake();
+        }
+        next
     }
 }
 
@@ -298,17 +309,81 @@ impl CancellationHandle {
 
     /// Waits asynchronously until the generation changes from `generation`.
     ///
-    /// Polls the generation counter every 10 ms. Prefer using
-    /// [`TurnCancellation::cancelled`] instead, which captures the generation
-    /// automatically.
+    /// Prefer using [`TurnCancellation::cancelled`] instead, which captures
+    /// the generation automatically.
     ///
     /// # Arguments
     ///
     /// * `generation` - The generation value to wait for a change from.
     pub async fn cancelled_since(&self, generation: u64) {
-        while !self.is_cancelled_since(generation) {
-            Delay::new(Duration::from_millis(10)).await;
+        CancelledSince {
+            state: Arc::clone(&self.state),
+            generation,
+            waiter_id: 0,
         }
+        .await
+    }
+}
+
+struct CancelledSince {
+    state: Arc<CancellationState>,
+    generation: u64,
+    waiter_id: u64,
+}
+
+impl Future for CancelledSince {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        if this.state.generation.load(Ordering::SeqCst) != this.generation {
+            this.unregister();
+            return Poll::Ready(());
+        }
+
+        let mut waiters = this.state.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        // Re-check under the lock so an interrupt cannot slip between the check
+        // and waker registration.
+        if this.state.generation.load(Ordering::SeqCst) != this.generation {
+            if this.waiter_id != 0
+                && let Some(pos) = waiters.iter().position(|(id, _)| *id == this.waiter_id)
+            {
+                waiters.swap_remove(pos);
+            }
+            this.waiter_id = 0;
+            return Poll::Ready(());
+        }
+
+        if this.waiter_id == 0 {
+            let id = this.state.next_waiter_id.fetch_add(1, Ordering::Relaxed) + 1;
+            this.waiter_id = id;
+            waiters.push((id, cx.waker().clone()));
+        } else if let Some((_, existing)) = waiters.iter_mut().find(|(id, _)| *id == this.waiter_id)
+        {
+            existing.clone_from(cx.waker());
+        } else {
+            waiters.push((this.waiter_id, cx.waker().clone()));
+        }
+
+        Poll::Pending
+    }
+}
+
+impl CancelledSince {
+    fn unregister(&mut self) {
+        if self.waiter_id != 0 {
+            let mut waiters = self.state.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = waiters.iter().position(|(id, _)| *id == self.waiter_id) {
+                waiters.swap_remove(pos);
+            }
+            self.waiter_id = 0;
+        }
+    }
+}
+
+impl Drop for CancelledSince {
+    fn drop(&mut self) {
+        self.unregister();
     }
 }
 
@@ -1289,4 +1364,80 @@ pub enum AgentError {
     /// A protocol-level error.
     #[error(transparent)]
     Protocol(#[from] ProtocolError),
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+    use std::future::Future;
+    use std::pin::pin;
+    use std::sync::atomic::AtomicUsize;
+    use std::task::{Context, Poll, Wake, Waker};
+    use std::thread;
+
+    struct CountingWaker {
+        wakes: AtomicUsize,
+        thread: thread::Thread,
+    }
+
+    impl Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.wakes.fetch_add(1, Ordering::SeqCst);
+            self.thread.unpark();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.wakes.fetch_add(1, Ordering::SeqCst);
+            self.thread.unpark();
+        }
+    }
+
+    #[test]
+    fn cancellation_wakes_waiter_without_polling_and_cleans_up_on_drop() {
+        let controller = CancellationController::new();
+        let checkpoint = controller.handle().checkpoint();
+
+        // Dropping a registered waiter removes it from the waiter list.
+        {
+            let fut = pin!(checkpoint.cancelled());
+            let counter = Arc::new(CountingWaker {
+                wakes: AtomicUsize::new(0),
+                thread: thread::current(),
+            });
+            let waker = Waker::from(Arc::clone(&counter));
+            let mut cx = Context::from_waker(&waker);
+            let mut fut = fut;
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+            assert_eq!(controller.state.waiters.lock().unwrap().len(), 1);
+            assert_eq!(counter.wakes.load(Ordering::SeqCst), 0);
+        }
+        assert!(controller.state.waiters.lock().unwrap().is_empty());
+
+        // Interrupting wakes all waiting checkpoints immediately.
+        let fut1 = pin!(checkpoint.cancelled());
+        let checkpoint2 = controller.handle().checkpoint();
+        let fut2 = pin!(checkpoint2.cancelled());
+        let counter = Arc::new(CountingWaker {
+            wakes: AtomicUsize::new(0),
+            thread: thread::current(),
+        });
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+        let mut fut1 = fut1;
+        let mut fut2 = fut2;
+        assert!(matches!(fut1.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(matches!(fut2.as_mut().poll(&mut cx), Poll::Pending));
+        assert_eq!(controller.state.waiters.lock().unwrap().len(), 2);
+
+        controller.interrupt();
+        assert_eq!(counter.wakes.load(Ordering::SeqCst), 2);
+        assert!(matches!(fut1.as_mut().poll(&mut cx), Poll::Ready(())));
+        assert!(matches!(fut2.as_mut().poll(&mut cx), Poll::Ready(())));
+        assert!(controller.state.waiters.lock().unwrap().is_empty());
+
+        // Already-cancelled checkpoint resolves immediately without registering.
+        let fut3 = pin!(checkpoint.cancelled());
+        let mut fut3 = fut3;
+        assert!(matches!(fut3.as_mut().poll(&mut cx), Poll::Ready(())));
+        assert!(controller.state.waiters.lock().unwrap().is_empty());
+    }
 }

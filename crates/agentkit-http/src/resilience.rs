@@ -247,6 +247,157 @@ pub async fn sleep(duration: Duration) {
     Delay::new(remaining).await;
 }
 
+/// Reusable idle-timeout timer for streaming reads.
+///
+/// Avoids allocating, registering, and dropping a fresh timer wheel entry on
+/// every streaming chunk by lazily resetting a single underlying [`Delay`]
+/// only when it actually fires before the updated idle deadline or when a
+/// caller tightens the timeout.
+#[derive(Default)]
+pub struct StreamIdleTimer {
+    delay: Option<(Instant, Delay)>,
+}
+
+impl std::fmt::Debug for StreamIdleTimer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamIdleTimer")
+            .field("armed", &self.delay.is_some())
+            .finish()
+    }
+}
+
+impl StreamIdleTimer {
+    /// Creates an unarmed idle timer ready for reuse across stream chunks.
+    pub fn new() -> Self {
+        Self { delay: None }
+    }
+
+    /// Reads the next chunk from `body`, enforcing `idle_timeout` and
+    /// `deadline` while reusing the underlying timer registration across calls.
+    pub async fn next_chunk(
+        &mut self,
+        body: &mut BodyStream,
+        idle_timeout: Option<Duration>,
+        deadline: Option<&LogicalDeadline>,
+    ) -> Result<Option<Bytes>, HttpError> {
+        self.run_bounded(
+            async move { body.next().await.transpose() },
+            idle_timeout,
+            deadline,
+            "response stream idle",
+        )
+        .await
+    }
+
+    /// Awaits `operation`, enforcing `idle_timeout` and `deadline` while
+    /// reusing the underlying timer registration across calls.
+    pub async fn run_bounded<T, F>(
+        &mut self,
+        operation: F,
+        idle_timeout: Option<Duration>,
+        deadline: Option<&LogicalDeadline>,
+        timeout_operation: &'static str,
+    ) -> Result<T, HttpError>
+    where
+        F: Future<Output = Result<T, HttpError>>,
+    {
+        const MAX_SEGMENT: Duration = Duration::from_secs(24 * 60 * 60);
+
+        let remaining = deadline
+            .filter(|d| d.budget != Duration::MAX)
+            .map(LogicalDeadline::remaining)
+            .transpose()?;
+        let timeout = match (idle_timeout, remaining) {
+            (Some(idle), Some(remaining)) => idle.min(remaining),
+            (Some(idle), None) => idle,
+            (None, Some(remaining)) => remaining,
+            (None, None) => return operation.await,
+        };
+        let budget_limited =
+            remaining.is_some_and(|remaining| idle_timeout.is_none_or(|idle| remaining <= idle));
+
+        futures_util::pin_mut!(operation);
+        let mut call_target: Option<(Instant, Duration)> = None;
+
+        futures_util::future::poll_fn(|cx| {
+            if let std::task::Poll::Ready(result) = operation.as_mut().poll(cx) {
+                return std::task::Poll::Ready(result);
+            }
+
+            if timeout.is_zero() {
+                return std::task::Poll::Ready(if budget_limited {
+                    Err(deadline
+                        .expect("budget-limited timeout has deadline")
+                        .timeout_error())
+                } else {
+                    Err(HttpError::Timeout {
+                        operation: timeout_operation,
+                        timeout,
+                    })
+                });
+            }
+
+            let (target, overflow) = call_target.get_or_insert_with(|| {
+                let seg = timeout.min(MAX_SEGMENT);
+                let overflow = timeout.saturating_sub(seg);
+                let now = Instant::now();
+                let target = now.checked_add(seg).unwrap_or(now);
+                (target, overflow)
+            });
+
+            loop {
+                match &mut self.delay {
+                    Some((existing_target, delay)) => {
+                        if *target < *existing_target {
+                            let now = Instant::now();
+                            delay.reset(target.saturating_duration_since(now));
+                            *existing_target = *target;
+                        }
+                    }
+                    None => {
+                        let now = Instant::now();
+                        let wait = target.saturating_duration_since(now);
+                        self.delay = Some((*target, Delay::new(wait)));
+                    }
+                }
+
+                let (existing_target, delay) = self.delay.as_mut().expect("delay armed above");
+                match std::pin::Pin::new(&mut *delay).poll(cx) {
+                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                    std::task::Poll::Ready(()) => {
+                        let now = Instant::now();
+                        if now >= *target {
+                            if *overflow > Duration::ZERO {
+                                let next_seg = (*overflow).min(MAX_SEGMENT);
+                                *overflow = overflow.saturating_sub(next_seg);
+                                *target = now.checked_add(next_seg).unwrap_or(now);
+                                delay.reset(next_seg);
+                                *existing_target = *target;
+                                continue;
+                            }
+                            self.delay = None;
+                            return std::task::Poll::Ready(if budget_limited {
+                                Err(deadline
+                                    .expect("budget-limited timeout has deadline")
+                                    .timeout_error())
+                            } else {
+                                Err(HttpError::Timeout {
+                                    operation: timeout_operation,
+                                    timeout,
+                                })
+                            });
+                        }
+                        let rem = target.saturating_duration_since(now);
+                        delay.reset(rem);
+                        *existing_target = *target;
+                    }
+                }
+            }
+        })
+        .await
+    }
+}
+
 /// Reads one body chunk and fails if the stream stays idle for `timeout`.
 /// Dropping this future cancels the body poll and the caller's wait.
 pub async fn next_body_chunk(
@@ -367,5 +518,79 @@ mod tests {
         assert_eq!(delay, Duration::MAX);
         assert!(futures_util::FutureExt::now_or_never(sleep(delay)).is_none());
         assert!(ResilienceConfig::default().logical_deadline().is_some());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stream_idle_timer_reuses_delay_resets_lazily_and_times_out() {
+        let mut timer = StreamIdleTimer::new();
+
+        // First call arms the delay for 80ms and finishes after 40ms.
+        let ok = timer
+            .run_bounded(
+                async {
+                    Delay::new(Duration::from_millis(40)).await;
+                    Ok::<_, HttpError>(1usize)
+                },
+                Some(Duration::from_millis(80)),
+                None,
+                "idle",
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok, 1);
+        assert!(timer.delay.is_some());
+
+        // Second call finishes in 60ms (> remaining 40ms of original 80ms arm,
+        // but < its own 80ms timeout), exercising the lazy reset path.
+        let ok = timer
+            .run_bounded(
+                async {
+                    Delay::new(Duration::from_millis(60)).await;
+                    Ok::<_, HttpError>(2usize)
+                },
+                Some(Duration::from_millis(80)),
+                None,
+                "idle",
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok, 2);
+
+        // Tightening the timeout on a pending future fires promptly.
+        let err = timer
+            .run_bounded(
+                std::future::pending::<Result<(), HttpError>>(),
+                Some(Duration::from_millis(20)),
+                None,
+                "idle",
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            HttpError::Timeout {
+                operation: "idle",
+                ..
+            }
+        ));
+        assert!(timer.delay.is_none());
+
+        // Zero timeout times out immediately on a pending future.
+        let err = timer
+            .run_bounded(
+                std::future::pending::<Result<(), HttpError>>(),
+                Some(Duration::ZERO),
+                None,
+                "idle",
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            HttpError::Timeout {
+                operation: "idle",
+                ..
+            }
+        ));
     }
 }

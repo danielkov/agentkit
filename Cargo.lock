@@ -161,7 +161,6 @@ dependencies = [
 name = "agentkit-core"
 version = "0.10.5"
 dependencies = [
- "futures-timer",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
