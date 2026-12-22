@@ -113,56 +113,255 @@ pub(super) struct Connection {
     previous_response_id: Option<String>,
 }
 
+struct ZeroizingValue(Value);
+
+fn zeroize_value(root: &mut Value) {
+    let mut stack = vec![std::mem::take(root)];
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::String(mut text) => text.zeroize(),
+            Value::Array(mut items) => {
+                for item in items.iter_mut() {
+                    stack.push(std::mem::take(item));
+                }
+            }
+            Value::Object(mut map) => {
+                for (_, val) in map.iter_mut() {
+                    stack.push(std::mem::take(val));
+                }
+                for (mut key, _) in map {
+                    key.zeroize();
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        }
+    }
+}
+
+impl Drop for ZeroizingValue {
+    fn drop(&mut self) {
+        zeroize_value(&mut self.0);
+    }
+}
+
+fn map_preserves_insertion_order() -> bool {
+    static PRESERVES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PRESERVES.get_or_init(|| {
+        let mut map = serde_json::Map::new();
+        map.insert("b".into(), Value::Null);
+        map.insert("a".into(), Value::Null);
+        map.keys().next().map(String::as_str) == Some("b")
+    })
+}
+
+/// Serializes any `serde_json::Value` in canonical sorted-key JSON order
+/// (normalizing `-0.0` to `0.0`), so byte equality matches structural
+/// `Value::PartialEq` regardless of whether `serde_json/preserve_order` is active.
+struct CanonicalValue<'a>(&'a Value);
+
+impl serde::Serialize for CanonicalValue<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+        match self.0 {
+            Value::Null => serializer.serialize_unit(),
+            Value::Bool(b) => serializer.serialize_bool(*b),
+            Value::Number(n) => {
+                if n.is_f64() && n.as_f64() == Some(0.0) {
+                    serializer.serialize_f64(0.0)
+                } else {
+                    n.serialize(serializer)
+                }
+            }
+            Value::String(s) => serializer.serialize_str(s),
+            Value::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(&CanonicalValue(item))?;
+                }
+                seq.end()
+            }
+            Value::Object(map) => {
+                let mut out = serializer.serialize_map(Some(map.len()))?;
+                if map.len() > 1 && map_preserves_insertion_order() {
+                    let mut entries: Vec<(&str, &Value)> =
+                        map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                    entries.sort_unstable_by_key(|(k, _)| *k);
+                    for (k, v) in entries {
+                        out.serialize_entry(k, &CanonicalValue(v))?;
+                    }
+                } else {
+                    for (k, v) in map {
+                        out.serialize_entry(k, &CanonicalValue(v))?;
+                    }
+                }
+                out.end()
+            }
+        }
+    }
+}
+
+/// Serializes all top-level fields of a request object except `"input"` in
+/// canonical sorted-key JSON order.
+struct CanonicalSettings<'a>(&'a serde_json::Map<String, Value>);
+
+impl serde::Serialize for CanonicalSettings<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let len = self.0.len() - usize::from(self.0.contains_key("input"));
+        let mut out = serializer.serialize_map(Some(len))?;
+        if len > 1 && map_preserves_insertion_order() {
+            let mut entries: Vec<(&str, &Value)> = self
+                .0
+                .iter()
+                .filter(|(k, _)| k.as_str() != "input")
+                .map(|(k, v)| (k.as_str(), v))
+                .collect();
+            entries.sort_unstable_by_key(|(k, _)| *k);
+            for (k, v) in entries {
+                out.serialize_entry(k, &CanonicalValue(v))?;
+            }
+        } else {
+            for (k, v) in self.0 {
+                if k != "input" {
+                    out.serialize_entry(k, &CanonicalValue(v))?;
+                }
+            }
+        }
+        out.end()
+    }
+}
+
+/// Contiguous zeroized buffer storing canonical JSON encodings of a sequence
+/// of input items without retaining decoded `serde_json::Value` trees.
+struct PackedItems {
+    buf: Zeroizing<Vec<u8>>,
+    ends: Vec<usize>,
+}
+
+impl PackedItems {
+    fn encode(items: &[Value], limit: usize) -> Option<Self> {
+        let ends_bytes = items.len().checked_mul(std::mem::size_of::<usize>())?;
+        let byte_limit = limit.checked_sub(ends_bytes)?;
+        let mut writer = BoundedZeroizingWriter {
+            buf: Zeroizing::new(Vec::new()),
+            limit: byte_limit,
+            exceeded: false,
+        };
+        let mut ends = Vec::with_capacity(items.len());
+        for item in items {
+            serde_json::to_writer(&mut writer, &CanonicalValue(item)).ok()?;
+            ends.push(writer.buf.len());
+        }
+        Some(Self {
+            buf: writer.buf,
+            ends,
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    fn total_bytes(&self) -> Option<usize> {
+        self.buf
+            .len()
+            .checked_add(self.ends.len().checked_mul(std::mem::size_of::<usize>())?)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        let mut start = 0usize;
+        self.ends.iter().map(move |&end| {
+            let slice = &self.buf[start..end];
+            start = end;
+            slice
+        })
+    }
+}
+
 // All fields are private to the leased connection: no new lock or persistent
-// state. Serialized buffers zeroize encrypted reasoning on every exit path.
+// state. Retained checkpoint payloads live exclusively in compact Zeroizing
+// byte buffers (scrubbed on every drop/unwind path), and raw_output is cleared
+// immediately after terminal response validation.
 struct Checkpoint {
-    request: Zeroizing<String>,
+    settings: Zeroizing<Vec<u8>>,
+    request_input: PackedItems,
     response_id: String,
-    raw_output: BTreeMap<u64, Zeroizing<String>>,
-    replay_output: BTreeMap<u64, Zeroizing<String>>,
+    raw_output: BTreeMap<u64, Zeroizing<Vec<u8>>>,
+    replay_output: BTreeMap<u64, PackedItems>,
     bytes: usize,
+    raw_output_bytes: usize,
     completed: bool,
 }
 
 impl Checkpoint {
-    fn suffix(&self, current: &Value) -> Option<Vec<Value>> {
+    fn from_request(request: &Value, max_request_bytes: usize) -> Option<Self> {
+        let obj = request.as_object()?;
+        let input = obj.get("input")?.as_array()?;
+        let mut settings_writer = BoundedZeroizingWriter {
+            buf: Zeroizing::new(Vec::new()),
+            limit: max_request_bytes,
+            exceeded: false,
+        };
+        serde_json::to_writer(&mut settings_writer, &CanonicalSettings(obj)).ok()?;
+        let remaining = max_request_bytes.checked_sub(settings_writer.buf.len())?;
+        let request_input = PackedItems::encode(input, remaining)?;
+        Some(Self {
+            settings: settings_writer.buf,
+            request_input,
+            response_id: String::new(),
+            raw_output: BTreeMap::new(),
+            replay_output: BTreeMap::new(),
+            bytes: 0,
+            raw_output_bytes: 0,
+            completed: false,
+        })
+    }
+
+    fn suffix_offset(&self, current: &Value) -> Option<usize> {
         if !self.completed || self.response_id.is_empty() {
             return None;
         }
-        let mut previous: Value = serde_json::from_str(&self.request).ok()?;
-        let result = (|| {
-            let old = previous.as_object()?;
-            let new = current.as_object()?;
-            if old.len() != new.len()
-                || old
-                    .iter()
-                    .any(|(key, value)| key != "input" && new.get(key) != Some(value))
-            {
+        let new = current.as_object()?;
+        let input = new.get("input")?.as_array()?;
+        let replay_count: usize = self.replay_output.values().map(PackedItems::len).sum();
+        let prefix_len = self.request_input.len().checked_add(replay_count)?;
+        if input.len() < prefix_len {
+            return None;
+        }
+
+        let mut scratch = BoundedZeroizingWriter {
+            buf: Zeroizing::new(Vec::new()),
+            limit: self.settings.len(),
+            exceeded: false,
+        };
+        serde_json::to_writer(&mut scratch, &CanonicalSettings(new)).ok()?;
+        if scratch.buf.as_slice() != self.settings.as_slice() {
+            return None;
+        }
+
+        let mut offset = 0usize;
+        for expected in self
+            .request_input
+            .iter()
+            .chain(self.replay_output.values().flat_map(PackedItems::iter))
+        {
+            scratch.buf.clear();
+            scratch.exceeded = false;
+            scratch.limit = expected.len();
+            serde_json::to_writer(&mut scratch, &CanonicalValue(&input[offset])).ok()?;
+            if scratch.buf.as_slice() != expected {
                 return None;
             }
-            let old_input = old.get("input")?.as_array()?;
-            let input = new.get("input")?.as_array()?;
-            if !input.starts_with(old_input) {
-                return None;
-            }
-            let mut offset = old_input.len();
-            for encoded in self.replay_output.values() {
-                let mut replay: Value = serde_json::from_str(encoded).ok()?;
-                let matches = replay.as_array().is_some_and(|items| {
-                    let end = offset + items.len();
-                    let matches = input.get(offset..end) == Some(items.as_slice());
-                    offset = end;
-                    matches
-                });
-                zeroize_encrypted_content(&mut replay);
-                if !matches {
-                    return None;
-                }
-            }
-            Some(input[offset..].to_vec())
-        })();
-        zeroize_encrypted_content(&mut previous);
-        result
+            offset += 1;
+        }
+        Some(offset)
+    }
+
+    #[cfg(test)]
+    fn suffix<'a>(&self, current: &'a Value) -> Option<&'a [Value]> {
+        let offset = self.suffix_offset(current)?;
+        let input = current.get("input")?.as_array()?;
+        Some(&input[offset..])
     }
 }
 
@@ -206,24 +405,37 @@ impl Connection {
                         if !output.is_empty() && output.len() != checkpoint.raw_output.len() {
                             return None;
                         }
-                        for (item, raw) in output.iter().zip(checkpoint.raw_output.values()) {
-                            let mut observed: Value = serde_json::from_str(raw).ok()?;
-                            let same = *item == observed;
-                            zeroize_encrypted_content(&mut observed);
-                            if !same {
+                        let mut scratch = BoundedZeroizingWriter {
+                            buf: Zeroizing::new(Vec::new()),
+                            limit: context.config.limits.max_request_bytes,
+                            exceeded: false,
+                        };
+                        for (item, observed) in output.iter().zip(checkpoint.raw_output.values()) {
+                            scratch.buf.clear();
+                            scratch.exceeded = false;
+                            scratch.limit = observed.len();
+                            serde_json::to_writer(&mut scratch, &CanonicalValue(item)).ok()?;
+                            if scratch.buf.as_slice() != observed.as_slice() {
                                 return None;
                             }
                         }
                     }
+                    checkpoint.raw_output.clear();
+                    checkpoint.bytes = checkpoint.bytes.saturating_sub(checkpoint.raw_output_bytes);
+                    checkpoint.raw_output_bytes = 0;
                     checkpoint.completed = true;
                 }
                 "response.output_item.done" => {
+                    if checkpoint.raw_output.len() >= context.config.limits.max_items {
+                        return None;
+                    }
                     let index = event.get("output_index")?.as_u64()?;
+                    let raw_item = event.get("item")?;
                     // The same representation the next real transcript produces:
                     // status/annotations and readable reasoning summaries are not
                     // request continuation fields in this adapter.
                     let item = state.output.get(&index)?;
-                    let mut replay = Value::Array(
+                    let replay_items = ZeroizingValue(Value::Array(
                         encode_item(
                             &context.config,
                             &context.session_id,
@@ -231,26 +443,33 @@ impl Connection {
                             item,
                         )
                         .ok()?,
-                    );
-                    let encoded = serde_json::to_string(&replay).ok().map(Zeroizing::new);
-                    let empty = replay.as_array().is_none_or(Vec::is_empty);
-                    zeroize_encrypted_content(&mut replay);
-                    if empty {
+                    ));
+                    let replay_slice = replay_items.0.as_array()?;
+                    if replay_slice.is_empty() {
                         return None;
                     }
-                    let encoded = encoded?;
-                    let raw = Zeroizing::new(serde_json::to_string(event.get("item")?).ok()?);
+                    let remaining = context
+                        .config
+                        .limits
+                        .max_request_bytes
+                        .checked_sub(checkpoint.bytes)?;
+                    let replay = PackedItems::encode(replay_slice, remaining)?;
+                    let replay_cost = replay.total_bytes()?;
+                    let mut raw_writer = BoundedZeroizingWriter {
+                        buf: Zeroizing::new(Vec::new()),
+                        limit: remaining - replay_cost,
+                        exceeded: false,
+                    };
+                    serde_json::to_writer(&mut raw_writer, &CanonicalValue(raw_item)).ok()?;
+                    let raw_cost = raw_writer.buf.len();
                     checkpoint.bytes = checkpoint
                         .bytes
-                        .checked_add(raw.len())?
-                        .checked_add(encoded.len())?;
-                    if checkpoint.raw_output.len() >= context.config.limits.max_items
-                        || checkpoint.bytes > context.config.limits.max_request_bytes
-                    {
-                        return None;
-                    }
-                    checkpoint.raw_output.insert(index, raw);
-                    checkpoint.replay_output.insert(index, encoded);
+                        .checked_add(replay_cost)?
+                        .checked_add(raw_cost)?;
+                    checkpoint.raw_output_bytes =
+                        checkpoint.raw_output_bytes.checked_add(raw_cost)?;
+                    checkpoint.raw_output.insert(index, raw_writer.buf);
+                    checkpoint.replay_output.insert(index, replay);
                 }
                 _ => {}
             }
@@ -328,18 +547,17 @@ pub(super) async fn send(
 ) -> Result<Option<LiveAttempt>, OpenFailure> {
     // Encode the complete credential-bound transcript first. The connection-local
     // checkpoint is only an optimization, never an alternative source of history.
-    let mut value: Value = serde_json::from_slice(&context.body)
-        .map_err(|_| protocol_failure("invalid encoded Responses request"))?;
+    let mut value = ZeroizingValue(
+        serde_json::from_slice(&context.body)
+            .map_err(|_| protocol_failure("invalid encoded Responses request"))?,
+    );
     let fields = value
+        .0
         .as_object_mut()
         .ok_or_else(|| protocol_failure("invalid Responses request object"))?;
     fields.remove("stream");
     fields.remove("background");
     fields.insert("type".into(), json!("response.create"));
-    let full = Zeroizing::new(
-        serde_json::to_string(&value)
-            .map_err(|_| protocol_failure("could not serialize WebSocket request"))?,
-    );
     let previous = context
         .websocket
         .as_mut()
@@ -365,32 +583,32 @@ pub(super) async fn send(
         connection
     };
     connection.previous_response_id = None;
-    if let Some(checkpoint) = connection.checkpoint.take()
-        && let Some(suffix) = checkpoint.suffix(&value)
+    let suffix_offset = if let Some(checkpoint) = connection.checkpoint.take()
+        && let Some(offset) = checkpoint.suffix_offset(&value.0)
     {
-        connection.previous_response_id = Some(checkpoint.response_id.clone());
-        zeroize_encrypted_content(&mut value["input"]);
-        value["input"] = Value::Array(suffix);
-        value["previous_response_id"] = json!(checkpoint.response_id);
-    }
-    connection.checkpoint = Some(Checkpoint {
-        request: full,
-        response_id: String::new(),
-        raw_output: BTreeMap::new(),
-        replay_output: BTreeMap::new(),
-        bytes: 0,
-        completed: false,
-    });
-    let request = serialize_request(context, &mut value);
-    zeroize_encrypted_content(&mut value);
-    let request = request?;
+        connection.previous_response_id = Some(checkpoint.response_id);
+        Some(offset)
+    } else {
+        None
+    };
+    let request = serialize_request(
+        context,
+        value.0.as_object().expect("validated object above"),
+        suffix_offset,
+        connection.previous_response_id.as_deref(),
+    )?;
+    connection.checkpoint =
+        Checkpoint::from_request(&value.0, context.config.limits.max_request_bytes);
+    drop(value);
+    let request_text = std::str::from_utf8(&request)
+        .map_err(|_| protocol_failure("could not serialize WebSocket request"))?;
     // Once send is polled, delivery is ambiguous. The caller checks replay policy.
     context.websocket_sent = true;
     run_bounded_http(
         async {
             connection
                 .stream
-                .send(Message::Text(request.as_str().into()))
+                .send(Message::Text(request_text.into()))
                 .await
                 .map_err(|_| HttpError::Other("WebSocket request send failed".into()))
         },
@@ -415,31 +633,94 @@ pub(super) async fn send(
     )))
 }
 
+struct WsRequestEnvelope<'a> {
+    fields: &'a serde_json::Map<String, Value>,
+    suffix_input: Option<&'a [Value]>,
+    previous_response_id: Option<&'a str>,
+    turn_state: Option<&'a str>,
+}
+
+impl serde::Serialize for WsRequestEnvelope<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+
+        struct TurnStateMeta<'a>(&'a str);
+        impl serde::Serialize for TurnStateMeta<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry(X_CODEX_TURN_STATE, self.0)?;
+                map.end()
+            }
+        }
+
+        let mut map = serializer.serialize_map(None)?;
+        for (key, value) in self.fields {
+            if key == "input"
+                && let Some(suffix) = self.suffix_input
+            {
+                map.serialize_entry("input", suffix)?;
+                continue;
+            }
+            if key == "previous_response_id" && self.previous_response_id.is_some() {
+                continue;
+            }
+            if key == "client_metadata" && self.turn_state.is_some() {
+                continue;
+            }
+            map.serialize_entry(key, value)?;
+        }
+        if let Some(previous_response_id) = self.previous_response_id {
+            map.serialize_entry("previous_response_id", previous_response_id)?;
+        }
+        if let Some(turn_state) = self.turn_state {
+            map.serialize_entry("client_metadata", &TurnStateMeta(turn_state))?;
+        }
+        map.end()
+    }
+}
+
 /// Adds per-message fields that are excluded from checkpoint comparison.
 fn serialize_request(
     context: &ResponsesRequestContext,
-    value: &mut Value,
-) -> Result<Zeroizing<String>, AttemptFailure> {
-    if context.config.profile == OpenAIResponsesProfile::ChatGptPrivate
-        && let Some(state) = context
+    fields: &serde_json::Map<String, Value>,
+    suffix_offset: Option<usize>,
+    previous_response_id: Option<&str>,
+) -> Result<Zeroizing<Vec<u8>>, AttemptFailure> {
+    let turn_state = if context.config.profile == OpenAIResponsesProfile::ChatGptPrivate {
+        context
             .turn_state
             .lock()
             .map_err(|_| protocol_failure("turn-state lock poisoned"))?
             .as_ref()
             .and_then(|state| state.to_str().ok())
-    {
-        value["client_metadata"] = json!({ X_CODEX_TURN_STATE: state });
-    }
-    let request = Zeroizing::new(
-        serde_json::to_string(value)
-            .map_err(|_| protocol_failure("could not serialize WebSocket request"))?,
-    );
-    if request.len() > context.config.limits.max_request_bytes {
-        return Err(protocol_failure(
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    let suffix_input = suffix_offset.and_then(|offset| {
+        fields
+            .get("input")
+            .and_then(Value::as_array)
+            .and_then(|input| input.get(offset..))
+    });
+    let envelope = WsRequestEnvelope {
+        fields,
+        suffix_input,
+        previous_response_id,
+        turn_state: turn_state.as_deref(),
+    };
+    let mut writer = BoundedZeroizingWriter {
+        buf: Zeroizing::new(Vec::new()),
+        limit: context.config.limits.max_request_bytes,
+        exceeded: false,
+    };
+    match serde_json::to_writer(&mut writer, &envelope) {
+        Ok(()) => Ok(writer.buf),
+        Err(_) if writer.exceeded => Err(protocol_failure(
             "Responses WebSocket request exceeds byte limit",
-        ));
+        )),
+        Err(_) => Err(protocol_failure("could not serialize WebSocket request")),
     }
-    Ok(request)
 }
 
 #[derive(PartialEq, Eq)]
