@@ -36,13 +36,12 @@ impl CompletionsProvider for Provider {
     }
 
     // Capture the loop's turn ID and transcript before wire serialization loses IDs.
-    fn apply_prompt_cache(
+    fn prompt_cache_plan(
         &self,
-        _: &mut serde_json::Map<String, Value>,
         request: &TurnRequest,
-    ) -> Result<(), LoopError> {
+    ) -> Result<agentkit_adapter_completions::CompletionsPromptCachePlan, LoopError> {
         self.turns.lock().unwrap().push(request.clone());
-        Ok(())
+        Ok(agentkit_adapter_completions::CompletionsPromptCachePlan::default())
     }
 }
 
