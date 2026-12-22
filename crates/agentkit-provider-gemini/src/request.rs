@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
 use std::sync::{Arc, Weak};
 
@@ -457,6 +457,8 @@ pub(crate) fn encode_request_bytes(
 }
 
 const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CACHED_ITEMS: usize = 8_192;
+const ENTRY_OVERHEAD_BYTES: usize = 128;
 
 #[derive(Clone)]
 struct CachedPlainItem {
@@ -466,6 +468,12 @@ struct CachedPlainItem {
     bytes: Arc<[u8]>,
 }
 
+impl CachedPlainItem {
+    fn cost(&self) -> usize {
+        ENTRY_OVERHEAD_BYTES.saturating_add(self.bytes.len())
+    }
+}
+
 #[derive(Clone)]
 struct CachedToolPart {
     resolved_name: Box<str>,
@@ -473,11 +481,19 @@ struct CachedToolPart {
     bytes: Arc<[u8]>,
 }
 
+impl CachedToolPart {
+    fn cost(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(self.resolved_name.len())
+            .saturating_add(self.bytes.len())
+    }
+}
+
 #[derive(Clone)]
 struct CachedToolItem {
     weak: Weak<Item>,
     parts: Vec<CachedToolPart>,
-    total_bytes: usize,
+    total_cost: usize,
 }
 
 #[derive(Clone)]
@@ -486,11 +502,23 @@ struct CachedTool {
     bytes: Arc<[u8]>,
 }
 
+impl CachedTool {
+    fn cost(&self) -> usize {
+        ENTRY_OVERHEAD_BYTES.saturating_add(self.bytes.len())
+    }
+}
+
 #[derive(Clone)]
 struct CachedToolset {
     weak: Weak<[Arc<ToolSpec>]>,
     /// Complete JSON object bytes: `{"functionDeclarations":[...]}`.
     bytes: Arc<[u8]>,
+}
+
+impl CachedToolset {
+    fn cost(&self) -> usize {
+        ENTRY_OVERHEAD_BYTES.saturating_add(self.bytes.len())
+    }
 }
 
 #[derive(Clone)]
@@ -507,30 +535,82 @@ impl CachedGeminiItem {
         }
     }
 
-    fn byte_len(&self) -> usize {
+    fn cost(&self) -> usize {
         match self {
-            Self::Plain(p) => p.bytes.len(),
-            Self::Tool(t) => t.total_bytes,
+            Self::Plain(p) => p.cost(),
+            Self::Tool(t) => t.total_cost,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum PositionSlot {
+    Cached(CachedGeminiItem),
+    /// Transcript-aligned placeholder for intentionally uncached positions
+    /// (e.g. system items under `cachedContent` or oversized items) so later
+    /// turns keep append-only prefix matching across gaps.
+    Skipped(Weak<Item>),
+}
+
+impl PositionSlot {
+    fn weak(&self) -> &Weak<Item> {
+        match self {
+            Self::Cached(c) => c.weak(),
+            Self::Skipped(w) => w,
         }
     }
 }
 
 /// Session-scoped bounded cache of pre-encoded Gemini UTF-8 JSON wire
 /// fragments keyed by live `Arc` identity (`Weak` + pointer equality).
-#[derive(Default)]
 pub(crate) struct WireFragmentCache {
-    items: Vec<CachedGeminiItem>,
+    max_bytes: usize,
+    max_items: usize,
+    positions: Vec<PositionSlot>,
     items_by_ptr: HashMap<usize, usize>,
     items_bytes: usize,
     tools: HashMap<usize, CachedTool>,
     tools_bytes: usize,
     toolset: Option<CachedToolset>,
+    #[cfg(test)]
+    index_rebuilds: usize,
+}
+
+impl Default for WireFragmentCache {
+    fn default() -> Self {
+        Self {
+            max_bytes: MAX_CACHE_BYTES,
+            max_items: MAX_CACHED_ITEMS,
+            positions: Vec::new(),
+            items_by_ptr: HashMap::new(),
+            items_bytes: 0,
+            tools: HashMap::new(),
+            tools_bytes: 0,
+            toolset: None,
+            #[cfg(test)]
+            index_rebuilds: 0,
+        }
+    }
 }
 
 impl WireFragmentCache {
     #[cfg(test)]
+    fn with_limits(max_bytes: usize, max_items: usize) -> Self {
+        Self {
+            max_bytes,
+            max_items,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
     fn cached_item_count(&self) -> usize {
         self.items_by_ptr.len()
+    }
+
+    #[cfg(test)]
+    fn cached_position_count(&self) -> usize {
+        self.positions.len()
     }
 }
 
@@ -634,23 +714,65 @@ fn write_entry<V: Serialize + ?Sized>(
     }
 }
 
-fn encode_parts_fragment<T: Serialize>(parts: &[T]) -> Result<Vec<u8>, BuildError> {
+fn charge_wire_budget(remaining: &mut usize, bytes: usize) -> Result<(), EncodeBytesError> {
+    match remaining.checked_sub(bytes) {
+        Some(next) => {
+            *remaining = next;
+            Ok(())
+        }
+        None => Err(EncodeBytesError::TooLarge),
+    }
+}
+
+fn encode_parts_fragment_bounded<T: Serialize>(
+    parts: &[T],
+    remaining_wire_budget: &mut usize,
+) -> Result<Vec<u8>, EncodeBytesError> {
     if parts.is_empty() {
         return Ok(Vec::new());
     }
-    let mut buf = Vec::new();
+    let mut writer = BoundedRequestWriter {
+        buf: Vec::new(),
+        limit: *remaining_wire_budget,
+        exceeded: false,
+    };
     for (i, part) in parts.iter().enumerate() {
         if i > 0 {
-            buf.push(b',');
+            write_raw(&mut writer, b",")?;
         }
-        serde_json::to_writer(&mut buf, part)?;
+        match serde_json::to_writer(&mut writer, part) {
+            Ok(()) => {}
+            Err(_) if writer.exceeded => return Err(EncodeBytesError::TooLarge),
+            Err(err) => return Err(EncodeBytesError::Build(BuildError::Serialize(err))),
+        }
     }
-    Ok(buf)
+    *remaining_wire_budget = remaining_wire_budget.saturating_sub(writer.buf.len());
+    Ok(writer.buf)
+}
+
+fn encode_single_bounded<T: Serialize>(
+    value: &T,
+    remaining_wire_budget: &mut usize,
+) -> Result<Vec<u8>, EncodeBytesError> {
+    let mut writer = BoundedRequestWriter {
+        buf: Vec::new(),
+        limit: *remaining_wire_budget,
+        exceeded: false,
+    };
+    match serde_json::to_writer(&mut writer, value) {
+        Ok(()) => {
+            *remaining_wire_budget = remaining_wire_budget.saturating_sub(writer.buf.len());
+            Ok(writer.buf)
+        }
+        Err(_) if writer.exceeded => Err(EncodeBytesError::TooLarge),
+        Err(err) => Err(EncodeBytesError::Build(BuildError::Serialize(err))),
+    }
 }
 
 /// Encodes the Gemini request directly to JSON bytes while reusing cached
 /// per-item part fragments and tool declarations across turns of the same
-/// session, enforcing `max_request_bytes` incrementally.
+/// session, enforcing `max_request_bytes` both while staging fragments and
+/// during final envelope emission.
 ///
 /// Output is byte-for-byte identical to [`encode_request_bytes`].
 pub(crate) fn encode_request_bytes_cached(
@@ -679,30 +801,31 @@ pub(crate) fn encode_request_bytes_cached(
         )));
     }
 
-    // Match unchanged append-only prefix directly in O(prefix_len) pointer
-    // comparisons; note Tool items still verify resolved (name, has_id) below.
-    let mut prefix_len = 0usize;
-    if active_cached_content.is_none() {
-        let max_prefix = cache.items.len().min(request.transcript.len());
-        while prefix_len < max_prefix
-            && weak_matches(
-                cache.items[prefix_len].weak(),
-                &request.transcript[prefix_len],
-            )
-        {
-            prefix_len += 1;
-        }
-    }
-    let mut append_only = active_cached_content.is_none() && prefix_len == cache.items.len();
+    // Track remaining wire budget during staging so oversized turns stop
+    // serializing immediately instead of staging unbounded copies.
+    // Account for minimum envelope `{"contents":[]}` (15 bytes).
+    let mut remaining_wire_budget = max_request_bytes;
+    charge_wire_budget(&mut remaining_wire_budget, 15)?;
 
-    let mut tail_entries: Vec<CachedGeminiItem> =
-        Vec::with_capacity(request.transcript.len().saturating_sub(prefix_len));
-    let mut tail_by_ptr: HashMap<usize, usize> = HashMap::new();
-    // Tracks surviving/new entries when `!append_only` so generational pruning
-    // drops compacted items cleanly on commit.
-    let mut rebuilt_items: Vec<CachedGeminiItem> = Vec::new();
-    let mut rebuilt_by_ptr: HashMap<usize, usize> = HashMap::new();
-    let mut rebuilt_bytes = 0usize;
+    // Match unchanged transcript-aligned prefix in O(prefix_len) pointer
+    // comparisons, preserving append-only matching across Skipped gaps (including
+    // system items under `cachedContent` and oversized items).
+    let mut prefix_len = 0usize;
+    let max_prefix = cache.positions.len().min(request.transcript.len());
+    while prefix_len < max_prefix
+        && weak_matches(
+            cache.positions[prefix_len].weak(),
+            &request.transcript[prefix_len],
+        )
+    {
+        prefix_len += 1;
+    }
+    let mut append_only = prefix_len == cache.positions.len();
+
+    // Per-transcript-index resolved entry (`None` for intentionally uncached
+    // system items under `cachedContent`).
+    let mut resolved_items: Vec<Option<CachedGeminiItem>> = vec![None; request.transcript.len()];
+    let mut newly_encoded_by_ptr: HashMap<usize, usize> = HashMap::new();
 
     type ResolvedToolCall<'a> = (&'a str, bool, Option<(usize, usize)>);
     let mut call_lookup: HashMap<&str, CallOrigin<'_>> =
@@ -720,22 +843,22 @@ pub(crate) fn encode_request_bytes_cached(
         tx_idx: usize,
         key: usize,
         item: &Arc<Item>,
-        tail_entries: &'a [CachedGeminiItem],
-        tail_by_ptr: &HashMap<usize, usize>,
+        resolved_items: &'a [Option<CachedGeminiItem>],
+        newly_encoded_by_ptr: &HashMap<usize, usize>,
     ) -> Option<&'a CachedPlainItem> {
         if tx_idx < prefix_len
-            && let CachedGeminiItem::Plain(p) = &cache.items[tx_idx]
+            && let PositionSlot::Cached(CachedGeminiItem::Plain(p)) = &cache.positions[tx_idx]
         {
             return Some(p);
         }
-        if let Some(&idx) = cache.items_by_ptr.get(&key)
-            && let CachedGeminiItem::Plain(p) = &cache.items[idx]
+        if let Some(&slot_idx) = cache.items_by_ptr.get(&key)
+            && let PositionSlot::Cached(CachedGeminiItem::Plain(p)) = &cache.positions[slot_idx]
             && weak_matches(&p.weak, item)
         {
             return Some(p);
         }
-        if let Some(&t_idx) = tail_by_ptr.get(&key)
-            && let CachedGeminiItem::Plain(p) = &tail_entries[t_idx]
+        if let Some(&prev_tx) = newly_encoded_by_ptr.get(&key)
+            && let Some(CachedGeminiItem::Plain(p)) = &resolved_items[prev_tx]
             && weak_matches(&p.weak, item)
         {
             return Some(p);
@@ -750,6 +873,14 @@ pub(crate) fn encode_request_bytes_cached(
                 if active_cached_content.is_some() {
                     extend_system_parts(&mut system_parts_check, item)
                         .map_err(EncodeBytesError::Build)?;
+                    // If a previously cached system item is now skipped under
+                    // `cachedContent`, rebuild positions so its cached payload
+                    // is dropped rather than retained unused.
+                    if tx_idx < prefix_len
+                        && matches!(cache.positions[tx_idx], PositionSlot::Cached(_))
+                    {
+                        append_only = false;
+                    }
                 } else {
                     let bytes = if let Some(hit) = find_plain(
                         cache,
@@ -757,41 +888,32 @@ pub(crate) fn encode_request_bytes_cached(
                         tx_idx,
                         key,
                         item,
-                        &tail_entries,
-                        &tail_by_ptr,
+                        &resolved_items,
+                        &newly_encoded_by_ptr,
                     ) {
-                        if !append_only
-                            && !rebuilt_by_ptr.contains_key(&key)
-                            && rebuilt_bytes.saturating_add(hit.bytes.len()) <= MAX_CACHE_BYTES
-                        {
-                            let idx = rebuilt_items.len();
-                            rebuilt_bytes = rebuilt_bytes.saturating_add(hit.bytes.len());
-                            rebuilt_items.push(CachedGeminiItem::Plain(hit.clone()));
-                            rebuilt_by_ptr.insert(key, idx);
+                        charge_wire_budget(&mut remaining_wire_budget, hit.bytes.len())?;
+                        let b = Arc::clone(&hit.bytes);
+                        if !append_only || tx_idx >= prefix_len {
+                            resolved_items[tx_idx] = Some(CachedGeminiItem::Plain(hit.clone()));
                         }
-                        Arc::clone(&hit.bytes)
+                        b
                     } else {
+                        if tx_idx < prefix_len
+                            && matches!(cache.positions[tx_idx], PositionSlot::Skipped(_))
+                        {
+                            append_only = false;
+                        }
                         let mut parts = Vec::new();
                         extend_system_parts(&mut parts, item).map_err(EncodeBytesError::Build)?;
                         let encoded =
-                            encode_parts_fragment(&parts).map_err(EncodeBytesError::Build)?;
+                            encode_parts_fragment_bounded(&parts, &mut remaining_wire_budget)?;
                         let entry = CachedPlainItem {
                             weak: Arc::downgrade(item),
                             bytes: Arc::from(encoded),
                         };
                         let out_bytes = Arc::clone(&entry.bytes);
-                        if append_only {
-                            let t_idx = tail_entries.len();
-                            tail_entries.push(CachedGeminiItem::Plain(entry));
-                            tail_by_ptr.insert(key, t_idx);
-                        } else if !rebuilt_by_ptr.contains_key(&key)
-                            && rebuilt_bytes.saturating_add(entry.bytes.len()) <= MAX_CACHE_BYTES
-                        {
-                            let idx = rebuilt_items.len();
-                            rebuilt_bytes = rebuilt_bytes.saturating_add(entry.bytes.len());
-                            rebuilt_items.push(CachedGeminiItem::Plain(entry));
-                            rebuilt_by_ptr.insert(key, idx);
-                        }
+                        resolved_items[tx_idx] = Some(CachedGeminiItem::Plain(entry));
+                        newly_encoded_by_ptr.entry(key).or_insert(tx_idx);
                         out_bytes
                     };
                     if !bytes.is_empty() {
@@ -807,47 +929,32 @@ pub(crate) fn encode_request_bytes_cached(
                     tx_idx,
                     key,
                     item,
-                    &tail_entries,
-                    &tail_by_ptr,
+                    &resolved_items,
+                    &newly_encoded_by_ptr,
                 ) {
-                    if !append_only
-                        && !rebuilt_by_ptr.contains_key(&key)
-                        && rebuilt_bytes.saturating_add(hit.bytes.len()) <= MAX_CACHE_BYTES
-                    {
-                        let idx = rebuilt_items.len();
-                        rebuilt_bytes = rebuilt_bytes.saturating_add(hit.bytes.len());
-                        rebuilt_items.push(CachedGeminiItem::Plain(hit.clone()));
-                        rebuilt_by_ptr.insert(key, idx);
+                    charge_wire_budget(&mut remaining_wire_budget, hit.bytes.len())?;
+                    let b = Arc::clone(&hit.bytes);
+                    if !append_only || tx_idx >= prefix_len {
+                        resolved_items[tx_idx] = Some(CachedGeminiItem::Plain(hit.clone()));
                     }
-                    Arc::clone(&hit.bytes)
+                    b
                 } else {
                     let encoded = if item.kind == ItemKind::User {
                         let parts =
                             build_user_parts(&item.parts).map_err(EncodeBytesError::Build)?;
-                        encode_parts_fragment(&parts).map_err(EncodeBytesError::Build)?
+                        encode_parts_fragment_bounded(&parts, &mut remaining_wire_budget)?
                     } else {
                         let part = build_notification_part(&item.parts)
                             .map_err(EncodeBytesError::Build)?;
-                        serde_json::to_vec(&part)
-                            .map_err(|e| EncodeBytesError::Build(BuildError::Serialize(e)))?
+                        encode_single_bounded(&part, &mut remaining_wire_budget)?
                     };
                     let entry = CachedPlainItem {
                         weak: Arc::downgrade(item),
                         bytes: Arc::from(encoded),
                     };
                     let out_bytes = Arc::clone(&entry.bytes);
-                    if append_only {
-                        let t_idx = tail_entries.len();
-                        tail_entries.push(CachedGeminiItem::Plain(entry));
-                        tail_by_ptr.insert(key, t_idx);
-                    } else if !rebuilt_by_ptr.contains_key(&key)
-                        && rebuilt_bytes.saturating_add(entry.bytes.len()) <= MAX_CACHE_BYTES
-                    {
-                        let idx = rebuilt_items.len();
-                        rebuilt_bytes = rebuilt_bytes.saturating_add(entry.bytes.len());
-                        rebuilt_items.push(CachedGeminiItem::Plain(entry));
-                        rebuilt_by_ptr.insert(key, idx);
-                    }
+                    resolved_items[tx_idx] = Some(CachedGeminiItem::Plain(entry));
+                    newly_encoded_by_ptr.entry(key).or_insert(tx_idx);
                     out_bytes
                 };
                 if !bytes.is_empty() {
@@ -894,39 +1001,26 @@ pub(crate) fn encode_request_bytes_cached(
                     tx_idx,
                     key,
                     item,
-                    &tail_entries,
-                    &tail_by_ptr,
+                    &resolved_items,
+                    &newly_encoded_by_ptr,
                 ) {
-                    if !append_only
-                        && !rebuilt_by_ptr.contains_key(&key)
-                        && rebuilt_bytes.saturating_add(hit.bytes.len()) <= MAX_CACHE_BYTES
-                    {
-                        let idx = rebuilt_items.len();
-                        rebuilt_bytes = rebuilt_bytes.saturating_add(hit.bytes.len());
-                        rebuilt_items.push(CachedGeminiItem::Plain(hit.clone()));
-                        rebuilt_by_ptr.insert(key, idx);
+                    charge_wire_budget(&mut remaining_wire_budget, hit.bytes.len())?;
+                    let b = Arc::clone(&hit.bytes);
+                    if !append_only || tx_idx >= prefix_len {
+                        resolved_items[tx_idx] = Some(CachedGeminiItem::Plain(hit.clone()));
                     }
-                    Arc::clone(&hit.bytes)
+                    b
                 } else {
                     let parts = build_model_parts(&item.parts).map_err(EncodeBytesError::Build)?;
-                    let encoded = encode_parts_fragment(&parts).map_err(EncodeBytesError::Build)?;
+                    let encoded =
+                        encode_parts_fragment_bounded(&parts, &mut remaining_wire_budget)?;
                     let entry = CachedPlainItem {
                         weak: Arc::downgrade(item),
                         bytes: Arc::from(encoded),
                     };
                     let out_bytes = Arc::clone(&entry.bytes);
-                    if append_only {
-                        let t_idx = tail_entries.len();
-                        tail_entries.push(CachedGeminiItem::Plain(entry));
-                        tail_by_ptr.insert(key, t_idx);
-                    } else if !rebuilt_by_ptr.contains_key(&key)
-                        && rebuilt_bytes.saturating_add(entry.bytes.len()) <= MAX_CACHE_BYTES
-                    {
-                        let idx = rebuilt_items.len();
-                        rebuilt_bytes = rebuilt_bytes.saturating_add(entry.bytes.len());
-                        rebuilt_items.push(CachedGeminiItem::Plain(entry));
-                        rebuilt_by_ptr.insert(key, idx);
-                    }
+                    resolved_items[tx_idx] = Some(CachedGeminiItem::Plain(entry));
+                    newly_encoded_by_ptr.entry(key).or_insert(tx_idx);
                     out_bytes
                 };
                 if !bytes.is_empty() {
@@ -986,17 +1080,19 @@ pub(crate) fn encode_request_bytes_cached(
                 };
 
                 let cached_hit: Option<&CachedToolItem> = if tx_idx < prefix_len
-                    && let CachedGeminiItem::Tool(t) = &cache.items[tx_idx]
+                    && let PositionSlot::Cached(CachedGeminiItem::Tool(t)) =
+                        &cache.positions[tx_idx]
                     && matches_resolved(t)
                 {
                     Some(t)
-                } else if let Some(&idx) = cache.items_by_ptr.get(&key)
-                    && let CachedGeminiItem::Tool(t) = &cache.items[idx]
+                } else if let Some(&slot_idx) = cache.items_by_ptr.get(&key)
+                    && let PositionSlot::Cached(CachedGeminiItem::Tool(t)) =
+                        &cache.positions[slot_idx]
                     && matches_resolved(t)
                 {
                     Some(t)
-                } else if let Some(&t_idx) = tail_by_ptr.get(&key)
-                    && let CachedGeminiItem::Tool(t) = &tail_entries[t_idx]
+                } else if let Some(&prev_tx) = newly_encoded_by_ptr.get(&key)
+                    && let Some(CachedGeminiItem::Tool(t)) = &resolved_items[prev_tx]
                     && matches_resolved(t)
                 {
                     Some(t)
@@ -1006,6 +1102,7 @@ pub(crate) fn encode_request_bytes_cached(
 
                 if let Some(hit) = cached_hit {
                     for (part, &(_, _, order)) in hit.parts.iter().zip(&resolved) {
+                        charge_wire_budget(&mut remaining_wire_budget, part.bytes.len())?;
                         content_bytes_est = content_bytes_est.saturating_add(part.bytes.len() + 1);
                         append_cached_single(
                             &mut contents,
@@ -1016,32 +1113,17 @@ pub(crate) fn encode_request_bytes_cached(
                             },
                         );
                     }
-                    if !append_only
-                        && !rebuilt_by_ptr.contains_key(&key)
-                        && rebuilt_bytes.saturating_add(hit.total_bytes) <= MAX_CACHE_BYTES
-                    {
-                        let idx = rebuilt_items.len();
-                        rebuilt_bytes = rebuilt_bytes.saturating_add(hit.total_bytes);
-                        rebuilt_items.push(CachedGeminiItem::Tool(hit.clone()));
-                        rebuilt_by_ptr.insert(key, idx);
+                    if !append_only || tx_idx >= prefix_len {
+                        resolved_items[tx_idx] = Some(CachedGeminiItem::Tool(hit.clone()));
                     }
                 } else {
-                    // If a prefix tool item's resolved call origin changed,
-                    // fall back from append-only so the old entry is replaced.
-                    if tx_idx < prefix_len && append_only {
+                    if tx_idx < prefix_len
+                        && matches!(cache.positions[tx_idx], PositionSlot::Cached(_))
+                    {
                         append_only = false;
-                        for prev in &cache.items[..tx_idx] {
-                            let prev_key = prev.weak().as_ptr() as usize;
-                            rebuilt_by_ptr.entry(prev_key).or_insert_with(|| {
-                                let idx = rebuilt_items.len();
-                                rebuilt_bytes = rebuilt_bytes.saturating_add(prev.byte_len());
-                                rebuilt_items.push(prev.clone());
-                                idx
-                            });
-                        }
                     }
                     let mut cached_parts = Vec::with_capacity(item.parts.len());
-                    let mut total_bytes = 0usize;
+                    let mut total_cost = ENTRY_OVERHEAD_BYTES;
                     for (part, &(name, has_id, order)) in item.parts.iter().zip(&resolved) {
                         let Part::ToolResult(result) = part else {
                             unreachable!("validated above");
@@ -1057,11 +1139,10 @@ pub(crate) fn encode_request_bytes_cached(
                                 parts: multimodal_parts,
                             },
                         };
-                        let bytes: Arc<[u8]> = Arc::from(
-                            serde_json::to_vec(&wire_part)
-                                .map_err(|e| EncodeBytesError::Build(BuildError::Serialize(e)))?,
-                        );
-                        total_bytes = total_bytes.saturating_add(bytes.len());
+                        let bytes: Arc<[u8]> = Arc::from(encode_single_bounded(
+                            &wire_part,
+                            &mut remaining_wire_budget,
+                        )?);
                         content_bytes_est = content_bytes_est.saturating_add(bytes.len() + 1);
                         append_cached_single(
                             &mut contents,
@@ -1071,46 +1152,118 @@ pub(crate) fn encode_request_bytes_cached(
                                 tool_order: order,
                             },
                         );
-                        cached_parts.push(CachedToolPart {
+                        let cached_part = CachedToolPart {
                             resolved_name: name.into(),
                             resolved_has_id: has_id,
                             bytes,
-                        });
+                        };
+                        total_cost = total_cost.saturating_add(cached_part.cost());
+                        cached_parts.push(cached_part);
                     }
                     let entry = CachedToolItem {
                         weak: Arc::downgrade(item),
                         parts: cached_parts,
-                        total_bytes,
+                        total_cost,
                     };
-                    if append_only {
-                        let t_idx = tail_entries.len();
-                        tail_entries.push(CachedGeminiItem::Tool(entry));
-                        tail_by_ptr.insert(key, t_idx);
-                    } else if !rebuilt_by_ptr.contains_key(&key)
-                        && rebuilt_bytes.saturating_add(entry.total_bytes) <= MAX_CACHE_BYTES
-                    {
-                        let idx = rebuilt_items.len();
-                        rebuilt_bytes = rebuilt_bytes.saturating_add(entry.total_bytes);
-                        rebuilt_items.push(CachedGeminiItem::Tool(entry));
-                        rebuilt_by_ptr.insert(key, idx);
-                    }
+                    resolved_items[tx_idx] = Some(CachedGeminiItem::Tool(entry));
+                    newly_encoded_by_ptr.entry(key).or_insert(tx_idx);
                 }
             }
         }
     }
 
-    let next_bytes = if append_only {
-        cache
-            .items_bytes
-            .saturating_add(
-                tail_entries
-                    .iter()
-                    .map(CachedGeminiItem::byte_len)
-                    .sum::<usize>(),
-            )
-            .min(MAX_CACHE_BYTES)
+    // Compute exact deduplicated item admission plan BEFORE tool budgeting.
+    let (admitted_positions, admitted_by_ptr, admitted_items_bytes) = if append_only {
+        let mut extra_slots: Vec<(Option<usize>, PositionSlot)> = Vec::new();
+        let mut bytes = cache.items_bytes;
+        let mut count = cache.positions.len();
+        let mut seen_new: HashSet<usize> = HashSet::new();
+
+        for (tx_idx, item) in request.transcript.iter().enumerate().skip(prefix_len) {
+            if count >= cache.max_items {
+                break;
+            }
+            let key = Arc::as_ptr(item) as usize;
+            let (insert_key, slot) = if let Some(entry) = resolved_items[tx_idx].clone() {
+                let already_indexed =
+                    cache.items_by_ptr.contains_key(&key) || seen_new.contains(&key);
+                let cost = if already_indexed {
+                    ENTRY_OVERHEAD_BYTES
+                } else {
+                    entry.cost()
+                };
+                if bytes.saturating_add(cost) <= cache.max_bytes {
+                    bytes = bytes.saturating_add(cost);
+                    if !already_indexed {
+                        seen_new.insert(key);
+                        (Some(key), PositionSlot::Cached(entry))
+                    } else {
+                        (None, PositionSlot::Cached(entry))
+                    }
+                } else if bytes.saturating_add(ENTRY_OVERHEAD_BYTES) <= cache.max_bytes {
+                    bytes = bytes.saturating_add(ENTRY_OVERHEAD_BYTES);
+                    (None, PositionSlot::Skipped(Arc::downgrade(item)))
+                } else {
+                    break;
+                }
+            } else if bytes.saturating_add(ENTRY_OVERHEAD_BYTES) <= cache.max_bytes {
+                bytes = bytes.saturating_add(ENTRY_OVERHEAD_BYTES);
+                (None, PositionSlot::Skipped(Arc::downgrade(item)))
+            } else {
+                break;
+            };
+            count += 1;
+            extra_slots.push((insert_key, slot));
+        }
+        (Some(extra_slots), None, bytes)
     } else {
-        rebuilt_bytes
+        let mut next_positions = Vec::new();
+        let mut next_by_ptr = HashMap::new();
+        let mut bytes = 0usize;
+
+        for (tx_idx, item) in request.transcript.iter().enumerate() {
+            if next_positions.len() >= cache.max_items {
+                break;
+            }
+            let key = Arc::as_ptr(item) as usize;
+            let candidate = resolved_items[tx_idx].clone().or_else(|| {
+                if tx_idx < prefix_len
+                    && let PositionSlot::Cached(c) = &cache.positions[tx_idx]
+                {
+                    Some(c.clone())
+                } else {
+                    None
+                }
+            });
+
+            if let Some(entry) = candidate {
+                let already_indexed = next_by_ptr.contains_key(&key);
+                let cost = if already_indexed {
+                    ENTRY_OVERHEAD_BYTES
+                } else {
+                    entry.cost()
+                };
+                if bytes.saturating_add(cost) <= cache.max_bytes {
+                    let slot_idx = next_positions.len();
+                    bytes = bytes.saturating_add(cost);
+                    next_positions.push(PositionSlot::Cached(entry));
+                    if !already_indexed {
+                        next_by_ptr.insert(key, slot_idx);
+                    }
+                } else if bytes.saturating_add(ENTRY_OVERHEAD_BYTES) <= cache.max_bytes {
+                    bytes = bytes.saturating_add(ENTRY_OVERHEAD_BYTES);
+                    next_positions.push(PositionSlot::Skipped(Arc::downgrade(item)));
+                } else {
+                    break;
+                }
+            } else if bytes.saturating_add(ENTRY_OVERHEAD_BYTES) <= cache.max_bytes {
+                bytes = bytes.saturating_add(ENTRY_OVERHEAD_BYTES);
+                next_positions.push(PositionSlot::Skipped(Arc::downgrade(item)));
+            } else {
+                break;
+            }
+        }
+        (None, Some((next_positions, next_by_ptr)), bytes)
     };
 
     // Validate explicit cachedContent or resolve/encode tools.
@@ -1197,43 +1350,51 @@ pub(crate) fn encode_request_bytes_cached(
                 .as_ref()
                 .filter(|ts| weak_matches(&ts.weak, &request.available_tools))
             {
+                charge_wire_budget(&mut remaining_wire_budget, ts.bytes.len())?;
                 toolset_hit = true;
                 fn_decls_bytes = Some(RawBytes::Shared(Arc::clone(&ts.bytes)));
             } else {
+                // Account for `{"functionDeclarations":[]}` wrapper (26 bytes) up front.
+                charge_wire_budget(&mut remaining_wire_budget, 26)?;
                 let mut decl_slices: Vec<Arc<[u8]>> =
                     Vec::with_capacity(request.available_tools.len());
-                let mut total_len = 26usize; // `{"functionDeclarations":[]}`
-                for spec in request.available_tools.iter() {
+                let mut total_len = 26usize;
+                for (i, spec) in request.available_tools.iter().enumerate() {
+                    if i > 0 {
+                        charge_wire_budget(&mut remaining_wire_budget, 1)?;
+                        total_len = total_len.saturating_add(1);
+                    }
                     let key = Arc::as_ptr(spec) as usize;
                     let entry = if let Some(hit) = cache
                         .tools
                         .get(&key)
                         .filter(|t| weak_matches(&t.weak, spec))
                     {
+                        charge_wire_budget(&mut remaining_wire_budget, hit.bytes.len())?;
                         hit.clone()
                     } else if let Some(hit) =
                         next_tools.get(&key).filter(|t| weak_matches(&t.weak, spec))
                     {
+                        charge_wire_budget(&mut remaining_wire_budget, hit.bytes.len())?;
                         hit.clone()
                     } else {
                         let decl = FunctionDeclaration::from_spec(spec);
-                        let bytes = serde_json::to_vec(&decl)
-                            .map_err(|e| EncodeBytesError::Build(BuildError::Serialize(e)))?;
+                        let bytes = encode_single_bounded(&decl, &mut remaining_wire_budget)?;
                         CachedTool {
                             weak: Arc::downgrade(spec),
                             bytes: Arc::from(bytes),
                         }
                     };
                     if !next_tools.contains_key(&key)
-                        && next_bytes
+                        && admitted_items_bytes
                             .saturating_add(next_tools_bytes)
-                            .saturating_add(entry.bytes.len())
-                            <= MAX_CACHE_BYTES
+                            .saturating_add(entry.cost())
+                            <= cache.max_bytes
                     {
-                        next_tools_bytes = next_tools_bytes.saturating_add(entry.bytes.len());
+                        next_tools_bytes = next_tools_bytes.saturating_add(entry.cost());
                         next_tools.insert(key, entry.clone());
                     }
-                    total_len = total_len.saturating_add(entry.bytes.len() + 1);
+                    total_len = total_len.saturating_add(entry.bytes.len());
                     decl_slices.push(entry.bytes);
                 }
 
@@ -1247,10 +1408,11 @@ pub(crate) fn encode_request_bytes_cached(
                 }
                 obj.extend_from_slice(b"]}");
 
-                if next_bytes
+                let ts_cost = ENTRY_OVERHEAD_BYTES.saturating_add(obj.len());
+                if admitted_items_bytes
                     .saturating_add(next_tools_bytes)
-                    .saturating_add(obj.len())
-                    <= MAX_CACHE_BYTES
+                    .saturating_add(ts_cost)
+                    <= cache.max_bytes
                 {
                     let shared: Arc<[u8]> = Arc::from(obj);
                     next_toolset = Some(CachedToolset {
@@ -1294,7 +1456,7 @@ pub(crate) fn encode_request_bytes_cached(
         .saturating_add(contents.len().saturating_mul(32))
         .saturating_add(512)
         .min(max_request_bytes)
-        .min(16 * 1024 * 1024);
+        .min(MAX_CACHE_BYTES);
 
     let mut writer = BoundedRequestWriter {
         buf: Vec::with_capacity(initial_cap),
@@ -1377,23 +1539,23 @@ pub(crate) fn encode_request_bytes_cached(
     write_raw(&mut writer, b"}")?;
 
     // Commit generational cache state only after encoding succeeds.
-    if append_only {
-        for entry in tail_entries {
-            let key = entry.weak().as_ptr() as usize;
-            let len = entry.byte_len();
-            if !cache.items_by_ptr.contains_key(&key)
-                && cache.items_bytes.saturating_add(len) <= MAX_CACHE_BYTES
-            {
-                let idx = cache.items.len();
-                cache.items_bytes = cache.items_bytes.saturating_add(len);
-                cache.items.push(entry);
-                cache.items_by_ptr.insert(key, idx);
+    if let Some(extra_slots) = admitted_positions {
+        for (insert_key, slot) in extra_slots {
+            let slot_idx = cache.positions.len();
+            cache.positions.push(slot);
+            if let Some(key) = insert_key {
+                cache.items_by_ptr.insert(key, slot_idx);
             }
         }
-    } else {
-        cache.items = rebuilt_items;
-        cache.items_by_ptr = rebuilt_by_ptr;
-        cache.items_bytes = rebuilt_bytes;
+        cache.items_bytes = admitted_items_bytes;
+    } else if let Some((next_positions, next_by_ptr)) = admitted_by_ptr {
+        cache.positions = next_positions;
+        cache.items_by_ptr = next_by_ptr;
+        cache.items_bytes = admitted_items_bytes;
+        #[cfg(test)]
+        {
+            cache.index_rebuilds += 1;
+        }
     }
 
     if !has_fn_tools {
@@ -1405,16 +1567,16 @@ pub(crate) fn encode_request_bytes_cached(
         cache.tools_bytes = next_tools_bytes;
         cache.toolset = next_toolset;
     } else {
-        let toolset_len = cache.toolset.as_ref().map_or(0, |t| t.bytes.len());
+        let toolset_cost = cache.toolset.as_ref().map_or(0, CachedToolset::cost);
         if cache
             .items_bytes
             .saturating_add(cache.tools_bytes)
-            .saturating_add(toolset_len)
-            > MAX_CACHE_BYTES
+            .saturating_add(toolset_cost)
+            > cache.max_bytes
         {
             cache.tools.clear();
             cache.tools_bytes = 0;
-            if cache.items_bytes.saturating_add(toolset_len) > MAX_CACHE_BYTES {
+            if cache.items_bytes.saturating_add(toolset_cost) > cache.max_bytes {
                 cache.toolset = None;
             }
         }
@@ -2458,5 +2620,120 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(cache.cached_item_count(), 5);
+    }
+
+    #[test]
+    fn cached_encoder_stops_staging_on_too_large_and_keeps_append_only_under_cached_content() {
+        let cfg = GeminiConfig::new("k", "gemini-2.5-flash").unwrap();
+        let mut cache = WireFragmentCache::default();
+
+        // First item exceeds max_request_bytes; second item has an unsupported part
+        // (would return Build(UnsupportedPart) if staging didn't stop immediately).
+        let oversize_req = TurnRequest {
+            session_id: SessionId::new("s"),
+            turn_id: TurnId::new("t1"),
+            transcript: vec![
+                Arc::new(Item::text(ItemKind::User, "x".repeat(2048))),
+                Arc::new(Item::new(
+                    ItemKind::User,
+                    vec![Part::ToolCall(ToolCallPart::new("c1", "noop", json!({})))],
+                )),
+            ],
+            available_tools: Arc::from([]),
+            cache: None,
+            metadata: MetadataMap::new(),
+        };
+        assert!(matches!(
+            encode_request_bytes_cached(&cfg, &oversize_req, 512, &mut cache),
+            Err(EncodeBytesError::TooLarge)
+        ));
+        assert_eq!(cache.cached_item_count(), 0);
+
+        // Under active cachedContent, system items are Skipped placeholders while
+        // the user/model suffix stays append-only with zero index rebuilds.
+        let cc_cfg = cfg
+            .with_cached_content("cachedContents/abc")
+            .with_cached_system_instructions(vec!["System instruction"]);
+        let mut cc_cache = WireFragmentCache::default();
+        let mut tx = vec![
+            Arc::new(Item::text(ItemKind::System, "System instruction")),
+            Arc::new(Item::text(ItemKind::User, "turn 1")),
+        ];
+        let req1 = TurnRequest {
+            session_id: SessionId::new("s"),
+            turn_id: TurnId::new("t1"),
+            transcript: tx.clone(),
+            available_tools: Arc::from([]),
+            cache: None,
+            metadata: MetadataMap::new(),
+        };
+        assert_eq!(
+            encode_request_bytes_cached(
+                &cc_cfg,
+                &req1,
+                cc_cfg.limits.max_request_bytes,
+                &mut cc_cache
+            )
+            .ok()
+            .unwrap(),
+            encode_request_bytes(&cc_cfg, &req1, cc_cfg.limits.max_request_bytes)
+                .ok()
+                .unwrap()
+        );
+        assert_eq!(cc_cache.cached_item_count(), 1);
+        assert_eq!(cc_cache.cached_position_count(), 2);
+
+        tx.push(Arc::new(Item::text(ItemKind::User, "turn 2")));
+        let req2 = TurnRequest {
+            session_id: SessionId::new("s"),
+            turn_id: TurnId::new("t2"),
+            transcript: tx,
+            available_tools: Arc::from([]),
+            cache: None,
+            metadata: MetadataMap::new(),
+        };
+        assert_eq!(
+            encode_request_bytes_cached(
+                &cc_cfg,
+                &req2,
+                cc_cfg.limits.max_request_bytes,
+                &mut cc_cache
+            )
+            .ok()
+            .unwrap(),
+            encode_request_bytes(&cc_cfg, &req2, cc_cfg.limits.max_request_bytes)
+                .ok()
+                .unwrap()
+        );
+        assert_eq!(cc_cache.cached_item_count(), 2);
+        assert_eq!(cc_cache.index_rebuilds, 0);
+
+        // Tool admission budgets against actually retained items (not rejected oversized ones).
+        let tools: Arc<[Arc<ToolSpec>]> = Arc::from([Arc::new(ToolSpec::new(
+            agentkit_tools_core::ToolName::new("lookup"),
+            "Lookup",
+            json!({"type": "object"}),
+        ))]);
+        let budget_req = TurnRequest {
+            session_id: SessionId::new("s"),
+            turn_id: TurnId::new("t3"),
+            transcript: vec![
+                Arc::new(Item::text(ItemKind::User, "a".repeat(1200))),
+                Arc::new(Item::text(ItemKind::User, "b".repeat(800))),
+            ],
+            available_tools: tools,
+            cache: None,
+            metadata: MetadataMap::new(),
+        };
+        let mut budget_cache = WireFragmentCache::with_limits(2100, 32);
+        encode_request_bytes_cached(
+            &GeminiConfig::new("k", "gemini-2.5-flash").unwrap(),
+            &budget_req,
+            1024 * 1024,
+            &mut budget_cache,
+        )
+        .ok()
+        .unwrap();
+        assert!(budget_cache.toolset.is_some());
     }
 }

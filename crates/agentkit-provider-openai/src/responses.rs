@@ -1,7 +1,7 @@
 //! Transport-neutral OpenAI Responses API adapter.
 
 use std::any::Any;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::io::Write as _;
@@ -1231,6 +1231,8 @@ fn encode_request_bound_bytes(
 }
 
 const MAX_WIRE_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_WIRE_CACHED_ITEMS: usize = 8_192;
+const WIRE_ENTRY_OVERHEAD_BYTES: usize = 128;
 
 fn map_preserves_insertion_order() -> bool {
     static PRESERVES: OnceLock<bool> = OnceLock::new();
@@ -1276,10 +1278,40 @@ struct CachedResponsesItem {
     emitted_items: usize,
 }
 
+impl CachedResponsesItem {
+    fn cost(&self) -> usize {
+        WIRE_ENTRY_OVERHEAD_BYTES.saturating_add(self.bytes.len())
+    }
+}
+
+#[derive(Clone)]
+enum ResponsesPositionSlot {
+    Cached(CachedResponsesItem),
+    /// Transcript-aligned placeholder for intentionally uncached positions
+    /// (sensitive continuation items, oversized items) so later turns keep
+    /// append-only prefix matching without rebuilding `items_by_ptr`.
+    Skipped(Weak<Item>),
+}
+
+impl ResponsesPositionSlot {
+    fn weak(&self) -> &Weak<Item> {
+        match self {
+            Self::Cached(c) => &c.weak,
+            Self::Skipped(w) => w,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct CachedResponsesTool {
     weak: Weak<dyn Any + Send + Sync>,
     bytes: Arc<[u8]>,
+}
+
+impl CachedResponsesTool {
+    fn cost(&self) -> usize {
+        WIRE_ENTRY_OVERHEAD_BYTES.saturating_add(self.bytes.len())
+    }
 }
 
 struct CachedResponsesToolset {
@@ -1288,28 +1320,56 @@ struct CachedResponsesToolset {
     bytes: Arc<[u8]>,
 }
 
+impl CachedResponsesToolset {
+    fn cost(&self) -> usize {
+        WIRE_ENTRY_OVERHEAD_BYTES.saturating_add(self.bytes.len())
+    }
+}
+
 /// Session-scoped bounded cache of pre-encoded non-sensitive Responses wire
 /// fragments keyed by live `Arc` identity (`Weak` + pointer equality).
 ///
-/// Items carrying continuation metadata, encrypted reasoning, or persisted
-/// generated-image metadata are NEVER cached here and are always encoded fresh
-/// into `BoundedZeroizingWriter` with immediate zeroization of temporary DOM
-/// values.
-#[derive(Default)]
+/// Items carrying continuation metadata, encrypted reasoning (including nested
+/// inside composite `ToolOutput::Parts`), persisted generated-image metadata,
+/// or literal `encrypted_content` values are NEVER cached here and are always
+/// encoded fresh into zeroizing buffers with immediate zeroization of temporary
+/// DOM values.
 struct ResponsesWireCache {
+    max_bytes: usize,
+    max_items: usize,
     scope: Option<ResponsesWireCacheScope>,
-    items: Vec<CachedResponsesItem>,
+    positions: Vec<ResponsesPositionSlot>,
     items_by_ptr: HashMap<usize, usize>,
     items_bytes: usize,
     tools: HashMap<usize, CachedResponsesTool>,
     tools_bytes: usize,
     toolset: Option<CachedResponsesToolset>,
+    #[cfg(test)]
+    index_rebuilds: usize,
+}
+
+impl Default for ResponsesWireCache {
+    fn default() -> Self {
+        Self {
+            max_bytes: MAX_WIRE_CACHE_BYTES,
+            max_items: MAX_WIRE_CACHED_ITEMS,
+            scope: None,
+            positions: Vec::new(),
+            items_by_ptr: HashMap::new(),
+            items_bytes: 0,
+            tools: HashMap::new(),
+            tools_bytes: 0,
+            toolset: None,
+            #[cfg(test)]
+            index_rebuilds: 0,
+        }
+    }
 }
 
 impl ResponsesWireCache {
     fn clear(&mut self) {
         self.scope = None;
-        self.items.clear();
+        self.positions.clear();
         self.items_by_ptr.clear();
         self.items_bytes = 0;
         self.tools.clear();
@@ -1318,8 +1378,22 @@ impl ResponsesWireCache {
     }
 
     #[cfg(test)]
+    fn with_limits(max_bytes: usize, max_items: usize) -> Self {
+        Self {
+            max_bytes,
+            max_items,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
     fn cached_item_count(&self) -> usize {
         self.items_by_ptr.len()
+    }
+
+    #[cfg(test)]
+    fn cached_position_count(&self) -> usize {
+        self.positions.len()
     }
 }
 
@@ -1335,19 +1409,71 @@ fn weak_any_matches<T: Any + Send + Sync + 'static>(
         && weak.strong_count() > 0
 }
 
-/// Returns `true` only when encoding `item` cannot emit encrypted reasoning or
-/// session/authentication-bound continuation state.
-fn item_is_cacheable(item: &Item) -> bool {
-    !item.parts.iter().any(|part| match part {
-        Part::Reasoning(reasoning) => !reasoning.metadata.is_empty(),
-        Part::ToolCall(call) => call.metadata.contains_key(CONTINUATION_METADATA),
-        Part::Media(media) => {
-            item.kind == ItemKind::Assistant
-                || media.metadata.contains_key(CONTINUATION_METADATA)
-                || media.metadata.contains_key(GENERATED_IMAGE_METADATA)
-        }
+fn value_contains_sensitive_key(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.iter().any(|(k, v)| {
+            k == "encrypted_content"
+                || k == CONTINUATION_METADATA
+                || k == GENERATED_IMAGE_METADATA
+                || value_contains_sensitive_key(v)
+        }),
+        Value::Array(items) => items.iter().any(value_contains_sensitive_key),
         _ => false,
-    })
+    }
+}
+
+fn part_is_cacheable(item_kind: ItemKind, part: &Part) -> bool {
+    match part {
+        Part::Reasoning(reasoning) => reasoning.metadata.is_empty(),
+        Part::ToolCall(call) => {
+            !call.metadata.contains_key(CONTINUATION_METADATA)
+                && !value_contains_sensitive_key(&call.input)
+        }
+        Part::Media(media) => {
+            item_kind != ItemKind::Assistant
+                && !media.metadata.contains_key(CONTINUATION_METADATA)
+                && !media.metadata.contains_key(GENERATED_IMAGE_METADATA)
+        }
+        Part::Structured(structured) => !value_contains_sensitive_key(&structured.value),
+        Part::ToolResult(result) => {
+            if result.metadata.contains_key(CONTINUATION_METADATA) {
+                return false;
+            }
+            match &result.output {
+                ToolOutput::Parts(parts) => parts
+                    .iter()
+                    .all(|nested| part_is_cacheable(ItemKind::Tool, nested)),
+                ToolOutput::Structured(value) => !value_contains_sensitive_key(value),
+                ToolOutput::Text(_) | ToolOutput::Files(_) => true,
+            }
+        }
+        Part::Custom(custom) => custom
+            .value
+            .as_ref()
+            .is_none_or(|v| !value_contains_sensitive_key(v)),
+        Part::Text(_) | Part::File(_) => true,
+    }
+}
+
+/// Returns `true` only when encoding `item` cannot emit encrypted reasoning,
+/// nested continuation state, or session/authentication-bound continuation metadata.
+fn item_is_cacheable(item: &Item) -> bool {
+    item.parts
+        .iter()
+        .all(|part| part_is_cacheable(item.kind, part))
+}
+
+fn zeroize_all_strings(value: &mut Value) {
+    match value {
+        Value::String(s) => s.zeroize(),
+        Value::Array(items) => items.iter_mut().for_each(zeroize_all_strings),
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                zeroize_all_strings(v);
+            }
+        }
+        _ => {}
+    }
 }
 
 struct ZeroizingValues(Vec<Value>);
@@ -1355,7 +1481,7 @@ struct ZeroizingValues(Vec<Value>);
 impl Drop for ZeroizingValues {
     fn drop(&mut self) {
         for value in &mut self.0 {
-            zeroize_encrypted_content(value);
+            zeroize_all_strings(value);
         }
     }
 }
@@ -1363,6 +1489,7 @@ impl Drop for ZeroizingValues {
 enum RawToolBytes {
     Shared(Arc<[u8]>),
     Owned(Vec<u8>),
+    Zeroizing(Zeroizing<Vec<u8>>),
 }
 
 impl RawToolBytes {
@@ -1370,7 +1497,48 @@ impl RawToolBytes {
         match self {
             Self::Shared(b) => b,
             Self::Owned(b) => b,
+            Self::Zeroizing(b) => b.as_slice(),
         }
+    }
+}
+
+struct BoundedPlainWriter {
+    buf: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl std::io::Write for BoundedPlainWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "byte limit exceeded",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn charge_responses_wire_budget(
+    remaining: &mut usize,
+    bytes: usize,
+    max_req: usize,
+) -> Result<(), OpenAIResponsesError> {
+    match remaining.checked_sub(bytes) {
+        Some(next) => {
+            *remaining = next;
+            Ok(())
+        }
+        None => Err(invalid_request(format!(
+            "Responses serialized request exceeds {max_req} bytes"
+        ))),
     }
 }
 
@@ -1501,49 +1669,64 @@ fn encode_request_bound_bytes_cached(
         }
     }
 
+    let max_req = config.limits.max_request_bytes;
+    let mut remaining_wire_budget = max_req;
+
     enum InputFragment {
-        Prefix(usize),
-        Tail(usize),
-        Fresh(ZeroizingValues),
+        CachedSlot(usize),
+        FreshCached(usize),
+        FreshSensitive(Zeroizing<Vec<u8>>),
     }
 
+    // Match unchanged transcript-aligned prefix across both Cached and Skipped
+    // slots (so continuation-bearing or oversized items do not force index
+    // rebuilds on subsequent append-only turns).
     let mut prefix_len = 0usize;
-    let max_prefix = cache.items.len().min(request.transcript.len());
+    let max_prefix = cache.positions.len().min(request.transcript.len());
     while prefix_len < max_prefix
-        && item_is_cacheable(&request.transcript[prefix_len])
         && weak_item_matches(
-            &cache.items[prefix_len].weak,
+            cache.positions[prefix_len].weak(),
             &request.transcript[prefix_len],
         )
     {
         prefix_len += 1;
     }
+    let append_only = prefix_len == cache.positions.len();
 
-    let mut append_only = prefix_len == cache.items.len();
-    let mut tail_entries: Vec<CachedResponsesItem> =
-        Vec::with_capacity(request.transcript.len().saturating_sub(prefix_len));
-    let mut tail_by_ptr: HashMap<usize, usize> = HashMap::new();
+    let mut fresh_cached: Vec<Option<CachedResponsesItem>> = vec![None; request.transcript.len()];
+    let mut fresh_by_ptr: HashMap<usize, usize> = HashMap::new();
+    let mut resolved_slot: Vec<Option<usize>> = vec![None; request.transcript.len()];
     let mut input_fragments: Vec<InputFragment> = Vec::with_capacity(request.transcript.len());
     let mut total_input_items = 0usize;
     let mut input_bytes_est = 0usize;
     let mut session_id_owned: Option<String> = None;
 
-    for (idx, entry) in cache.items.iter().enumerate().take(prefix_len) {
-        total_input_items = total_input_items.saturating_add(entry.emitted_items);
-        if total_input_items > config.limits.max_items {
-            return Err(invalid_request(
-                "Responses transcript expands beyond the configured item limit",
-            ));
+    for (tx_idx, item) in request.transcript.iter().enumerate() {
+        // Fast path for matched prefix slot.
+        if tx_idx < prefix_len
+            && let ResponsesPositionSlot::Cached(entry) = &cache.positions[tx_idx]
+        {
+            total_input_items = total_input_items.saturating_add(entry.emitted_items);
+            if total_input_items > config.limits.max_items {
+                return Err(invalid_request(
+                    "Responses transcript expands beyond the configured item limit",
+                ));
+            }
+            if !entry.bytes.is_empty() {
+                let extra = usize::from(!input_fragments.is_empty());
+                charge_responses_wire_budget(
+                    &mut remaining_wire_budget,
+                    entry.bytes.len().saturating_add(extra),
+                    max_req,
+                )?;
+                input_bytes_est = input_bytes_est.saturating_add(entry.bytes.len() + 1);
+                input_fragments.push(InputFragment::CachedSlot(tx_idx));
+            }
+            resolved_slot[tx_idx] = Some(tx_idx);
+            continue;
         }
-        if !entry.bytes.is_empty() {
-            input_bytes_est = input_bytes_est.saturating_add(entry.bytes.len() + 1);
-            input_fragments.push(InputFragment::Prefix(idx));
-        }
-    }
 
-    for item in &request.transcript[prefix_len..] {
         if !item_is_cacheable(item) {
-            append_only = false;
             let sid = session_id_owned.get_or_insert_with(|| request.session_id.to_string());
             let encoded = ZeroizingValues(encode_item(config, sid, authentication_binding, item)?);
             total_input_items = total_input_items.saturating_add(encoded.0.len());
@@ -1553,17 +1736,39 @@ fn encode_request_bound_bytes_cached(
                 ));
             }
             if !encoded.0.is_empty() {
-                input_bytes_est = input_bytes_est.saturating_add(256);
-                input_fragments.push(InputFragment::Fresh(encoded));
+                let extra = usize::from(!input_fragments.is_empty());
+                charge_responses_wire_budget(&mut remaining_wire_budget, extra, max_req)?;
+                let mut z_writer = BoundedZeroizingWriter {
+                    buf: Zeroizing::new(Vec::new()),
+                    limit: remaining_wire_budget,
+                    exceeded: false,
+                };
+                for (i, val) in encoded.0.iter().enumerate() {
+                    if i > 0 {
+                        write_zeroizing_raw(&mut z_writer, b",", max_req)?;
+                    }
+                    match serde_json::to_writer(&mut z_writer, val) {
+                        Ok(()) => {}
+                        Err(_) if z_writer.exceeded => {
+                            return Err(invalid_request(format!(
+                                "Responses serialized request exceeds {max_req} bytes"
+                            )));
+                        }
+                        Err(err) => return Err(OpenAIResponsesError::Serialize(err)),
+                    }
+                }
+                remaining_wire_budget = remaining_wire_budget.saturating_sub(z_writer.buf.len());
+                input_bytes_est = input_bytes_est.saturating_add(z_writer.buf.len() + 1);
+                input_fragments.push(InputFragment::FreshSensitive(z_writer.buf));
             }
             continue;
         }
 
         let key = Arc::as_ptr(item) as usize;
-        if let Some(&idx) = cache.items_by_ptr.get(&key)
-            && weak_item_matches(&cache.items[idx].weak, item)
+        if let Some(&slot_idx) = cache.items_by_ptr.get(&key)
+            && let ResponsesPositionSlot::Cached(entry) = &cache.positions[slot_idx]
+            && weak_item_matches(&entry.weak, item)
         {
-            let entry = &cache.items[idx];
             total_input_items = total_input_items.saturating_add(entry.emitted_items);
             if total_input_items > config.limits.max_items {
                 return Err(invalid_request(
@@ -1571,15 +1776,22 @@ fn encode_request_bound_bytes_cached(
                 ));
             }
             if !entry.bytes.is_empty() {
+                let extra = usize::from(!input_fragments.is_empty());
+                charge_responses_wire_budget(
+                    &mut remaining_wire_budget,
+                    entry.bytes.len().saturating_add(extra),
+                    max_req,
+                )?;
                 input_bytes_est = input_bytes_est.saturating_add(entry.bytes.len() + 1);
-                input_fragments.push(InputFragment::Prefix(idx));
+                input_fragments.push(InputFragment::CachedSlot(slot_idx));
             }
+            resolved_slot[tx_idx] = Some(slot_idx);
             continue;
         }
-        if let Some(&t_idx) = tail_by_ptr.get(&key)
-            && weak_item_matches(&tail_entries[t_idx].weak, item)
+        if let Some(&prev_tx) = fresh_by_ptr.get(&key)
+            && let Some(entry) = &fresh_cached[prev_tx]
+            && weak_item_matches(&entry.weak, item)
         {
-            let entry = &tail_entries[t_idx];
             total_input_items = total_input_items.saturating_add(entry.emitted_items);
             if total_input_items > config.limits.max_items {
                 return Err(invalid_request(
@@ -1587,9 +1799,16 @@ fn encode_request_bound_bytes_cached(
                 ));
             }
             if !entry.bytes.is_empty() {
+                let extra = usize::from(!input_fragments.is_empty());
+                charge_responses_wire_budget(
+                    &mut remaining_wire_budget,
+                    entry.bytes.len().saturating_add(extra),
+                    max_req,
+                )?;
                 input_bytes_est = input_bytes_est.saturating_add(entry.bytes.len() + 1);
-                input_fragments.push(InputFragment::Tail(t_idx));
+                input_fragments.push(InputFragment::FreshCached(prev_tx));
             }
+            fresh_cached[tx_idx] = Some(entry.clone());
             continue;
         }
 
@@ -1602,37 +1821,151 @@ fn encode_request_bound_bytes_cached(
                 "Responses transcript expands beyond the configured item limit",
             ));
         }
-        let mut buf = Vec::new();
+
+        let extra = usize::from(!encoded.is_empty() && !input_fragments.is_empty());
+        charge_responses_wire_budget(&mut remaining_wire_budget, extra, max_req)?;
+        let mut p_writer = BoundedPlainWriter {
+            buf: Vec::new(),
+            limit: remaining_wire_budget,
+            exceeded: false,
+        };
         for (i, val) in encoded.iter().enumerate() {
             if i > 0 {
-                buf.push(b',');
+                if p_writer.write_all(b",").is_err() {
+                    return Err(invalid_request(format!(
+                        "Responses serialized request exceeds {max_req} bytes"
+                    )));
+                }
             }
-            serde_json::to_writer(&mut buf, val).map_err(OpenAIResponsesError::Serialize)?;
+            match serde_json::to_writer(&mut p_writer, val) {
+                Ok(()) => {}
+                Err(_) if p_writer.exceeded => {
+                    return Err(invalid_request(format!(
+                        "Responses serialized request exceeds {max_req} bytes"
+                    )));
+                }
+                Err(err) => return Err(OpenAIResponsesError::Serialize(err)),
+            }
         }
-        let t_idx = tail_entries.len();
-        let entry_len = buf.len();
-        tail_entries.push(CachedResponsesItem {
+        remaining_wire_budget = remaining_wire_budget.saturating_sub(p_writer.buf.len());
+        let entry_len = p_writer.buf.len();
+        fresh_cached[tx_idx] = Some(CachedResponsesItem {
             weak: Arc::downgrade(item),
-            bytes: Arc::from(buf),
+            bytes: Arc::from(p_writer.buf),
             emitted_items,
         });
-        tail_by_ptr.insert(key, t_idx);
+        fresh_by_ptr.insert(key, tx_idx);
         if entry_len > 0 {
             input_bytes_est = input_bytes_est.saturating_add(entry_len + 1);
-            input_fragments.push(InputFragment::Tail(t_idx));
+            input_fragments.push(InputFragment::FreshCached(tx_idx));
         }
     }
 
-    let next_bytes = if append_only {
-        cache
-            .items_bytes
-            .saturating_add(tail_entries.iter().map(|e| e.bytes.len()).sum::<usize>())
-            .min(MAX_WIRE_CACHE_BYTES)
+    // Compute exact deduplicated item admission plan BEFORE tool budgeting.
+    let (admitted_positions, admitted_by_ptr, admitted_items_bytes) = if append_only {
+        let mut extra_slots: Vec<(Option<usize>, ResponsesPositionSlot)> = Vec::new();
+        let mut bytes = cache.items_bytes;
+        let mut count = cache.positions.len();
+        let mut seen_new: HashSet<usize> = HashSet::new();
+
+        for (tx_idx, item) in request.transcript.iter().enumerate().skip(prefix_len) {
+            if count >= cache.max_items {
+                break;
+            }
+            let key = Arc::as_ptr(item) as usize;
+            let candidate = if let Some(slot_idx) = resolved_slot[tx_idx] {
+                match &cache.positions[slot_idx] {
+                    ResponsesPositionSlot::Cached(c) => Some(c.clone()),
+                    ResponsesPositionSlot::Skipped(_) => None,
+                }
+            } else {
+                fresh_cached[tx_idx].clone()
+            };
+
+            let (insert_key, slot) = if let Some(entry) = candidate {
+                let already_indexed =
+                    cache.items_by_ptr.contains_key(&key) || seen_new.contains(&key);
+                let cost = if already_indexed {
+                    WIRE_ENTRY_OVERHEAD_BYTES
+                } else {
+                    entry.cost()
+                };
+                if bytes.saturating_add(cost) <= cache.max_bytes {
+                    bytes = bytes.saturating_add(cost);
+                    if !already_indexed {
+                        seen_new.insert(key);
+                        (Some(key), ResponsesPositionSlot::Cached(entry))
+                    } else {
+                        (None, ResponsesPositionSlot::Cached(entry))
+                    }
+                } else if bytes.saturating_add(WIRE_ENTRY_OVERHEAD_BYTES) <= cache.max_bytes {
+                    bytes = bytes.saturating_add(WIRE_ENTRY_OVERHEAD_BYTES);
+                    (None, ResponsesPositionSlot::Skipped(Arc::downgrade(item)))
+                } else {
+                    break;
+                }
+            } else if bytes.saturating_add(WIRE_ENTRY_OVERHEAD_BYTES) <= cache.max_bytes {
+                bytes = bytes.saturating_add(WIRE_ENTRY_OVERHEAD_BYTES);
+                (None, ResponsesPositionSlot::Skipped(Arc::downgrade(item)))
+            } else {
+                break;
+            };
+            count += 1;
+            extra_slots.push((insert_key, slot));
+        }
+        (Some(extra_slots), None, bytes)
     } else {
-        input_bytes_est.min(MAX_WIRE_CACHE_BYTES)
+        let mut next_positions = Vec::new();
+        let mut next_by_ptr = HashMap::new();
+        let mut bytes = 0usize;
+
+        for (tx_idx, item) in request.transcript.iter().enumerate() {
+            if next_positions.len() >= cache.max_items {
+                break;
+            }
+            let key = Arc::as_ptr(item) as usize;
+            let candidate = if let Some(slot_idx) = resolved_slot[tx_idx] {
+                match &cache.positions[slot_idx] {
+                    ResponsesPositionSlot::Cached(c) => Some(c.clone()),
+                    ResponsesPositionSlot::Skipped(_) => None,
+                }
+            } else {
+                fresh_cached[tx_idx].clone()
+            };
+
+            if let Some(entry) = candidate {
+                let already_indexed = next_by_ptr.contains_key(&key);
+                let cost = if already_indexed {
+                    WIRE_ENTRY_OVERHEAD_BYTES
+                } else {
+                    entry.cost()
+                };
+                if bytes.saturating_add(cost) <= cache.max_bytes {
+                    let slot_idx = next_positions.len();
+                    bytes = bytes.saturating_add(cost);
+                    next_positions.push(ResponsesPositionSlot::Cached(entry));
+                    if !already_indexed {
+                        next_by_ptr.insert(key, slot_idx);
+                    }
+                } else if bytes.saturating_add(WIRE_ENTRY_OVERHEAD_BYTES) <= cache.max_bytes {
+                    bytes = bytes.saturating_add(WIRE_ENTRY_OVERHEAD_BYTES);
+                    next_positions.push(ResponsesPositionSlot::Skipped(Arc::downgrade(item)));
+                } else {
+                    break;
+                }
+            } else if bytes.saturating_add(WIRE_ENTRY_OVERHEAD_BYTES) <= cache.max_bytes {
+                bytes = bytes.saturating_add(WIRE_ENTRY_OVERHEAD_BYTES);
+                next_positions.push(ResponsesPositionSlot::Skipped(Arc::downgrade(item)));
+            } else {
+                break;
+            }
+        }
+        (None, Some((next_positions, next_by_ptr)), bytes)
     };
 
-    // Resolve or encode tools (O(1) whole-toolset hit when unchanged).
+    // Resolve or encode tools (O(1) whole-toolset hit when unchanged; sensitive
+    // schemas containing `encrypted_content` are excluded from both tool cache
+    // tiers and serialized exclusively into zeroizing buffers).
     let has_tools = !request.available_tools.is_empty();
     let tools_addr = Arc::as_ptr(&request.available_tools) as *const () as usize;
     let tools_len = request.available_tools.len();
@@ -1642,92 +1975,175 @@ fn encode_request_bound_bytes_cached(
     let mut next_toolset: Option<CachedResponsesToolset> = None;
 
     let tools_bytes: RawToolBytes = if !has_tools {
+        charge_responses_wire_budget(&mut remaining_wire_budget, 2, max_req)?;
         RawToolBytes::Owned(b"[]".to_vec())
     } else if let Some(ts) = cache
         .toolset
         .as_ref()
         .filter(|ts| ts.token.matches(tools_addr, tools_len))
     {
+        charge_responses_wire_budget(&mut remaining_wire_budget, ts.bytes.len(), max_req)?;
         toolset_hit = true;
         RawToolBytes::Shared(Arc::clone(&ts.bytes))
     } else {
-        let mut tool_slices: Vec<Arc<[u8]>> = Vec::with_capacity(tools_len);
+        charge_responses_wire_budget(&mut remaining_wire_budget, 2, max_req)?; // `[` + `]`
+        enum EncodedTool {
+            Cached(Arc<[u8]>),
+            Sensitive(Zeroizing<Vec<u8>>),
+        }
+        let mut encoded_tools: Vec<EncodedTool> = Vec::with_capacity(tools_len);
         let mut total_len = 2usize;
-        for tool in request.available_tools.iter() {
+        let mut any_sensitive_tool = false;
+
+        for (idx, tool) in request.available_tools.iter().enumerate() {
+            if idx > 0 {
+                charge_responses_wire_budget(&mut remaining_wire_budget, 1, max_req)?;
+                total_len = total_len.saturating_add(1);
+            }
             let key = Arc::as_ptr(tool) as usize;
-            let entry = if let Some(hit) = cache
+            if let Some(hit) = cache
                 .tools
                 .get(&key)
                 .filter(|t| weak_any_matches(&t.weak, tool))
+                .or_else(|| {
+                    next_tools
+                        .get(&key)
+                        .filter(|t| weak_any_matches(&t.weak, tool))
+                })
             {
-                hit.clone()
-            } else if let Some(hit) = next_tools
-                .get(&key)
-                .filter(|t| weak_any_matches(&t.weak, tool))
-            {
-                hit.clone()
-            } else {
-                validate_tool_name(&tool.name.0)?;
-                validate_request_field(
-                    &tool.description,
-                    config.limits.max_text_bytes,
-                    "tool description",
-                )?;
-                check_serialized_len_within(
-                    &tool.input_schema,
-                    config.limits.max_text_bytes,
-                    "tool input schema",
-                )?;
-                let wire = ResponsesToolWire {
-                    name: tool.name.0.as_str(),
-                    description: tool.description.as_str(),
-                    parameters: &tool.input_schema,
-                };
-                let bytes = serde_json::to_vec(&wire).map_err(OpenAIResponsesError::Serialize)?;
-                let weak = Arc::downgrade(tool) as Weak<dyn Any + Send + Sync>;
-                CachedResponsesTool {
-                    weak,
-                    bytes: Arc::from(bytes),
+                charge_responses_wire_budget(&mut remaining_wire_budget, hit.bytes.len(), max_req)?;
+                let cloned = hit.clone();
+                if !next_tools.contains_key(&key)
+                    && admitted_items_bytes
+                        .saturating_add(next_tools_bytes)
+                        .saturating_add(cloned.cost())
+                        <= cache.max_bytes
+                {
+                    next_tools_bytes = next_tools_bytes.saturating_add(cloned.cost());
+                    next_tools.insert(key, cloned.clone());
                 }
+                total_len = total_len.saturating_add(cloned.bytes.len());
+                encoded_tools.push(EncodedTool::Cached(cloned.bytes));
+                continue;
+            }
+
+            validate_tool_name(&tool.name.0)?;
+            validate_request_field(
+                &tool.description,
+                config.limits.max_text_bytes,
+                "tool description",
+            )?;
+            check_serialized_len_within(
+                &tool.input_schema,
+                config.limits.max_text_bytes,
+                "tool input schema",
+            )?;
+            let wire = ResponsesToolWire {
+                name: tool.name.0.as_str(),
+                description: tool.description.as_str(),
+                parameters: &tool.input_schema,
+            };
+
+            if value_contains_sensitive_key(&tool.input_schema) {
+                any_sensitive_tool = true;
+                let mut z_writer = BoundedZeroizingWriter {
+                    buf: Zeroizing::new(Vec::new()),
+                    limit: remaining_wire_budget,
+                    exceeded: false,
+                };
+                match serde_json::to_writer(&mut z_writer, &wire) {
+                    Ok(()) => {}
+                    Err(_) if z_writer.exceeded => {
+                        return Err(invalid_request(format!(
+                            "Responses serialized request exceeds {max_req} bytes"
+                        )));
+                    }
+                    Err(err) => return Err(OpenAIResponsesError::Serialize(err)),
+                }
+                remaining_wire_budget = remaining_wire_budget.saturating_sub(z_writer.buf.len());
+                total_len = total_len.saturating_add(z_writer.buf.len());
+                encoded_tools.push(EncodedTool::Sensitive(z_writer.buf));
+                continue;
+            }
+
+            let mut p_writer = BoundedPlainWriter {
+                buf: Vec::new(),
+                limit: remaining_wire_budget,
+                exceeded: false,
+            };
+            match serde_json::to_writer(&mut p_writer, &wire) {
+                Ok(()) => {}
+                Err(_) if p_writer.exceeded => {
+                    return Err(invalid_request(format!(
+                        "Responses serialized request exceeds {max_req} bytes"
+                    )));
+                }
+                Err(err) => return Err(OpenAIResponsesError::Serialize(err)),
+            }
+            remaining_wire_budget = remaining_wire_budget.saturating_sub(p_writer.buf.len());
+            let weak = Arc::downgrade(tool) as Weak<dyn Any + Send + Sync>;
+            let entry = CachedResponsesTool {
+                weak,
+                bytes: Arc::from(p_writer.buf),
             };
             if !next_tools.contains_key(&key)
-                && next_bytes
+                && admitted_items_bytes
                     .saturating_add(next_tools_bytes)
-                    .saturating_add(entry.bytes.len())
-                    <= MAX_WIRE_CACHE_BYTES
+                    .saturating_add(entry.cost())
+                    <= cache.max_bytes
             {
-                next_tools_bytes = next_tools_bytes.saturating_add(entry.bytes.len());
+                next_tools_bytes = next_tools_bytes.saturating_add(entry.cost());
                 next_tools.insert(key, entry.clone());
             }
-            total_len = total_len.saturating_add(entry.bytes.len() + 1);
-            tool_slices.push(entry.bytes);
+            total_len = total_len.saturating_add(entry.bytes.len());
+            encoded_tools.push(EncodedTool::Cached(entry.bytes));
         }
 
-        let mut array = Vec::with_capacity(total_len);
-        array.push(b'[');
-        for (i, slice) in tool_slices.iter().enumerate() {
-            if i > 0 {
-                array.push(b',');
+        if any_sensitive_tool {
+            let mut array = Zeroizing::new(Vec::with_capacity(total_len));
+            array.push(b'[');
+            for (i, tool) in encoded_tools.iter().enumerate() {
+                if i > 0 {
+                    array.push(b',');
+                }
+                match tool {
+                    EncodedTool::Cached(b) => array.extend_from_slice(b),
+                    EncodedTool::Sensitive(b) => array.extend_from_slice(b.as_slice()),
+                }
             }
-            array.extend_from_slice(slice);
-        }
-        array.push(b']');
-
-        if next_bytes
-            .saturating_add(next_tools_bytes)
-            .saturating_add(array.len())
-            <= MAX_WIRE_CACHE_BYTES
-        {
-            let shared: Arc<[u8]> = Arc::from(array);
-            next_toolset = Some(CachedResponsesToolset {
-                token: Box::new(WeakSliceToken {
-                    weak: Arc::downgrade(&request.available_tools),
-                }),
-                bytes: Arc::clone(&shared),
-            });
-            RawToolBytes::Shared(shared)
+            array.push(b']');
+            RawToolBytes::Zeroizing(array)
         } else {
-            RawToolBytes::Owned(array)
+            let mut array = Vec::with_capacity(total_len);
+            array.push(b'[');
+            for (i, tool) in encoded_tools.iter().enumerate() {
+                if i > 0 {
+                    array.push(b',');
+                }
+                match tool {
+                    EncodedTool::Cached(b) => array.extend_from_slice(b),
+                    EncodedTool::Sensitive(_) => unreachable!(),
+                }
+            }
+            array.push(b']');
+
+            let ts_cost = WIRE_ENTRY_OVERHEAD_BYTES.saturating_add(array.len());
+            if admitted_items_bytes
+                .saturating_add(next_tools_bytes)
+                .saturating_add(ts_cost)
+                <= cache.max_bytes
+            {
+                let shared: Arc<[u8]> = Arc::from(array);
+                next_toolset = Some(CachedResponsesToolset {
+                    token: Box::new(WeakSliceToken {
+                        weak: Arc::downgrade(&request.available_tools),
+                    }),
+                    bytes: Arc::clone(&shared),
+                });
+                RawToolBytes::Shared(shared)
+            } else {
+                RawToolBytes::Owned(array)
+            }
         }
     };
 
@@ -1752,7 +2168,6 @@ fn encode_request_bound_bytes_cached(
         .then_some(config.max_output_tokens)
         .flatten();
 
-    let max_req = config.limits.max_request_bytes;
     let initial_cap = input_bytes_est
         .saturating_add(tools_bytes.as_slice().len())
         .saturating_add(512)
@@ -1772,37 +2187,23 @@ fn encode_request_bound_bytes_cached(
         write_zeroizing_raw(writer, b"[", max_req)?;
         let mut first_item = true;
         for frag in &input_fragments {
+            if !first_item {
+                write_zeroizing_raw(writer, b",", max_req)?;
+            }
+            first_item = false;
             match frag {
-                InputFragment::Prefix(idx) => {
-                    if !first_item {
-                        write_zeroizing_raw(writer, b",", max_req)?;
+                InputFragment::CachedSlot(slot_idx) => match &cache.positions[*slot_idx] {
+                    ResponsesPositionSlot::Cached(entry) => {
+                        write_zeroizing_raw(writer, &entry.bytes, max_req)?;
                     }
-                    first_item = false;
-                    write_zeroizing_raw(writer, &cache.items[*idx].bytes, max_req)?;
+                    ResponsesPositionSlot::Skipped(_) => unreachable!(),
+                },
+                InputFragment::FreshCached(tx_idx) => {
+                    let entry = fresh_cached[*tx_idx].as_ref().expect("encoded above");
+                    write_zeroizing_raw(writer, &entry.bytes, max_req)?;
                 }
-                InputFragment::Tail(t_idx) => {
-                    if !first_item {
-                        write_zeroizing_raw(writer, b",", max_req)?;
-                    }
-                    first_item = false;
-                    write_zeroizing_raw(writer, &tail_entries[*t_idx].bytes, max_req)?;
-                }
-                InputFragment::Fresh(values) => {
-                    for val in &values.0 {
-                        if !first_item {
-                            write_zeroizing_raw(writer, b",", max_req)?;
-                        }
-                        first_item = false;
-                        match serde_json::to_writer(&mut *writer, val) {
-                            Ok(()) => {}
-                            Err(_) if writer.exceeded => {
-                                return Err(invalid_request(format!(
-                                    "Responses serialized request exceeds {max_req} bytes"
-                                )));
-                            }
-                            Err(err) => return Err(OpenAIResponsesError::Serialize(err)),
-                        }
-                    }
+                InputFragment::FreshSensitive(bytes) => {
+                    write_zeroizing_raw(writer, bytes.as_slice(), max_req)?;
                 }
             }
         }
@@ -1915,42 +2316,23 @@ fn encode_request_bound_bytes_cached(
 
     // Commit generational cache state only after encoding succeeds.
     cache.scope = Some(scope);
-    if append_only {
-        for entry in tail_entries {
-            let key = entry.weak.as_ptr() as usize;
-            if !cache.items_by_ptr.contains_key(&key)
-                && cache.items_bytes.saturating_add(entry.bytes.len()) <= MAX_WIRE_CACHE_BYTES
-            {
-                let idx = cache.items.len();
-                cache.items_bytes = cache.items_bytes.saturating_add(entry.bytes.len());
-                cache.items.push(entry);
-                cache.items_by_ptr.insert(key, idx);
+    if let Some(extra_slots) = admitted_positions {
+        for (insert_key, slot) in extra_slots {
+            let slot_idx = cache.positions.len();
+            cache.positions.push(slot);
+            if let Some(key) = insert_key {
+                cache.items_by_ptr.insert(key, slot_idx);
             }
         }
-    } else {
-        let mut next_items = Vec::with_capacity(request.transcript.len());
-        let mut next_by_ptr = HashMap::with_capacity(request.transcript.len());
-        let mut next_item_bytes = 0usize;
-        for frag in &input_fragments {
-            let entry = match frag {
-                InputFragment::Prefix(idx) => &cache.items[*idx],
-                InputFragment::Tail(t_idx) => &tail_entries[*t_idx],
-                InputFragment::Fresh(_) => continue,
-            };
-            let key = entry.weak.as_ptr() as usize;
-            if next_by_ptr.contains_key(&key) {
-                continue;
-            }
-            if next_item_bytes.saturating_add(entry.bytes.len()) <= MAX_WIRE_CACHE_BYTES {
-                let idx = next_items.len();
-                next_item_bytes = next_item_bytes.saturating_add(entry.bytes.len());
-                next_items.push(entry.clone());
-                next_by_ptr.insert(key, idx);
-            }
-        }
-        cache.items = next_items;
+        cache.items_bytes = admitted_items_bytes;
+    } else if let Some((next_positions, next_by_ptr)) = admitted_by_ptr {
+        cache.positions = next_positions;
         cache.items_by_ptr = next_by_ptr;
-        cache.items_bytes = next_item_bytes;
+        cache.items_bytes = admitted_items_bytes;
+        #[cfg(test)]
+        {
+            cache.index_rebuilds += 1;
+        }
     }
 
     if !has_tools {
@@ -1962,16 +2344,19 @@ fn encode_request_bound_bytes_cached(
         cache.tools_bytes = next_tools_bytes;
         cache.toolset = next_toolset;
     } else {
-        let toolset_len = cache.toolset.as_ref().map_or(0, |t| t.bytes.len());
+        let toolset_cost = cache
+            .toolset
+            .as_ref()
+            .map_or(0, CachedResponsesToolset::cost);
         if cache
             .items_bytes
             .saturating_add(cache.tools_bytes)
-            .saturating_add(toolset_len)
-            > MAX_WIRE_CACHE_BYTES
+            .saturating_add(toolset_cost)
+            > cache.max_bytes
         {
             cache.tools.clear();
             cache.tools_bytes = 0;
-            if cache.items_bytes.saturating_add(toolset_len) > MAX_WIRE_CACHE_BYTES {
+            if cache.items_bytes.saturating_add(toolset_cost) > cache.max_bytes {
                 cache.toolset = None;
             }
         }
@@ -7678,6 +8063,8 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
         let uncached2 = encode_request_bound_bytes(&cfg, &req2, binding).unwrap();
         assert_eq!(cached2.as_slice(), uncached2.as_slice());
         assert_eq!(cache.cached_item_count(), 4);
+        // Continuation gap at index 2 stayed aligned via Skipped slot -> zero rebuilds.
+        assert_eq!(cache.index_rebuilds, 0);
 
         // Turn 3: mutate item via Arc::make_mut, drop encrypted item, and switch
         // authentication_binding -> old cache cleared cleanly and parity holds.
@@ -7696,5 +8083,118 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
         let uncached3 = encode_request_bound_bytes(&cfg, &req3, Some("account-b")).unwrap();
         assert_eq!(cached3.as_slice(), uncached3.as_slice());
         assert_eq!(cache.cached_item_count(), 4);
+    }
+
+    #[test]
+    fn cached_encoder_excludes_nested_continuation_and_sensitive_schemas_and_bounds_staging() {
+        let binding = Some("account-a");
+        let mut nested_reasoning = ReasoningPart::summary("hidden");
+        nested_reasoning.metadata = continuation_metadata(
+            "gpt-test",
+            "session",
+            binding,
+            "resp_1",
+            "rs_nested",
+            0,
+            "reasoning",
+            Some("nested-secret"),
+        );
+
+        let tool_with_encrypted_schema = Arc::new(
+            serde_json::from_value(json!({
+                "name": "secret_tool",
+                "description": "Has encrypted_content in schema",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "encrypted_content": { "type": "string", "const": "sensitive-literal" }
+                    }
+                },
+                "annotations": {
+                    "read_only_hint": false,
+                    "destructive_hint": false,
+                    "idempotent_hint": false,
+                    "needs_approval_hint": false,
+                    "supports_streaming_hint": false
+                },
+                "metadata": {}
+            }))
+            .unwrap(),
+        );
+
+        let cfg = OpenAIResponsesConfig::new("secret", "gpt-test");
+        let req = TurnRequest {
+            session_id: SessionId::new("session"),
+            turn_id: TurnId::new("t1"),
+            transcript: vec![Arc::new(Item::new(
+                ItemKind::Tool,
+                vec![Part::ToolResult(agentkit_core::ToolResultPart::success(
+                    "call_1",
+                    ToolOutput::Parts(vec![Part::Reasoning(nested_reasoning)]),
+                ))],
+            ))],
+            available_tools: Arc::from([tool_with_encrypted_schema]),
+            cache: None,
+            metadata: MetadataMap::new(),
+        };
+
+        let mut cache = ResponsesWireCache::default();
+        let cached = encode_request_bound_bytes_cached(&cfg, &req, binding, &mut cache).unwrap();
+        let uncached = encode_request_bound_bytes(&cfg, &req, binding).unwrap();
+        assert_eq!(cached.as_slice(), uncached.as_slice());
+        assert_eq!(cache.cached_item_count(), 0);
+        assert!(cache.tools.is_empty());
+        assert!(cache.toolset.is_none());
+
+        // Enforce max_request_bytes while staging fragments: first two valid
+        // 300-byte items together exceed max_request_bytes (512) and stop
+        // before touching a third item that would otherwise error on an
+        // unsupported part.
+        let mut small_cfg = OpenAIResponsesConfig::new("secret", "gpt-test");
+        small_cfg.limits.max_text_bytes = 512;
+        small_cfg.limits.max_request_bytes = 512;
+        let oversize_req = TurnRequest {
+            session_id: SessionId::new("session"),
+            turn_id: TurnId::new("t2"),
+            transcript: vec![
+                Arc::new(Item::text(ItemKind::User, "x".repeat(300))),
+                Arc::new(Item::text(ItemKind::User, "y".repeat(300))),
+                Arc::new(Item::new(
+                    ItemKind::User,
+                    vec![Part::ToolCall(ToolCallPart::new("c1", "noop", json!({})))],
+                )),
+            ],
+            available_tools: Arc::from([]),
+            cache: None,
+            metadata: MetadataMap::new(),
+        };
+        let err = encode_request_bound_bytes_cached(&small_cfg, &oversize_req, None, &mut cache)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds 512 bytes"),
+            "expected size limit error before second item, got: {err}"
+        );
+
+        // Distinct zero-byte elided items are bounded by max_items and entry overhead.
+        let elided: Vec<Arc<Item>> = (0..10)
+            .map(|_| {
+                Arc::new(Item::new(
+                    ItemKind::Assistant,
+                    vec![Part::Reasoning(ReasoningPart::summary("plain summary"))],
+                ))
+            })
+            .collect();
+        let elided_req = TurnRequest {
+            session_id: SessionId::new("session"),
+            turn_id: TurnId::new("t3"),
+            transcript: elided,
+            available_tools: Arc::from([]),
+            cache: None,
+            metadata: MetadataMap::new(),
+        };
+        let mut bounded_cache = ResponsesWireCache::with_limits(MAX_WIRE_CACHE_BYTES, 4);
+        encode_request_bound_bytes_cached(&cfg, &elided_req, None, &mut bounded_cache).unwrap();
+        assert!(bounded_cache.cached_item_count() <= 4);
+        assert!(bounded_cache.cached_position_count() <= 4);
     }
 }
