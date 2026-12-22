@@ -14,7 +14,7 @@ Like `agentkit-mcp`, this crate does not define a parallel protocol vocabulary. 
 ACP v2 support is additive and disabled by default. Enable it explicitly:
 
 ```toml
-agentkit-acp = { version = "0.13.1", features = ["protocol-v2"] }
+agentkit-acp = { version = "0.14.0", features = ["protocol-v2"] }
 ```
 
 `protocol-v2` enables the fork's
@@ -234,7 +234,7 @@ On the umbrella crate, ACP is behind the `acp` feature (implies `loop`):
 
 ```toml
 [dependencies]
-agentkit = { version = "0.14.0", features = ["acp"] }
+agentkit = { version = "0.15.0", features = ["acp"] }
 ```
 
 The `agentkit-acp` crate itself has a default `stdio` feature that gates `serve_stdio`, which uses the upstream SDK's built-in `Stdio` transport. Its `unstable-acp` feature forwards to the upstream SDK's unstable protocol surface.
