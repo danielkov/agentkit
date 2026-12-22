@@ -27,7 +27,10 @@ pub(crate) struct SseEvent {
 pub(crate) struct SseDecoder {
     /// Bytes not yet parsed into a complete record.
     buffer: String,
-    utf8_tail: Vec<u8>,
+    read_pos: usize,
+    scan_pos: usize,
+    utf8_tail: [u8; 4],
+    utf8_tail_len: u8,
 }
 
 impl SseDecoder {
@@ -41,21 +44,51 @@ impl SseDecoder {
         &mut self,
         chunk: &[u8],
     ) -> Result<Vec<SseEvent>, std::str::Utf8Error> {
-        let mut joined;
-        let bytes = if self.utf8_tail.is_empty() {
-            chunk
-        } else {
-            joined = std::mem::take(&mut self.utf8_tail);
-            joined.extend_from_slice(chunk);
-            &joined
-        };
-        match std::str::from_utf8(bytes) {
+        if chunk.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut remaining = chunk;
+        if self.utf8_tail_len > 0 {
+            let tail_len = self.utf8_tail_len as usize;
+            let take = (4 - tail_len).min(chunk.len());
+            self.utf8_tail[tail_len..tail_len + take].copy_from_slice(&chunk[..take]);
+            let total = tail_len + take;
+            match std::str::from_utf8(&self.utf8_tail[..total]) {
+                Ok(text) => {
+                    self.buffer.push_str(text);
+                    self.utf8_tail_len = 0;
+                    remaining = &chunk[take..];
+                }
+                Err(error) => {
+                    let valid_up_to = error.valid_up_to();
+                    if valid_up_to > 0 {
+                        let valid = std::str::from_utf8(&self.utf8_tail[..valid_up_to])?;
+                        self.buffer.push_str(valid);
+                        self.utf8_tail_len = 0;
+                        remaining = &chunk[valid_up_to - tail_len..];
+                    } else if error.error_len().is_none() {
+                        self.utf8_tail_len = total as u8;
+                        return Ok(Vec::new());
+                    } else {
+                        self.utf8_tail_len = 0;
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        match std::str::from_utf8(remaining) {
             Ok(text) => Ok(self.feed(text)),
             Err(error) => {
-                let (valid, suffix) = bytes.split_at(error.valid_up_to());
-                let events = self.feed(std::str::from_utf8(valid)?);
+                let valid_up_to = error.valid_up_to();
+                if valid_up_to > 0 {
+                    let valid = std::str::from_utf8(&remaining[..valid_up_to])?;
+                    self.buffer.push_str(valid);
+                }
+                let events = self.drain_records();
                 if error.error_len().is_none() {
-                    self.utf8_tail.extend_from_slice(suffix);
+                    let suffix = &remaining[valid_up_to..];
+                    self.utf8_tail[..suffix.len()].copy_from_slice(suffix);
+                    self.utf8_tail_len = suffix.len() as u8;
                 } else if !events
                     .iter()
                     .any(|event| matches!(event.name.as_str(), "message_stop" | "error"))
@@ -70,43 +103,72 @@ impl SseDecoder {
     }
 
     pub(crate) fn has_incomplete_utf8(&self) -> bool {
-        !self.utf8_tail.is_empty()
+        self.utf8_tail_len > 0
     }
 
     /// Pushes `chunk` onto the decoder's buffer and extracts any records that
     /// have become complete.
     pub(crate) fn feed(&mut self, chunk: &str) -> Vec<SseEvent> {
         self.buffer.push_str(chunk);
+        self.drain_records()
+    }
+
+    fn drain_records(&mut self) -> Vec<SseEvent> {
         let mut out = Vec::new();
-        while let Some(end) = find_record_boundary(&self.buffer) {
-            let record: String = self.buffer.drain(..end).collect();
-            let record = record.trim_end_matches(&['\r', '\n'][..]).to_string();
+        while let Some((body_end, next_start)) =
+            find_record_boundary(&self.buffer, self.read_pos, self.scan_pos)
+        {
+            let record = self.buffer[self.read_pos..body_end].trim_end_matches(&['\r', '\n'][..]);
+            self.read_pos = next_start;
+            self.scan_pos = next_start;
             if record.is_empty() {
                 continue;
             }
-            if let Some(event) = parse_record(&record) {
+            if let Some(event) = parse_record(record) {
                 out.push(event);
             }
         }
+        self.scan_pos = self.buffer.len();
+        self.compact();
         out
+    }
+
+    fn compact(&mut self) {
+        if self.read_pos == self.buffer.len() {
+            self.buffer.clear();
+            self.read_pos = 0;
+            self.scan_pos = 0;
+        } else if self.read_pos >= 4096 && self.read_pos * 2 >= self.buffer.len() {
+            self.buffer.drain(..self.read_pos);
+            self.scan_pos -= self.read_pos;
+            self.read_pos = 0;
+        }
     }
 }
 
-/// Returns the end index (exclusive) of the first complete record in `buf`,
-/// *including* its blank-line terminator.
-fn find_record_boundary(buf: &str) -> Option<usize> {
-    if let Some(idx) = buf.find("\n\n") {
-        return Some(idx + 2);
-    }
-    if let Some(idx) = buf.find("\r\n\r\n") {
-        return Some(idx + 4);
+/// Returns `(body_end, next_start)` for the first complete record in
+/// `buf[start..]`, starting the terminator scan at `scan_pos.max(start)`.
+fn find_record_boundary(buf: &str, start: usize, scan_pos: usize) -> Option<(usize, usize)> {
+    let bytes = buf.as_bytes();
+    let mut i = scan_pos.max(start);
+    while let Some(offset) = buf[i..].find('\n') {
+        let j = i + offset;
+        if j > start && bytes[j - 1] == b'\n' {
+            return Some((j - 1, j + 1));
+        }
+        if j >= start + 3 && bytes[j - 3] == b'\r' && bytes[j - 2] == b'\n' && bytes[j - 1] == b'\r'
+        {
+            return Some((j - 3, j + 1));
+        }
+        i = j + 1;
     }
     None
 }
 
 fn parse_record(record: &str) -> Option<SseEvent> {
-    let mut event_name: Option<String> = None;
-    let mut data_lines: Vec<&str> = Vec::new();
+    let mut event_name: Option<&str> = None;
+    let mut first_data: Option<&str> = None;
+    let mut extra_data: Option<String> = None;
     for raw_line in record.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if line.is_empty() || line.starts_with(':') {
@@ -115,18 +177,34 @@ fn parse_record(record: &str) -> Option<SseEvent> {
             continue;
         }
         if let Some(rest) = line.strip_prefix("event:") {
-            event_name = Some(rest.trim_start().to_string());
+            event_name = Some(rest.trim_start());
         } else if let Some(rest) = line.strip_prefix("data:") {
-            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
+            let value = rest.strip_prefix(' ').unwrap_or(rest);
+            if let Some(buf) = extra_data.as_mut() {
+                buf.push('\n');
+                buf.push_str(value);
+            } else if let Some(first) = first_data {
+                let mut buf = String::with_capacity(first.len() + 1 + value.len());
+                buf.push_str(first);
+                buf.push('\n');
+                buf.push_str(value);
+                extra_data = Some(buf);
+            } else {
+                first_data = Some(value);
+            }
         }
         // Ignore other fields (id:, retry:, etc.); Anthropic doesn't use them.
     }
-    if event_name.is_none() && data_lines.is_empty() {
+    if event_name.is_none() && first_data.is_none() {
         return None;
     }
+    let data = match extra_data {
+        Some(buf) => buf,
+        None => first_data.map(str::to_owned).unwrap_or_default(),
+    };
     Some(SseEvent {
-        name: event_name.unwrap_or_else(|| "message".to_string()),
-        data: data_lines.join("\n"),
+        name: event_name.unwrap_or("message").to_owned(),
+        data,
     })
 }
 
@@ -192,5 +270,22 @@ mod tests {
         let events = dec.feed("event: ping\r\ndata: {}\r\n\r\n");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].name, "ping");
+    }
+
+    #[test]
+    fn decodes_split_utf8_and_mixed_terminators_byte_by_byte() {
+        let mut dec = SseDecoder::new();
+        let stream =
+            "event: content_block_delta\r\ndata: こんにちは🚀\r\n\r\nevent: ping\ndata: {}\n\n"
+                .as_bytes();
+        let mut events = Vec::new();
+        for chunk in stream.chunks(1) {
+            events.extend(dec.feed_bytes(chunk).unwrap());
+        }
+        assert!(!dec.has_incomplete_utf8());
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].name, "content_block_delta");
+        assert_eq!(events[0].data, "こんにちは🚀");
+        assert_eq!(events[1].name, "ping");
     }
 }
