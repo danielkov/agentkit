@@ -761,22 +761,22 @@ impl ComposeTool {
 
 impl ToolSource for ComposeTool {
     fn specs(&self) -> Vec<ToolSpec> {
-        let child_specs = self.child_specs();
-        let compose_spec = {
+        let (compose_spec, child_specs) = {
             let mut slot = self
                 .spec_cache
                 .spec
                 .lock()
                 .expect("compose spec cache poisoned");
             if self.spec_cache.dirty.swap(false, Ordering::AcqRel) || slot.is_none() {
-                *slot = Some(Self::base_spec(
-                    &self.config,
-                    self.backend.as_ref(),
-                    Some(&child_specs),
-                ));
+                let child_specs = self.child_specs();
+                let spec = Self::base_spec(&self.config, self.backend.as_ref(), Some(&child_specs));
+                *slot = Some(spec.clone());
+                (spec, Some(child_specs))
+            } else {
+                (slot.clone().expect("compose spec cache filled above"), None)
             }
-            slot.clone().expect("compose spec cache filled above")
         };
+        let child_specs = child_specs.unwrap_or_else(|| self.child_specs());
         let mut specs = Vec::with_capacity(child_specs.len() + 1);
         let compose_name = compose_spec.name.clone();
         specs.push(compose_spec);

@@ -664,47 +664,10 @@ struct RawFrontmatter {
     allowed_tools: Option<String>,
 }
 
-/// Read only the YAML frontmatter of `SKILL.md` without reading the markdown body.
-fn read_frontmatter_only(path: &Path) -> Option<String> {
-    use std::io::{BufRead, BufReader};
-
-    let file = fs::File::open(path).ok()?;
-    let mut reader = BufReader::new(file);
-    let mut line = String::new();
-
-    if reader.read_line(&mut line).ok()? == 0 {
-        return None;
-    }
-    if line != "---\n" && line != "---\r\n" {
-        return None;
-    }
-
-    let mut yaml = String::new();
-    let mut first_content_line = true;
-    loop {
-        line.clear();
-        if reader.read_line(&mut line).ok()? == 0 {
-            return None;
-        }
-        if first_content_line {
-            if line.starts_with("---") {
-                return None;
-            }
-            first_content_line = false;
-        } else if (line == "---\n" && yaml.ends_with('\n') && !yaml.ends_with("\r\n"))
-            || (line == "---\r\n" && yaml.ends_with("\r\n"))
-        {
-            let trim_len = if line == "---\r\n" { 2 } else { 1 };
-            yaml.truncate(yaml.len() - trim_len);
-            return Some(yaml);
-        }
-        yaml.push_str(&line);
-    }
-}
-
 fn parse_skill_summary(path: &Path, parent_dir: &str) -> Option<(String, String)> {
-    let raw_fm = read_frontmatter_only(path)?;
-    let fm: RawFrontmatter = parse_yaml_lenient(&raw_fm)?;
+    let content = fs::read_to_string(path).ok()?;
+    let (raw_fm, _body) = split_frontmatter(&content)?;
+    let fm: RawFrontmatter = parse_yaml_lenient(raw_fm)?;
     let name = fm.name?.trim().to_string();
     let description = fm.description?.trim().to_string();
     if !is_valid_skill_name(&name, parent_dir) || !is_valid_description(&description) {
@@ -1483,6 +1446,29 @@ mod tests {
             .await;
 
         assert!(!reg.has_skills());
+    }
+
+    #[tokio::test]
+    async fn current_spec_skips_invalid_utf8_body_and_falls_back_to_valid_duplicate() {
+        let high = temp_dir("skill-invalid-high");
+        let low = temp_dir("skill-valid-low");
+        let high_dir = high.join("review");
+        async_fs::create_dir_all(&high_dir).await.unwrap();
+        let mut invalid_bytes =
+            b"---\nname: review\ndescription: High-priority invalid\n---\n".to_vec();
+        invalid_bytes.push(0xFF);
+        async_fs::write(high_dir.join("SKILL.md"), invalid_bytes)
+            .await
+            .unwrap();
+        write_skill(&low, "review", "Fallback description", "Valid body").await;
+
+        let tool = SkillRegistry::from_paths(vec![high.clone(), low.clone()]).build_tool();
+        let spec = tool.current_spec().expect("fallback skill advertised");
+        assert!(spec.description.contains("Fallback description"));
+        assert!(!spec.description.contains("High-priority invalid"));
+
+        let _ = async_fs::remove_dir_all(&high).await;
+        let _ = async_fs::remove_dir_all(&low).await;
     }
 
     // -- test helpers -------------------------------------------------------

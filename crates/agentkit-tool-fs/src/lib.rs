@@ -29,13 +29,12 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::SeekFrom;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use futures_lite::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
+use futures_lite::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 use agentkit_core::{MetadataMap, SessionId, ToolOutput, ToolResultPart};
 use agentkit_tools_core::{
@@ -142,49 +141,16 @@ impl ToolOutputArtifactStore for FileToolOutputArtifactStore {
                     "failed to read tool result artifact {id}: {error}"
                 ))
             })?;
-        let file_len = file
-            .metadata()
-            .await
-            .map_err(|error| {
-                ToolError::ExecutionFailed(format!(
-                    "failed to read tool result artifact {id}: {error}"
-                ))
-            })?
-            .len();
-        let file_len = usize::try_from(file_len).unwrap_or(usize::MAX);
-        if offset > file_len {
-            return Err(ToolError::InvalidInput(format!(
-                "offset {offset} is not a UTF-8 boundary in tool result artifact {id}"
-            )));
-        }
-        if offset == file_len {
-            return Ok(ToolOutputArtifactSlice {
-                id: id.clone(),
-                offset,
-                next_offset: offset,
-                original_bytes: file_len,
-                eof: true,
-                content: String::new(),
-            });
-        }
-        if offset > 0 {
-            file.seek(SeekFrom::Start(offset as u64))
-                .await
-                .map_err(|error| {
-                    ToolError::ExecutionFailed(format!(
-                        "failed to read tool result artifact {id}: {error}"
-                    ))
-                })?;
-        }
-        let to_read = if max_bytes == 0 {
-            1
-        } else {
-            max_bytes.min(file_len - offset)
-        };
-        let mut buf = vec![0u8; to_read];
-        let mut read_len = 0usize;
-        while read_len < to_read {
-            let n = file.read(&mut buf[read_len..]).await.map_err(|error| {
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut validator = Utf8StreamValidator::default();
+        let mut total_bytes = 0usize;
+        let mut offset_is_boundary = offset == 0;
+        let limit = offset.saturating_add(max_bytes);
+        let mut content = String::new();
+        let mut stopped_collecting = max_bytes == 0;
+
+        loop {
+            let n = file.read(&mut buf).await.map_err(|error| {
                 ToolError::ExecutionFailed(format!(
                     "failed to read tool result artifact {id}: {error}"
                 ))
@@ -192,59 +158,134 @@ impl ToolOutputArtifactStore for FileToolOutputArtifactStore {
             if n == 0 {
                 break;
             }
-            read_len += n;
+            validator
+                .push(&buf[..n], |valid| {
+                    let chunk_start = total_bytes;
+                    let chunk_end = chunk_start + valid.len();
+                    total_bytes = chunk_end;
+
+                    if offset > chunk_start && offset <= chunk_end {
+                        offset_is_boundary = valid.is_char_boundary(offset - chunk_start);
+                    }
+                    if !stopped_collecting && offset_is_boundary && chunk_end > offset {
+                        if chunk_start >= limit {
+                            stopped_collecting = true;
+                        } else {
+                            let rel_start = offset.saturating_sub(chunk_start);
+                            let rel_end_raw = limit.saturating_sub(chunk_start).min(valid.len());
+                            let rel_end = valid.floor_char_boundary(rel_end_raw);
+                            if rel_end > rel_start {
+                                content.push_str(&valid[rel_start..rel_end]);
+                            }
+                            if rel_end < valid.len() {
+                                stopped_collecting = true;
+                            }
+                        }
+                    }
+                })
+                .map_err(|error| {
+                    ToolError::ExecutionFailed(format!(
+                        "failed to read tool result artifact {id}: {error}"
+                    ))
+                })?;
         }
-        buf.truncate(read_len);
-        if read_len == 0 {
-            return Ok(ToolOutputArtifactSlice {
-                id: id.clone(),
-                offset,
-                next_offset: offset,
-                original_bytes: file_len,
-                eof: true,
-                content: String::new(),
-            });
-        }
-        if (buf[0] & 0xC0) == 0x80 {
+        validator.finish().map_err(|error| {
+            ToolError::ExecutionFailed(format!("failed to read tool result artifact {id}: {error}"))
+        })?;
+
+        if offset > total_bytes || !offset_is_boundary {
             return Err(ToolError::InvalidInput(format!(
                 "offset {offset} is not a UTF-8 boundary in tool result artifact {id}"
             )));
         }
-        if max_bytes == 0 {
-            return Ok(ToolOutputArtifactSlice {
-                id: id.clone(),
-                offset,
-                next_offset: offset,
-                original_bytes: file_len,
-                eof: false,
-                content: String::new(),
-            });
-        }
-        let content = match String::from_utf8(buf) {
-            Ok(s) => s,
-            Err(err) => {
-                let utf8_err = err.utf8_error();
-                if utf8_err.error_len().is_none() && offset + read_len < file_len {
-                    let valid = utf8_err.valid_up_to();
-                    let mut bytes = err.into_bytes();
-                    bytes.truncate(valid);
-                    String::from_utf8(bytes).expect("prefix up to valid_up_to is valid UTF-8")
-                } else {
-                    return Err(ToolError::ExecutionFailed(format!(
-                        "failed to read tool result artifact {id}: {utf8_err}"
-                    )));
-                }
-            }
-        };
+
         let end = offset + content.len();
         Ok(ToolOutputArtifactSlice {
             id: id.clone(),
             offset,
             next_offset: end,
-            original_bytes: file_len,
-            eof: end == file_len,
+            original_bytes: total_bytes,
+            eof: end == total_bytes,
             content,
         })
+    }
+}
+
+#[derive(Default)]
+struct Utf8StreamValidator {
+    carry: [u8; 4],
+    carry_len: usize,
+}
+
+impl Utf8StreamValidator {
+    fn push(
+        &mut self,
+        mut chunk: &[u8],
+        mut on_valid: impl FnMut(&str),
+    ) -> Result<(), std::str::Utf8Error> {
+        if self.carry_len > 0 {
+            let take = (4 - self.carry_len).min(chunk.len());
+            let combined_len = self.carry_len + take;
+            self.carry[self.carry_len..combined_len].copy_from_slice(&chunk[..take]);
+            match std::str::from_utf8(&self.carry[..combined_len]) {
+                Ok(valid) => {
+                    on_valid(valid);
+                    self.carry_len = 0;
+                    chunk = &chunk[take..];
+                }
+                Err(err) => {
+                    let valid = err.valid_up_to();
+                    if valid > 0 {
+                        let valid_str = std::str::from_utf8(&self.carry[..valid])
+                            .expect("prefix up to valid_up_to is valid UTF-8");
+                        on_valid(valid_str);
+                        let consumed_from_chunk = valid - self.carry_len;
+                        self.carry_len = 0;
+                        chunk = &chunk[consumed_from_chunk..];
+                    } else if err.error_len().is_none() {
+                        self.carry_len = combined_len;
+                        return Ok(());
+                    } else {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        if chunk.is_empty() {
+            return Ok(());
+        }
+
+        match std::str::from_utf8(chunk) {
+            Ok(valid) => {
+                on_valid(valid);
+                Ok(())
+            }
+            Err(err) => {
+                if err.error_len().is_none() {
+                    let valid = err.valid_up_to();
+                    if valid > 0 {
+                        let valid_str = std::str::from_utf8(&chunk[..valid])
+                            .expect("prefix up to valid_up_to is valid UTF-8");
+                        on_valid(valid_str);
+                    }
+                    let tail = &chunk[valid..];
+                    self.carry[..tail.len()].copy_from_slice(tail);
+                    self.carry_len = tail.len();
+                    Ok(())
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    fn finish(&self) -> Result<(), std::str::Utf8Error> {
+        if self.carry_len == 0 {
+            Ok(())
+        } else {
+            std::str::from_utf8(&self.carry[..self.carry_len]).map(|_| ())
+        }
     }
 }
 
@@ -453,9 +494,16 @@ impl FileSystemToolResources {
             return Err(read_before_write_denial(action, path));
         };
 
-        if path
-            .ancestors()
-            .any(|ancestor| state.inspected_paths.contains(ancestor))
+        let prefix_inspected = match path.components().next() {
+            Some(Component::Prefix(prefix)) => state
+                .inspected_paths
+                .contains(Path::new(prefix.as_os_str())),
+            _ => false,
+        };
+        if prefix_inspected
+            || path
+                .ancestors()
+                .any(|ancestor| state.inspected_paths.contains(ancestor))
         {
             Ok(())
         } else {
@@ -863,20 +911,28 @@ impl Tool for ReplaceInFileTool {
             .map_err(|error| ToolError::ExecutionFailed(format!("failed to read file: {error}")))?;
 
         let (updated, applied) = if input.replace_all {
-            let mut updated = String::with_capacity(contents.len());
-            let mut last_end = 0usize;
-            let mut count = 0usize;
-            for (start, matched) in contents.match_indices(&input.find) {
-                updated.push_str(&contents[last_end..start]);
-                updated.push_str(&input.replace);
-                last_end = start + matched.len();
-                count += 1;
-            }
-            if count == 0 {
+            let mut matches = contents.match_indices(&input.find);
+            let Some((first_start, first_matched)) = matches.next() else {
                 return Err(ToolError::ExecutionFailed(format!(
                     "search text not found in {}",
                     input.path.display()
                 )));
+            };
+            let initial_capacity = if input.replace.len() >= input.find.len() {
+                contents.len()
+            } else {
+                first_start.saturating_add(input.replace.len())
+            };
+            let mut updated = String::with_capacity(initial_capacity);
+            updated.push_str(&contents[..first_start]);
+            updated.push_str(&input.replace);
+            let mut last_end = first_start + first_matched.len();
+            let mut count = 1usize;
+            for (start, matched) in matches {
+                updated.push_str(&contents[last_end..start]);
+                updated.push_str(&input.replace);
+                last_end = start + matched.len();
+                count += 1;
             }
             updated.push_str(&contents[last_end..]);
             (updated, count)
@@ -1479,7 +1535,10 @@ fn default_true() -> bool {
 }
 
 fn validate_line_range(from: Option<usize>, to: Option<usize>) -> Result<(), ToolError> {
-    if matches!((from, to), (Some(start), Some(end)) if end < start) {
+    if from == Some(0)
+        || to == Some(0)
+        || matches!((from, to), (Some(start), Some(end)) if end < start)
+    {
         return Err(ToolError::InvalidInput(
             FileSystemToolError::InvalidLineRange { from, to }.to_string(),
         ));
@@ -1498,14 +1557,12 @@ async fn read_file_line_range(
         .map_err(|error| ToolError::ExecutionFailed(format!("failed to read file: {error}")))?;
     let start = from.unwrap_or(1);
     let end = to.unwrap_or(usize::MAX);
-    if end == 0 {
-        return Ok(String::new());
-    }
     let mut reader = BufReader::new(file);
     let mut line = String::new();
     let mut out = String::new();
     let mut line_number = 0usize;
     let mut wrote_any = false;
+    let mut reached_eof = false;
     loop {
         line.clear();
         let read = reader
@@ -1513,17 +1570,17 @@ async fn read_file_line_range(
             .await
             .map_err(|error| ToolError::ExecutionFailed(format!("failed to read file: {error}")))?;
         if read == 0 {
+            reached_eof = true;
             break;
         }
         line_number += 1;
         if line_number < start {
             continue;
         }
-        if line_number > end {
-            break;
-        }
-        let trimmed = line.strip_suffix('\n').unwrap_or(&line);
-        let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+        let trimmed = match line.strip_suffix('\n') {
+            Some(without_lf) => without_lf.strip_suffix('\r').unwrap_or(without_lf),
+            None => line.as_str(),
+        };
         if wrote_any {
             out.push('\n');
         }
@@ -1532,6 +1589,24 @@ async fn read_file_line_range(
         if line_number == end {
             break;
         }
+    }
+    if !reached_eof {
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut validator = Utf8StreamValidator::default();
+        loop {
+            let n = reader.read(&mut buf).await.map_err(|error| {
+                ToolError::ExecutionFailed(format!("failed to read file: {error}"))
+            })?;
+            if n == 0 {
+                break;
+            }
+            validator.push(&buf[..n], |_| {}).map_err(|error| {
+                ToolError::ExecutionFailed(format!("failed to read file: {error}"))
+            })?;
+        }
+        validator
+            .finish()
+            .map_err(|error| ToolError::ExecutionFailed(format!("failed to read file: {error}")))?;
     }
     Ok(out)
 }
@@ -1964,6 +2039,55 @@ mod tests {
             store.read(&artifact.id, 0, 100).await,
             Err(ToolError::ExecutionFailed(_))
         ));
+
+        // Stray continuation byte at offset 0 or EOF must report ExecutionFailed, not InvalidInput.
+        async_fs::write(&corrupt_path, [0x80u8]).await.unwrap();
+        assert!(matches!(
+            store.read(&artifact.id, 0, 1).await,
+            Err(ToolError::ExecutionFailed(_))
+        ));
+        assert!(matches!(
+            store.read(&artifact.id, 1, 1).await,
+            Err(ToolError::ExecutionFailed(_))
+        ));
+
+        let _ = async_fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn read_file_line_range_validates_bounds_remainder_utf8_and_trailing_cr() {
+        let root = temp_dir("line-range-edge-cases");
+        async_fs::create_dir_all(&root).await.unwrap();
+
+        // Zero bounds are rejected before opening the path (including directories).
+        assert!(matches!(
+            read_file_line_range(&root, None, Some(0)).await,
+            Err(ToolError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            read_file_line_range(&root, Some(0), Some(1)).await,
+            Err(ToolError::InvalidInput(_))
+        ));
+
+        // Invalid UTF-8 after the requested range still fails with ExecutionFailed.
+        let invalid_tail = root.join("invalid-tail.txt");
+        async_fs::write(&invalid_tail, b"first line\n\xff\n")
+            .await
+            .unwrap();
+        assert!(matches!(
+            read_file_line_range(&invalid_tail, None, Some(1)).await,
+            Err(ToolError::ExecutionFailed(_))
+        ));
+
+        // A literal carriage return at EOF without trailing LF is preserved.
+        let bare_cr = root.join("bare-cr.txt");
+        async_fs::write(&bare_cr, b"abc\r").await.unwrap();
+        assert_eq!(
+            read_file_line_range(&bare_cr, Some(1), Some(1))
+                .await
+                .unwrap(),
+            "abc\r"
+        );
 
         let _ = async_fs::remove_dir_all(&root).await;
     }

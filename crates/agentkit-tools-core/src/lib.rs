@@ -3512,7 +3512,14 @@ impl BasicToolExecutor {
     pub fn specs(&self) -> Vec<ToolSpec> {
         match self.sources.as_slice() {
             [] => Vec::new(),
-            [only] => only.specs(),
+            [only] => {
+                let mut specs = only.specs();
+                if specs.len() > 1 {
+                    let mut seen = std::collections::HashSet::with_capacity(specs.len());
+                    specs.retain(|spec| seen.insert(spec.name.clone()));
+                }
+                specs
+            }
             sources => {
                 let mut seen = BTreeSet::new();
                 let mut out = Vec::new();
@@ -4773,6 +4780,18 @@ mod tests {
         assert_eq!(
             tool_output_model_bytes(&owned),
             serde_json::to_string(&owned).unwrap().len()
+        );
+    }
+
+    #[test]
+    fn single_source_executor_deduplicates_duplicate_tool_names() {
+        let source = registry_with(&["legacy_name", "modern_name"])
+            .renamed([(ToolName::new("legacy_name"), ToolName::new("modern_name"))]);
+        let executor = BasicToolExecutor::new(vec![Arc::new(source) as Arc<dyn ToolSource>]);
+        let specs = executor.specs();
+        assert_eq!(
+            specs.iter().filter(|s| s.name.0 == "modern_name").count(),
+            1
         );
     }
 }
