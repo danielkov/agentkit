@@ -295,7 +295,7 @@ impl ChildDispatcher {
         };
         let child_call_id = ToolCallId::new(format!(
             "{}:compose:{child_suffix}",
-            self.parent_call_id.0.as_str()
+            self.parent_call_id.as_str()
         ));
         let child_request = ToolRequest {
             call_id: child_call_id.clone(),
@@ -317,7 +317,7 @@ impl ChildDispatcher {
                     && self
                         .approved_request
                         .as_ref()
-                        .is_some_and(|approval| approval.id.0 == pending.approval_id)
+                        .is_some_and(|approval| approval.id.as_str() == pending.approval_id)
             })
         };
 
@@ -364,7 +364,7 @@ impl ChildDispatcher {
             ToolExecutionOutcome::Interrupted(ToolInterruption::ApprovalRequired(mut approval)) => {
                 approval.metadata.insert(
                     COMPOSE_CHILD_CALL_ID_METADATA_KEY.into(),
-                    Value::String(child_call_id.0.clone()),
+                    Value::String(child_call_id.as_str().to_owned()),
                 );
                 {
                     let mut states = self.states.lock().await;
@@ -374,7 +374,7 @@ impl ChildDispatcher {
                         PendingChild {
                             name: tool_name,
                             input: child_input,
-                            approval_id: approval.id.0.clone(),
+                            approval_id: approval.id.as_str().to_owned(),
                         },
                     );
                 }
@@ -565,7 +565,7 @@ pub struct ComposeTool {
 /// cached spec can never be staler than what the model already sees.
 struct ComposeSpecCache {
     dirty: AtomicBool,
-    spec: StdMutex<Option<ToolSpec>>,
+    spec: StdMutex<Option<Arc<ToolSpec>>>,
 }
 
 impl ComposeSpecCache {
@@ -623,7 +623,7 @@ impl ComposeTool {
     ///
     /// // Model sees both `echo` and `compose`; compose's description
     /// // enumerates echo's input/output schemas.
-    /// let names: Vec<String> = tool_source.specs().into_iter().map(|s| s.name.0).collect();
+    /// let names: Vec<String> = tool_source.specs().iter().map(|s| s.name.0.clone()).collect();
     /// assert!(names.iter().any(|n| n == "compose"));
     /// assert!(names.iter().any(|n| n == "echo"));
     /// ```
@@ -642,7 +642,7 @@ impl ComposeTool {
         // Fresh cache: clones of the pre-`with_source` tool must not share
         // a slot with the extended catalog.
         self.spec_cache = Arc::new(ComposeSpecCache::empty());
-        self.spec = self.cached_compose_spec();
+        self.spec = (*self.cached_compose_spec()).clone();
         self
     }
 
@@ -671,19 +671,19 @@ impl ComposeTool {
             sources,
             spec_cache: Arc::new(ComposeSpecCache::empty()),
         };
-        tool.spec = tool.cached_compose_spec();
+        tool.spec = (*tool.cached_compose_spec()).clone();
         tool
     }
 
     fn base_spec(
         config: &ComposeConfig,
         backend: &dyn ComposeBackend,
-        catalog: Option<&[ToolSpec]>,
+        catalog: Option<&[Arc<ToolSpec>]>,
     ) -> ToolSpec {
         let filtered: Option<Vec<ToolSpec>> = catalog.map(|snap| {
             snap.iter()
                 .filter(|spec| config.allows(&spec.name))
-                .cloned()
+                .map(|spec| (**spec).clone())
                 .collect()
         });
         let description = backend.description(filtered.as_deref());
@@ -716,15 +716,19 @@ impl ComposeTool {
         .with_annotations(ToolAnnotations::new())
     }
 
-    fn compose_spec(&self) -> ToolSpec {
+    fn compose_spec(&self) -> Arc<ToolSpec> {
         let catalog = self.child_specs();
-        Self::base_spec(&self.config, self.backend.as_ref(), Some(&catalog))
+        Arc::new(Self::base_spec(
+            &self.config,
+            self.backend.as_ref(),
+            Some(&catalog),
+        ))
     }
 
     /// Returns the compose spec, recomputing it only when a child source
     /// has reported catalog changes since the last call (see
     /// [`ComposeSpecCache`]).
-    fn cached_compose_spec(&self) -> ToolSpec {
+    fn cached_compose_spec(&self) -> Arc<ToolSpec> {
         let mut slot = self
             .spec_cache
             .spec
@@ -733,16 +737,16 @@ impl ComposeTool {
         if self.spec_cache.dirty.swap(false, Ordering::AcqRel) || slot.is_none() {
             *slot = Some(self.compose_spec());
         }
-        slot.clone().expect("compose spec cache filled above")
+        Arc::clone(slot.as_ref().expect("compose spec cache filled above"))
     }
 
-    fn child_specs(&self) -> Vec<ToolSpec> {
+    fn child_specs(&self) -> Vec<Arc<ToolSpec>> {
         let mut seen = BTreeSet::new();
         let mut specs = Vec::new();
         for source in &self.sources {
-            for spec in source.specs() {
+            for spec in source.specs().iter() {
                 if seen.insert(spec.name.clone()) {
-                    specs.push(spec);
+                    specs.push(Arc::clone(spec));
                 }
             }
         }
@@ -753,14 +757,15 @@ impl ComposeTool {
         scope
             .executor
             .specs()
-            .into_iter()
+            .iter()
             .filter(|spec| self.config.allows(&spec.name))
+            .map(|spec| (**spec).clone())
             .collect()
     }
 }
 
 impl ToolSource for ComposeTool {
-    fn specs(&self) -> Vec<ToolSpec> {
+    fn specs(&self) -> Arc<[Arc<ToolSpec>]> {
         let (compose_spec, child_specs) = {
             let mut slot = self
                 .spec_cache
@@ -769,11 +774,18 @@ impl ToolSource for ComposeTool {
                 .expect("compose spec cache poisoned");
             if self.spec_cache.dirty.swap(false, Ordering::AcqRel) || slot.is_none() {
                 let child_specs = self.child_specs();
-                let spec = Self::base_spec(&self.config, self.backend.as_ref(), Some(&child_specs));
-                *slot = Some(spec.clone());
+                let spec = Arc::new(Self::base_spec(
+                    &self.config,
+                    self.backend.as_ref(),
+                    Some(&child_specs),
+                ));
+                *slot = Some(Arc::clone(&spec));
                 (spec, Some(child_specs))
             } else {
-                (slot.clone().expect("compose spec cache filled above"), None)
+                (
+                    Arc::clone(slot.as_ref().expect("compose spec cache filled above")),
+                    None,
+                )
             }
         };
         let child_specs = child_specs.unwrap_or_else(|| self.child_specs());
@@ -785,7 +797,7 @@ impl ToolSource for ComposeTool {
                 specs.push(spec);
             }
         }
-        specs
+        Arc::from(specs)
     }
 
     fn get(&self, name: &ToolName) -> Option<Arc<dyn Tool>> {
@@ -824,8 +836,8 @@ impl Tool for ComposeTool {
         &self.spec
     }
 
-    fn current_spec(&self) -> Option<ToolSpec> {
-        Some(self.cached_compose_spec())
+    fn dynamic_spec(&self) -> Option<Option<Arc<ToolSpec>>> {
+        Some(Some(self.cached_compose_spec()))
     }
 
     async fn invoke(

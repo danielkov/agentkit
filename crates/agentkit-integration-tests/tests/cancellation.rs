@@ -27,11 +27,11 @@ async fn cancellation_during_tool_call_finishes_with_cancelled_reason() {
     let adapter = MockAdapter::new();
     adapter.enqueue(TurnScript::new([
         ModelTurnEvent::ToolCall(call),
-        ModelTurnEvent::Finished(ModelTurnResult {
+        ModelTurnEvent::finished(ModelTurnResult {
             model: None,
             response_id: None,
             finish_reason: FinishReason::ToolCall,
-            output_items: vec![assistant],
+            output_items: vec![std::sync::Arc::new(assistant)],
             usage: None,
             metadata: MetadataMap::new(),
         }),

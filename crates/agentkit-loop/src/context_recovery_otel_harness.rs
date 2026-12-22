@@ -69,9 +69,12 @@ impl ModelTurn for RecoveryOtelTurn {
         if self.reject {
             return Err(context_rejection());
         }
-        Ok(Some(ModelTurnEvent::Finished(ModelTurnResult {
+        Ok(Some(ModelTurnEvent::finished(ModelTurnResult {
             finish_reason: FinishReason::Completed,
-            output_items: vec![Item::text(ItemKind::Assistant, "replacement result")],
+            output_items: vec![Arc::new(Item::text(
+                ItemKind::Assistant,
+                "replacement result",
+            ))],
             usage: Some(Usage {
                 tokens: Some(TokenUsage::new(7, 3)),
                 cost: None,
@@ -91,7 +94,7 @@ impl agentkit_loop::LoopMutator for RecoveryOtelMutator {
         ctx: agentkit_loop::LoopCtx<'_>,
     ) -> Result<(), LoopError> {
         if ctx.point == agentkit_loop::MutationPoint::ContextLengthRejected {
-            cursor.insert(0, Item::text(ItemKind::System, "recovery summary"));
+            cursor.insert(0, Arc::new(Item::text(ItemKind::System, "recovery summary")));
         }
         Ok(())
     }

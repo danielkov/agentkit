@@ -1026,20 +1026,22 @@ mod tests {
 
     #[async_trait]
     impl ToolExecutor for TestExecutor {
-        fn specs(&self) -> Vec<ToolSpec> {
+        fn specs(&self) -> Arc<[Arc<ToolSpec>]> {
             self.behaviors
                 .keys()
-                .map(|name| ToolSpec {
-                    name: ToolName::new(name),
-                    description: format!("test tool {name}"),
-                    input_schema: json!({
-                        "type": "object",
-                        "properties": {},
-                        "additionalProperties": false
-                    }),
-                    output_schema: None,
-                    annotations: ToolAnnotations::default(),
-                    metadata: MetadataMap::new(),
+                .map(|name| {
+                    Arc::new(ToolSpec {
+                        name: ToolName::new(name),
+                        description: format!("test tool {name}"),
+                        input_schema: json!({
+                            "type": "object",
+                            "properties": {},
+                            "additionalProperties": false
+                        }),
+                        output_schema: None,
+                        annotations: ToolAnnotations::default(),
+                        metadata: MetadataMap::new(),
+                    })
                 })
                 .collect()
         }

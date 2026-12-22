@@ -154,7 +154,7 @@ fn write_transcript(
     scenario: &str,
     arm: Arm,
     rep: u32,
-    transcript: &[Item],
+    transcript: &[std::sync::Arc<Item>],
 ) -> Result<(), BenchError> {
     let dir = out_dir.join("transcripts");
     std::fs::create_dir_all(&dir)?;

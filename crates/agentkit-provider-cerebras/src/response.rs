@@ -48,7 +48,7 @@ pub fn build_turn_from_response(body: &str) -> Result<VecDeque<ModelTurnEvent>, 
         events.push_back(ModelTurnEvent::Usage(usage));
     }
 
-    let mut output_items: Vec<Item> = Vec::new();
+    let mut output_items: Vec<std::sync::Arc<Item>> = Vec::new();
     let mut finish_reason = None;
     let mut native_finish_reasons = Vec::new();
 
@@ -88,13 +88,11 @@ pub fn build_turn_from_response(body: &str) -> Result<VecDeque<ModelTurnEvent>, 
         }
 
         for part in &parts {
-            events.push_back(ModelTurnEvent::Delta(Delta::CommitPart {
-                part: part.clone(),
-            }));
+            events.push_back(ModelTurnEvent::Delta(Delta::commit_part(part.clone())));
         }
 
         if !parts.is_empty() {
-            output_items.push(Item {
+            output_items.push(std::sync::Arc::new(Item {
                 id: raw.get("id").and_then(Value::as_str).map(Into::into),
                 kind: ItemKind::Assistant,
                 parts,
@@ -102,13 +100,13 @@ pub fn build_turn_from_response(body: &str) -> Result<VecDeque<ModelTurnEvent>, 
                 usage: None,
                 finish_reason: None,
                 created_at: None,
-            });
+            }));
         }
     }
 
     let mut turn_metadata = MetadataMap::new();
     set_provider_finish_reasons(&mut turn_metadata, native_finish_reasons);
-    events.push_back(ModelTurnEvent::Finished(ModelTurnResult {
+    events.push_back(ModelTurnEvent::finished(ModelTurnResult {
         finish_reason: finish_reason.unwrap_or(FinishReason::Completed),
         output_items,
         usage,

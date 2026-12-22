@@ -44,11 +44,11 @@ impl TurnScript {
     /// finishes naturally with [`FinishReason::Completed`].
     pub fn text(message: impl Into<String>) -> Self {
         let text = message.into();
-        let item = Item::new(
+        let item = Arc::new(Item::new(
             ItemKind::Assistant,
             vec![Part::Text(TextPart::new(text.clone()))],
-        );
-        Self::new([ModelTurnEvent::Finished(ModelTurnResult {
+        ));
+        Self::new([ModelTurnEvent::finished(ModelTurnResult {
             model: None,
             response_id: None,
             finish_reason: FinishReason::Completed,
@@ -61,10 +61,13 @@ impl TurnScript {
     /// Convenience: a turn that asks the loop to invoke a single tool and
     /// finishes with [`FinishReason::ToolCall`].
     pub fn tool_call(call: ToolCallPart) -> Self {
-        let assistant = Item::new(ItemKind::Assistant, vec![Part::ToolCall(call.clone())]);
+        let assistant = Arc::new(Item::new(
+            ItemKind::Assistant,
+            vec![Part::ToolCall(call.clone())],
+        ));
         Self::new([
             ModelTurnEvent::ToolCall(call),
-            ModelTurnEvent::Finished(ModelTurnResult {
+            ModelTurnEvent::finished(ModelTurnResult {
                 model: None,
                 response_id: None,
                 finish_reason: FinishReason::ToolCall,
@@ -152,8 +155,12 @@ impl ModelSession for MockSession {
         _cancellation: Option<&TurnCancellation>,
     ) -> Result<Self::Turn, LoopError> {
         self.state.observed.lock().unwrap().push(ObservedTurn {
-            session_id: request.session_id.0.clone(),
-            transcript: request.transcript.clone(),
+            session_id: request.session_id.as_str().to_owned(),
+            transcript: request
+                .transcript
+                .iter()
+                .map(|item| (**item).clone())
+                .collect(),
             tool_names: request
                 .available_tools
                 .iter()

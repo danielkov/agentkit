@@ -484,7 +484,7 @@ impl PromptContents {
 ///     metadata: &meta,
 /// };
 ///
-/// assert_eq!(ctx.session_id.unwrap().0, "sess-1");
+/// assert_eq!(ctx.session_id.unwrap().as_str(), "sess-1");
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CapabilityContext<'a> {

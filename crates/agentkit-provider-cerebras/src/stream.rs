@@ -741,11 +741,11 @@ impl EventTranslator {
         // whose `arguments` stayed unparsed until [DONE].
         let mut aggregate_finish: Option<FinishReason> = None;
         let mut native_finish_reasons = Vec::new();
-        let mut output_items: Vec<Item> = Vec::new();
+        let mut output_items: Vec<std::sync::Arc<Item>> = Vec::new();
         for (_index, mut state) in std::mem::take(&mut self.choices) {
             commit_choice(&mut state, events);
             if let Err(e) = flush_tool_calls(&mut state, events) {
-                events.push_back(ModelTurnEvent::Finished(ModelTurnResult {
+                events.push_back(ModelTurnEvent::finished(ModelTurnResult {
                     finish_reason: FinishReason::Error,
                     output_items: Vec::new(),
                     usage: self.terminal_usage.take(),
@@ -791,7 +791,7 @@ impl EventTranslator {
                 parts.push(Part::ToolCall(ToolCallPart::new(id, name, input)));
             }
             if !parts.is_empty() {
-                output_items.push(Item {
+                output_items.push(std::sync::Arc::new(Item {
                     id: self.message_id.clone().map(Into::into),
                     kind: ItemKind::Assistant,
                     parts,
@@ -799,13 +799,13 @@ impl EventTranslator {
                     usage: None,
                     finish_reason: None,
                     created_at: None,
-                });
+                }));
             }
         }
 
         let mut turn_metadata = MetadataMap::new();
         set_provider_finish_reasons(&mut turn_metadata, native_finish_reasons);
-        events.push_back(ModelTurnEvent::Finished(ModelTurnResult {
+        events.push_back(ModelTurnEvent::finished(ModelTurnResult {
             finish_reason: aggregate_finish.unwrap_or(FinishReason::Completed),
             output_items,
             usage: self.terminal_usage.take(),
@@ -821,15 +821,15 @@ impl EventTranslator {
 /// and again at `[DONE]`.
 fn commit_choice(state: &mut ChoiceState, out: &mut VecDeque<ModelTurnEvent>) {
     if state.reasoning_open && !state.reasoning_emitted {
-        out.push_back(ModelTurnEvent::Delta(Delta::CommitPart {
-            part: Part::Reasoning(ReasoningPart::summary(state.reasoning_buffer.clone())),
-        }));
+        out.push_back(ModelTurnEvent::Delta(Delta::commit_part(Part::Reasoning(
+            ReasoningPart::summary(state.reasoning_buffer.clone()),
+        ))));
         state.reasoning_emitted = true;
     }
     if state.content_open && !state.content_emitted {
-        out.push_back(ModelTurnEvent::Delta(Delta::CommitPart {
-            part: Part::Text(TextPart::new(state.content_buffer.clone())),
-        }));
+        out.push_back(ModelTurnEvent::Delta(Delta::commit_part(Part::Text(
+            TextPart::new(state.content_buffer.clone()),
+        ))));
         state.content_emitted = true;
     }
 }
@@ -865,9 +865,9 @@ fn flush_tool_calls(
         let call = ToolCallPart::new(id, name, input);
         accum.emitted = true;
         out.push_back(ModelTurnEvent::ToolCall(call.clone()));
-        out.push_back(ModelTurnEvent::Delta(Delta::CommitPart {
-            part: Part::ToolCall(call),
-        }));
+        out.push_back(ModelTurnEvent::Delta(Delta::commit_part(Part::ToolCall(
+            call,
+        ))));
     }
     Ok(())
 }

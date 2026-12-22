@@ -436,7 +436,7 @@ impl LoopObserver for StreamPrinter {
                 let _ = state.stdout.write_all(chunk.as_bytes());
                 let _ = state.stdout.flush();
             }
-            AgentEvent::ContentDelta(Delta::CommitPart { part }) => match part {
+            AgentEvent::ContentDelta(Delta::CommitPart { part }) => match part.as_ref() {
                 Part::Text(t) if !state.in_assistant_turn => {
                     state.ensure_prefix();
                     let _ = state.stdout.write_all(t.text.as_bytes());

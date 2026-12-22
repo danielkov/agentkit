@@ -51,7 +51,10 @@ pub(crate) fn build_request_body<P: CompletionsProvider>(
         );
     }
 
-    body.insert("user".into(), Value::String(request.session_id.0.clone()));
+    body.insert(
+        "user".into(),
+        Value::String(request.session_id.as_str().to_owned()),
+    );
 
     provider
         .apply_prompt_cache(&mut body, request)
@@ -79,7 +82,7 @@ struct ToolFunction<'a> {
 }
 
 fn build_tools<'a>(
-    tool_specs: &'a [ToolSpec],
+    tool_specs: &'a [std::sync::Arc<ToolSpec>],
 ) -> Result<Vec<ToolDefinition<'a>>, CompletionsError> {
     tool_specs
         .iter()
@@ -187,7 +190,9 @@ struct ToolCallFunction<'a> {
     arguments: String,
 }
 
-fn build_messages<'a>(transcript: &'a [Item]) -> Result<Vec<ChatMessage<'a>>, CompletionsError> {
+fn build_messages<'a>(
+    transcript: &'a [std::sync::Arc<Item>],
+) -> Result<Vec<ChatMessage<'a>>, CompletionsError> {
     let mut messages = Vec::new();
 
     for item in transcript {
@@ -201,7 +206,7 @@ fn build_messages<'a>(transcript: &'a [Item]) -> Result<Vec<ChatMessage<'a>>, Co
                         });
                     };
                     messages.push(ChatMessage::Tool {
-                        tool_call_id: result.call_id.0.as_str(),
+                        tool_call_id: result.call_id.as_str(),
                         content: tool_output_to_cow(&result.output),
                     });
                 }
@@ -286,7 +291,7 @@ fn build_assistant_message<'a>(
             }
             Part::ToolCall(call) => {
                 tool_calls.push(ToolCall {
-                    id: call.id.0.as_str(),
+                    id: call.id.as_str(),
                     kind: "function",
                     function: ToolCallFunction {
                         name: call.name.as_str(),
@@ -596,8 +601,11 @@ mod tests {
         TurnRequest {
             session_id: SessionId::new("session"),
             turn_id: TurnId::new("turn-1"),
-            transcript,
-            available_tools,
+            transcript: transcript.into_iter().map(std::sync::Arc::new).collect(),
+            available_tools: available_tools
+                .into_iter()
+                .map(std::sync::Arc::new)
+                .collect(),
             cache: None,
             metadata: MetadataMap::new(),
         }

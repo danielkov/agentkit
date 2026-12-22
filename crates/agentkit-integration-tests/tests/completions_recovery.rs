@@ -88,7 +88,7 @@ impl LoopObserver for Events {
             AgentEvent::TurnStarted { .. } => "start".into(),
             AgentEvent::ContentDelta(Delta::AppendText { chunk, .. }) => chunk.clone(),
             AgentEvent::ResponseAttemptSuperseded => "superseded".into(),
-            AgentEvent::ToolExecutionStarted(call) => call.id.0.clone(),
+            AgentEvent::ToolExecutionStarted(call) => call.id.as_str().to_owned(),
             AgentEvent::TurnFinished(_) => "finish".into(),
             _ => return,
         };

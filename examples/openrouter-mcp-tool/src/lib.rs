@@ -261,7 +261,7 @@ where
     }
 }
 
-fn collect_assistant_output(items: &[Item]) -> String {
+fn collect_assistant_output(items: &[std::sync::Arc<Item>]) -> String {
     let mut sections = Vec::new();
 
     for item in items {

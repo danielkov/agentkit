@@ -367,13 +367,16 @@ impl Tool for SkillTool {
         &self.static_spec
     }
 
-    fn current_spec(&self) -> Option<ToolSpec> {
+    fn dynamic_spec(&self) -> Option<Option<Arc<ToolSpec>>> {
         if self.filters.is_empty() {
             let summaries = discover_skill_summaries(&self.source);
-            return (!summaries.is_empty()).then(|| build_skill_spec_from_summaries(&summaries));
+            return Some(
+                (!summaries.is_empty())
+                    .then(|| Arc::new(build_skill_spec_from_summaries(&summaries))),
+            );
         }
         let skills = discover_filtered_skills(&self.source, &self.filters);
-        (!skills.is_empty()).then(|| build_skill_spec(&skills))
+        Some((!skills.is_empty()).then(|| Arc::new(build_skill_spec(&skills))))
     }
 
     async fn invoke(

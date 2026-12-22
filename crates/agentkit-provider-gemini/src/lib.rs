@@ -1137,8 +1137,11 @@ mod tests {
         TurnRequest {
             session_id: SessionId::new("s1"),
             turn_id: TurnId::new("t1"),
-            transcript: vec![Item::text(ItemKind::User, "Hello Gemini")],
-            available_tools: vec![],
+            transcript: vec![std::sync::Arc::new(Item::text(
+                ItemKind::User,
+                "Hello Gemini",
+            ))],
+            available_tools: std::sync::Arc::from([]),
             cache: None,
             metadata: agentkit_core::MetadataMap::new(),
         }

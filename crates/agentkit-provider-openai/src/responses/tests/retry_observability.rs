@@ -342,7 +342,7 @@ async fn loop_fans_out_initial_retries_with_isolated_session_accounting() {
     for id in ["session-a", "session-b"] {
         let retries: Vec<_> = first
             .iter()
-            .filter(|event| event.session_id.0.as_str() == id)
+            .filter(|event| event.session_id.as_str() == id)
             .filter_map(|event| {
                 if let AgentEvent::ProviderRetry(event) = event.event {
                     Some(event)

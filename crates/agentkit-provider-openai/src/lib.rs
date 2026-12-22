@@ -527,7 +527,7 @@ mod tests {
             session_id: SessionId::new("session"),
             turn_id: TurnId::new("turn-1"),
             transcript: Vec::new(),
-            available_tools: Vec::new(),
+            available_tools: std::sync::Arc::from([]),
             cache,
             metadata: MetadataMap::new(),
         }

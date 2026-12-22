@@ -76,9 +76,9 @@ mod context_recovery {
         }))
     }
     fn finished() -> ModelTurnEvent {
-        ModelTurnEvent::Finished(ModelTurnResult {
+        ModelTurnEvent::finished(ModelTurnResult {
             finish_reason: FinishReason::Completed,
-            output_items: vec![Item::text(ItemKind::Assistant, "ok")],
+            output_items: vec![Arc::new(Item::text(ItemKind::Assistant, "ok"))],
             usage: None,
             metadata: MetadataMap::new(),
             model: None,
@@ -313,14 +313,16 @@ mod context_recovery {
             }
             cursor.insert(
                 0,
-                Item::text(ItemKind::System, format!("recovered {attempt}")),
+                Arc::new(Item::text(ItemKind::System, format!("recovered {attempt}"))),
             );
             match self.edit {
                 Edit::Empty => cursor.clear(),
-                Edit::AssistantTail => **cursor = vec![Item::text(ItemKind::Assistant, "summary")],
+                Edit::AssistantTail => {
+                    **cursor = vec![Arc::new(Item::text(ItemKind::Assistant, "summary"))]
+                }
                 Edit::Hang => std::future::pending::<()>().await,
                 Edit::Fail => return Err(LoopError::Mutator("failed".into())),
-                Edit::Invalid => cursor.push(Item {
+                Edit::Invalid => cursor.push(Arc::new(Item {
                     parts: vec![Part::ToolResult(ToolResultPart {
                         call_id: ToolCallId::new("orphan"),
                         output: ToolOutput::Text("bad".into()),
@@ -328,7 +330,7 @@ mod context_recovery {
                         metadata: MetadataMap::new(),
                     })],
                     ..Item::text(ItemKind::Tool, "")
-                }),
+                })),
                 _ => {}
             }
             Ok(())
@@ -352,10 +354,10 @@ mod context_recovery {
             self.inner.invoke(request, ctx).await
         }
     }
-    struct Replacements(StdArc<StdMutex<Vec<Vec<Item>>>>);
+    struct Replacements(StdArc<StdMutex<Vec<Vec<Arc<Item>>>>>);
     impl TranscriptObserver for Replacements {
         fn on_transcript_event(&self, _: TranscriptEvent<'_>) {}
-        fn on_transcript_replaced(&self, _: &SessionId, items: &[Item]) {
+        fn on_transcript_replaced(&self, _: &SessionId, items: &[Arc<Item>]) {
             self.0.lock().unwrap().push(items.to_vec());
         }
     }
@@ -368,7 +370,7 @@ mod context_recovery {
         LoopDriver<RecoverySession>,
         StdArc<StdMutex<Vec<TurnRequest>>>,
         StdArc<AtomicUsize>,
-        StdArc<StdMutex<Vec<Vec<Item>>>>,
+        StdArc<StdMutex<Vec<Vec<Arc<Item>>>>>,
         CancellationController,
     ) {
         let requests = StdArc::new(StdMutex::new(Vec::new()));

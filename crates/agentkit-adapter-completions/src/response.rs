@@ -67,21 +67,19 @@ pub(crate) fn build_turn_from_response<P: CompletionsProvider>(
         };
 
         for part in &assistant_item.parts {
-            events.push_back(ModelTurnEvent::Delta(Delta::CommitPart {
-                part: part.clone(),
-            }));
+            events.push_back(ModelTurnEvent::Delta(Delta::commit_part(part.clone())));
         }
 
-        events.push_back(ModelTurnEvent::Finished(ModelTurnResult {
+        events.push_back(ModelTurnEvent::finished(ModelTurnResult {
             finish_reason,
-            output_items: vec![assistant_item],
+            output_items: vec![std::sync::Arc::new(assistant_item)],
             usage,
             metadata: turn_metadata.clone(),
             model: response_model,
             response_id,
         }));
     } else {
-        events.push_back(ModelTurnEvent::Finished(ModelTurnResult {
+        events.push_back(ModelTurnEvent::finished(ModelTurnResult {
             finish_reason,
             output_items: Vec::new(),
             usage,

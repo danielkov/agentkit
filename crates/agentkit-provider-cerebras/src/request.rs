@@ -173,7 +173,7 @@ fn deep_merge(target: &mut Value, patch: Value) {
 // Messages
 // ---------------------------------------------------------------------------
 
-fn build_messages(transcript: &[Item]) -> Result<Vec<Value>, BuildError> {
+fn build_messages(transcript: &[std::sync::Arc<Item>]) -> Result<Vec<Value>, BuildError> {
     let mut out: Vec<Value> = Vec::new();
     for item in transcript {
         match item.kind {
@@ -394,7 +394,7 @@ fn tool_result_to_message(result: &ToolResultPart) -> Result<Value, BuildError> 
 // Tools
 // ---------------------------------------------------------------------------
 
-fn build_tools(specs: &[ToolSpec], strict: bool) -> Result<Vec<Value>, BuildError> {
+fn build_tools(specs: &[std::sync::Arc<ToolSpec>], strict: bool) -> Result<Vec<Value>, BuildError> {
     let mut out = Vec::with_capacity(specs.len());
     for spec in specs {
         validate_tool_name(&spec.name.0)?;
@@ -582,8 +582,8 @@ mod tests {
         TurnRequest {
             session_id: SessionId::new("s"),
             turn_id: TurnId::new("t"),
-            transcript,
-            available_tools: tools,
+            transcript: transcript.into_iter().map(std::sync::Arc::new).collect(),
+            available_tools: tools.into_iter().map(std::sync::Arc::new).collect(),
             cache: None,
             metadata: MetadataMap::new(),
         }

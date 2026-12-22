@@ -639,7 +639,7 @@ impl EventTranslator {
         let output_items = if self.committed_parts.is_empty() {
             Vec::new()
         } else {
-            vec![Item {
+            vec![std::sync::Arc::new(Item {
                 id: self.response_id.clone().map(Into::into),
                 kind: ItemKind::Assistant,
                 parts: std::mem::take(&mut self.committed_parts),
@@ -647,10 +647,10 @@ impl EventTranslator {
                 usage: None,
                 finish_reason: None,
                 created_at: None,
-            }]
+            })]
         };
 
-        events.push_back(ModelTurnEvent::Finished(ModelTurnResult {
+        events.push_back(ModelTurnEvent::finished(ModelTurnResult {
             finish_reason,
             output_items,
             usage,
@@ -732,9 +732,7 @@ impl EventTranslator {
                 }
                 _ => {}
             }
-            events.push_back(ModelTurnEvent::Delta(Delta::CommitPart {
-                part: part.clone(),
-            }));
+            events.push_back(ModelTurnEvent::Delta(Delta::commit_part(part.clone())));
             self.committed_parts.push(part);
         }
         Ok(())
@@ -748,9 +746,7 @@ impl EventTranslator {
             ActivePart::Text { buffer, .. } => Part::Text(TextPart::new(buffer)),
             ActivePart::Reasoning { buffer, .. } => Part::Reasoning(ReasoningPart::summary(buffer)),
         };
-        events.push_back(ModelTurnEvent::Delta(Delta::CommitPart {
-            part: part.clone(),
-        }));
+        events.push_back(ModelTurnEvent::Delta(Delta::commit_part(part.clone())));
         self.committed_parts.push(part);
     }
 
@@ -805,10 +801,9 @@ mod tests {
             .unwrap();
         // Reasoning part committed, Text part begun & appended
         assert!(matches!(
-            e2[0],
-            ModelTurnEvent::Delta(Delta::CommitPart {
-                part: Part::Reasoning(_)
-            })
+            &e2[0],
+            ModelTurnEvent::Delta(Delta::CommitPart { part })
+                if matches!(part.as_ref(), Part::Reasoning(_))
         ));
         assert!(matches!(
             e2[1],

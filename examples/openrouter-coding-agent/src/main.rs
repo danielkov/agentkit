@@ -298,7 +298,7 @@ impl Renderer {
             // the assistant reply is visible. For streaming providers,
             // AppendText has already printed the text, so we only close the
             // line.
-            AgentEvent::ContentDelta(Delta::CommitPart { part }) => match part {
+            AgentEvent::ContentDelta(Delta::CommitPart { part }) => match *part {
                 agentkit_core::Part::Text(text) => {
                     if self.streaming_text {
                         self.end_text_stream();

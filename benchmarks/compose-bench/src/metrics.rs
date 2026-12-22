@@ -24,7 +24,7 @@ pub struct MetricsState {
     /// composition mechanism itself.
     pub compose_failures: u64,
     #[serde(skip)]
-    compose_call_ids: BTreeSet<String>,
+    compose_call_ids: BTreeSet<Arc<str>>,
     /// Runlet diagnostic codes (`RLnnnn`) seen in compose results, with
     /// occurrence counts — the failure taxonomy, queryable without opening
     /// transcripts. Empty for the Lua arm (its errors carry no codes).
@@ -77,7 +77,7 @@ impl LoopObserver for MetricsObserver {
                     .or_default() += 1;
             }
             AgentEvent::ToolResultReceived(result) => {
-                if state.compose_call_ids.contains(result.call_id.0.as_str()) {
+                if state.compose_call_ids.contains(result.call_id.as_str()) {
                     if result.is_error {
                         state.compose_failures += 1;
                     }

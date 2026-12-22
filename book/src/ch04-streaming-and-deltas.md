@@ -66,7 +66,7 @@ pub enum Delta {
     AppendBytes { part_id: PartId, chunk: Vec<u8> },
     ReplaceStructured { part_id: PartId, value: Value },
     SetMetadata { part_id: PartId, metadata: MetadataMap },
-    CommitPart { part: Part },
+    CommitPart { part: Box<Part> },
 }
 ```
 

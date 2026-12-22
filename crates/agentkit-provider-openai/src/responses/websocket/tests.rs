@@ -177,8 +177,8 @@ fn request() -> TurnRequest {
     TurnRequest {
         session_id: SessionId::new("session"),
         turn_id: TurnId::new("turn"),
-        transcript: vec![Item::text(ItemKind::User, "hello")],
-        available_tools: vec![],
+        transcript: vec![Arc::new(Item::text(ItemKind::User, "hello"))],
+        available_tools: Arc::from([]),
         cache: None,
         metadata: MetadataMap::new(),
     }
@@ -1220,13 +1220,13 @@ async fn append_completed(turn: &mut OpenAIResponsesTurn, request: &mut TurnRequ
     request.transcript.extend(result.output_items);
 }
 fn append_tool_result(request: &mut TurnRequest) {
-    request.transcript.push(Item::new(
+    request.transcript.push(Arc::new(Item::new(
         ItemKind::Tool,
         vec![Part::ToolResult(agentkit_core::ToolResultPart::success(
             "call-1",
             ToolOutput::text("found"),
         ))],
-    ));
+    )));
 }
 fn missing_previous(ws: &mut Socket) {
     ws.send(Message::Text(r#"{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"previous_response_not_found","message":"Previous response with id 'resp-1' not found."}}"#.into())).unwrap();
@@ -1273,7 +1273,7 @@ async fn continuation_reduces_real_tool_reasoning_rounds_and_new_user_turn() {
     request.turn_id = TurnId::new("next-user-turn");
     request
         .transcript
-        .push(Item::text(ItemKind::User, "next question"));
+        .push(Arc::new(Item::text(ItemKind::User, "next question")));
     let mut turn = session.begin_turn(request, None).await.unwrap();
     finished(&drain(&mut turn).await.unwrap());
     peer.join().unwrap();
@@ -1333,14 +1333,16 @@ async fn continuation_falls_back_to_full_input_for_mutated_history_or_settings()
             .await
             .unwrap();
         let mut request = request();
-        request
-            .transcript
-            .insert(0, Item::text(ItemKind::System, "original instructions"));
+        request.transcript.insert(
+            0,
+            Arc::new(Item::text(ItemKind::System, "original instructions")),
+        );
         let mut turn = session.begin_turn(request.clone(), None).await.unwrap();
         append_completed(&mut turn, &mut request).await;
         append_tool_result(&mut request);
         if mutation == "tools" {
-            request.available_tools.push(
+            let mut tools = request.available_tools.to_vec();
+            tools.push(Arc::new(
                 serde_json::from_value(json!({
                     "name": "lookup", "description": "changed tools",
                     "input_schema": {"type": "object"}, "annotations": {"read_only_hint": false, "destructive_hint": false,
@@ -1348,24 +1350,28 @@ async fn continuation_falls_back_to_full_input_for_mutated_history_or_settings()
                     "supports_streaming_hint": false}, "metadata": {}
                 }))
                 .unwrap(),
-            );
+            ));
+            request.available_tools = Arc::from(tools);
         } else {
             match mutation {
-                "user" => request.transcript[1] = Item::text(ItemKind::User, "edited history"),
+                "user" => {
+                    request.transcript[1] = Arc::new(Item::text(ItemKind::User, "edited history"))
+                }
                 "system" => {
-                    request.transcript[0] = Item::text(ItemKind::System, "new instructions")
+                    request.transcript[0] =
+                        Arc::new(Item::text(ItemKind::System, "new instructions"))
                 }
                 "compaction" => {
                     request.transcript.drain(..2);
                     request
                         .transcript
-                        .insert(0, Item::text(ItemKind::User, "compacted history"));
+                        .insert(0, Arc::new(Item::text(ItemKind::User, "compacted history")));
                 }
                 "call" | "reasoning" => {
                     for part in request
                         .transcript
                         .iter_mut()
-                        .flat_map(|item| &mut item.parts)
+                        .flat_map(|item| &mut Arc::make_mut(item).parts)
                     {
                         match part {
                             Part::ToolCall(call) if mutation == "call" => {
@@ -1665,7 +1671,7 @@ async fn continuation_generated_image_reduces_into_real_transcript() {
     request.transcript.extend(result.output_items);
     request
         .transcript
-        .push(Item::text(ItemKind::User, "describe image"));
+        .push(Arc::new(Item::text(ItemKind::User, "describe image")));
     let mut next = session.begin_turn(request, None).await.unwrap();
     finished(&drain(&mut next).await.unwrap());
     peer.join().unwrap();
@@ -1940,7 +1946,9 @@ async fn continuation_changed_binding_reconnects_with_full_text_history() {
             request.transcript.extend(result.output_items);
         }
     }
-    request.transcript.push(Item::text(ItemKind::User, "next"));
+    request
+        .transcript
+        .push(Arc::new(Item::text(ItemKind::User, "next")));
     let mut next = session.begin_turn(request, None).await.unwrap();
     finished(&drain(&mut next).await.unwrap());
     peer.join().unwrap();
@@ -2044,9 +2052,10 @@ async fn interrupted_missing_previous_backoff_releases_session_without_replay() 
             .await
             .unwrap()
             .unwrap();
-        history
-            .transcript
-            .push(Item::text(ItemKind::User, "after interrupted recovery"));
+        history.transcript.push(Arc::new(Item::text(
+            ItemKind::User,
+            "after interrupted recovery",
+        )));
         let mut fresh = session.begin_turn(history, None).await.unwrap();
         let events = drain(&mut fresh).await.unwrap();
         finished(&events);
@@ -2825,7 +2834,7 @@ async fn continuation_checkpoint_handles_reordered_terminal_output_keys() {
     }
     request
         .transcript
-        .push(Item::text(ItemKind::User, "follow-up"));
+        .push(Arc::new(Item::text(ItemKind::User, "follow-up")));
     let mut next = session.begin_turn(request, None).await.unwrap();
     finished(&drain(&mut next).await.unwrap());
     peer.join().unwrap();

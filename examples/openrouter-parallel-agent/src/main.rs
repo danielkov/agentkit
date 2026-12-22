@@ -164,7 +164,7 @@ where
             LoopStep::Finished(result) => {
                 for item in result.items {
                     if item.kind == ItemKind::Assistant {
-                        print_assistant_item(item);
+                        print_assistant_item((*item).clone());
                     }
                 }
                 return Ok(());

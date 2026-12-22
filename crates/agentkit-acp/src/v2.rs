@@ -369,7 +369,7 @@ impl AcpSessionHandle {
         if prompts.is_empty() {
             return Ok(false);
         }
-        let input = prompts
+        let input: Vec<Item> = prompts
             .iter_mut()
             .flat_map(delivery::PendingPrompt::take_items)
             .collect();
@@ -2546,11 +2546,14 @@ mod tests {
         let call = ToolCallPart::new(ToolCallId::new(call_id), "blocking_tool", json!({}));
         TurnScript::new([
             ModelTurnEvent::ToolCall(call.clone()),
-            ModelTurnEvent::Finished(ModelTurnResult {
+            ModelTurnEvent::finished(ModelTurnResult {
                 model: None,
                 response_id: None,
                 finish_reason: FinishReason::ToolCall,
-                output_items: vec![Item::new(ItemKind::Assistant, vec![Part::ToolCall(call)])],
+                output_items: vec![Arc::new(Item::new(
+                    ItemKind::Assistant,
+                    vec![Part::ToolCall(call)],
+                ))],
                 usage: None,
                 metadata: MetadataMap::new(),
             }),
@@ -2569,14 +2572,14 @@ mod tests {
                 chunk: text.to_string(),
             }),
             ModelTurnEvent::ToolCall(call.clone()),
-            ModelTurnEvent::Finished(ModelTurnResult {
+            ModelTurnEvent::finished(ModelTurnResult {
                 model: None,
                 response_id: None,
                 finish_reason: FinishReason::ToolCall,
-                output_items: vec![Item::new(
+                output_items: vec![Arc::new(Item::new(
                     ItemKind::Assistant,
                     vec![Part::text(text), Part::ToolCall(call)],
-                )],
+                ))],
                 usage: None,
                 metadata: MetadataMap::new(),
             }),
@@ -2593,11 +2596,11 @@ mod tests {
                 part_id: PartId::new("part-1"),
                 chunk: text.to_string(),
             }),
-            ModelTurnEvent::Finished(ModelTurnResult {
+            ModelTurnEvent::finished(ModelTurnResult {
                 model: None,
                 response_id: None,
                 finish_reason: FinishReason::Completed,
-                output_items: vec![Item::text(ItemKind::Assistant, text)],
+                output_items: vec![Arc::new(Item::text(ItemKind::Assistant, text))],
                 usage: None,
                 metadata: MetadataMap::new(),
             }),
@@ -2622,11 +2625,11 @@ mod tests {
                 part_id: PartId::new("text-part"),
                 chunk: text.to_string(),
             }),
-            ModelTurnEvent::Finished(ModelTurnResult {
+            ModelTurnEvent::finished(ModelTurnResult {
                 model: None,
                 response_id: None,
                 finish_reason: FinishReason::Completed,
-                output_items: vec![Item::text(ItemKind::Assistant, text)],
+                output_items: vec![Arc::new(Item::text(ItemKind::Assistant, text))],
                 usage: None,
                 metadata: MetadataMap::new(),
             }),
@@ -3686,13 +3689,13 @@ mod tests {
         integration.mark_unsupported_approval(&acp_id, cancellation.handle(), generation);
         integration.route_event(
             &agentkit_id,
-            &AgentEvent::TurnFinished(TurnResult {
+            &AgentEvent::TurnFinished(Box::new(TurnResult {
                 turn_id: TurnId::new("turn-1"),
                 finish_reason: FinishReason::Cancelled,
                 items: Vec::new(),
                 usage: None,
                 metadata: MetadataMap::new(),
-            }),
+            })),
         );
 
         assert!(matches!(
@@ -3753,13 +3756,13 @@ mod tests {
             cancellation.interrupt();
             integration.route_event(
                 &agentkit_id,
-                &AgentEvent::TurnFinished(agentkit_loop::TurnResult {
+                &AgentEvent::TurnFinished(Box::new(agentkit_loop::TurnResult {
                     turn_id,
                     finish_reason,
                     items: Vec::new(),
                     usage: None,
                     metadata: MetadataMap::new(),
-                }),
+                })),
             );
 
             assert!(matches!(
@@ -3897,13 +3900,13 @@ mod tests {
         );
         integration.route_event(
             &agentkit_id,
-            &AgentEvent::TurnFinished(agentkit_loop::TurnResult {
+            &AgentEvent::TurnFinished(Box::new(agentkit_loop::TurnResult {
                 turn_id,
                 finish_reason: FinishReason::Completed,
                 items: Vec::new(),
                 usage: None,
                 metadata: MetadataMap::new(),
-            }),
+            })),
         );
 
         assert_eq!(active_prompt.load(Ordering::Acquire), 0);
@@ -3967,13 +3970,13 @@ mod tests {
             finish_ready.wait();
             finish_integration.route_event(
                 &finish_session,
-                &AgentEvent::TurnFinished(agentkit_loop::TurnResult {
+                &AgentEvent::TurnFinished(Box::new(agentkit_loop::TurnResult {
                     turn_id,
                     finish_reason: FinishReason::Completed,
                     items: Vec::new(),
                     usage: None,
                     metadata: MetadataMap::new(),
-                }),
+                })),
             );
         });
         ready.wait();
@@ -4217,7 +4220,7 @@ mod tests {
                 .cancelled()
                 .await;
             self.finished = true;
-            Ok(Some(ModelTurnEvent::Finished(ModelTurnResult {
+            Ok(Some(ModelTurnEvent::finished(ModelTurnResult {
                 model: None,
                 response_id: None,
                 finish_reason: FinishReason::Cancelled,

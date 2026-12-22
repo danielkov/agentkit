@@ -657,7 +657,7 @@ impl EventTranslator {
             }
         };
         self.committed_parts.push((index, part.clone()));
-        events.push(ModelTurnEvent::Delta(Delta::CommitPart { part }));
+        events.push(ModelTurnEvent::Delta(Delta::commit_part(part)));
         Ok(events)
     }
 
@@ -698,7 +698,7 @@ impl EventTranslator {
         let output_items = if parts.is_empty() {
             Vec::new()
         } else {
-            vec![Item {
+            vec![std::sync::Arc::new(Item {
                 id: response_id.clone().map(Into::into),
                 kind: ItemKind::Assistant,
                 parts,
@@ -706,10 +706,10 @@ impl EventTranslator {
                 usage: None,
                 finish_reason: None,
                 created_at: None,
-            }]
+            })]
         };
 
-        Ok(vec![ModelTurnEvent::Finished(ModelTurnResult {
+        Ok(vec![ModelTurnEvent::finished(ModelTurnResult {
             finish_reason,
             output_items,
             usage: self.usage.as_ref().map(|usage| usage.to_usage()),
@@ -864,7 +864,7 @@ mod tests {
         assert!(matches!(events[0], ModelTurnEvent::Usage(_)));
         match &events[1] {
             ModelTurnEvent::Delta(Delta::BeginPart { part_id, kind }) => {
-                assert_eq!(part_id.0, "part-0");
+                assert_eq!(part_id.as_str(), "part-0");
                 assert_eq!(*kind, PartKind::Text);
             }
             other => panic!("expected BeginPart, got {other:?}"),
@@ -962,9 +962,10 @@ mod tests {
         let reasoning_commit = events
             .iter()
             .find_map(|e| match e {
-                ModelTurnEvent::Delta(Delta::CommitPart {
-                    part: Part::Reasoning(r),
-                }) => Some(r),
+                ModelTurnEvent::Delta(Delta::CommitPart { part }) => match part.as_ref() {
+                    Part::Reasoning(r) => Some(r),
+                    _ => None,
+                },
                 _ => None,
             })
             .expect("reasoning part committed");

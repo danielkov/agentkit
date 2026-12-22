@@ -655,7 +655,7 @@ fn clear_list(w: &mut impl Write, line_count: usize) -> io::Result<()> {
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-fn extract_text(items: &[Item]) -> String {
+fn extract_text(items: &[std::sync::Arc<Item>]) -> String {
     items
         .iter()
         .filter(|item| item.kind == ItemKind::Assistant)

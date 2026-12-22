@@ -639,7 +639,7 @@ fn plan_automatic_prompt_cache_breakpoints(request: &TurnRequest) -> Vec<PromptC
     dedupe_breakpoints(breakpoints)
 }
 
-fn stable_history_prefix_end(transcript: &[Item]) -> Option<usize> {
+fn stable_history_prefix_end(transcript: &[std::sync::Arc<Item>]) -> Option<usize> {
     if transcript.is_empty() {
         return None;
     }
@@ -673,7 +673,7 @@ fn dedupe_breakpoints(breakpoints: Vec<PromptCacheBreakpoint>) -> Vec<PromptCach
 
 fn apply_openrouter_explicit_cache_breakpoints(
     body: &mut serde_json::Map<String, Value>,
-    transcript: &[Item],
+    transcript: &[std::sync::Arc<Item>],
     cache: &PromptCacheRequest,
     breakpoints: &[PromptCacheBreakpoint],
 ) -> Result<(), LoopError> {
@@ -749,7 +749,10 @@ fn apply_cache_control_to_last_tool(
     true
 }
 
-fn resolve_item_message_end(transcript: &[Item], target_index: usize) -> Option<usize> {
+fn resolve_item_message_end(
+    transcript: &[std::sync::Arc<Item>],
+    target_index: usize,
+) -> Option<usize> {
     let mut message_index = 0usize;
 
     for (item_index, item) in transcript.iter().enumerate() {
@@ -777,7 +780,7 @@ fn resolve_item_message_end(transcript: &[Item], target_index: usize) -> Option<
 }
 
 fn resolve_part_message_target(
-    transcript: &[Item],
+    transcript: &[std::sync::Arc<Item>],
     target_item_index: usize,
     target_part_index: usize,
 ) -> Option<(usize, Option<usize>)> {
@@ -808,7 +811,7 @@ fn resolve_part_message_target(
 
 fn apply_cache_control_to_message(
     body: &mut serde_json::Map<String, Value>,
-    transcript: &[Item],
+    transcript: &[std::sync::Arc<Item>],
     transcript_item_index: usize,
     message_index: usize,
     content_part_index: Option<usize>,
@@ -1084,8 +1087,8 @@ mod tests {
         TurnRequest {
             session_id: SessionId::new("session"),
             turn_id: TurnId::new("turn-1"),
-            transcript,
-            available_tools: Vec::new(),
+            transcript: transcript.into_iter().map(std::sync::Arc::new).collect(),
+            available_tools: std::sync::Arc::from([]),
             cache,
             metadata: MetadataMap::new(),
         }

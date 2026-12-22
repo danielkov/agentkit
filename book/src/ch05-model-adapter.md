@@ -170,8 +170,8 @@ The loop constructs a `TurnRequest` containing everything the adapter needs:
 pub struct TurnRequest {
     pub session_id: SessionId,
     pub turn_id: TurnId,
-    pub transcript: Vec<Item>,
-    pub available_tools: Vec<ToolSpec>,
+    pub transcript: Vec<Arc<Item>>,
+    pub available_tools: Arc<[Arc<ToolSpec>]>,
     pub metadata: MetadataMap,
     pub cache: Option<PromptCacheRequest>,
 }

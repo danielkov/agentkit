@@ -701,9 +701,7 @@ impl EventTranslator {
                             part_id,
                             kind: PartKind::Media,
                         }));
-                        out.push_back(ModelTurnEvent::Delta(Delta::CommitPart {
-                            part: part.clone(),
-                        }));
+                        out.push_back(ModelTurnEvent::Delta(Delta::commit_part(part.clone())));
                         state.images.push(part);
                     }
                 }
@@ -860,9 +858,7 @@ impl EventTranslator {
                         part_id,
                         kind: PartKind::Media,
                     }));
-                    out.push_back(ModelTurnEvent::Delta(Delta::CommitPart {
-                        part: part.clone(),
-                    }));
+                    out.push_back(ModelTurnEvent::Delta(Delta::commit_part(part.clone())));
                     state.images.push(part);
                 }
             }
@@ -1037,9 +1033,9 @@ impl EventTranslator {
             item.metadata = metadata.clone();
         }
         set_provider_finish_reasons(&mut metadata, native_finish_reasons);
-        events.push_back(ModelTurnEvent::Finished(ModelTurnResult {
+        events.push_back(ModelTurnEvent::finished(ModelTurnResult {
             finish_reason: aggregate_finish.unwrap_or(FinishReason::Completed),
-            output_items,
+            output_items: output_items.into_iter().map(std::sync::Arc::new).collect(),
             usage,
             metadata,
             model: self.model.take(),
@@ -1072,15 +1068,15 @@ impl EventTranslator {
 
 fn commit_choice(state: &mut ChoiceState, out: &mut VecDeque<ModelTurnEvent>) {
     if state.reasoning_open && !state.reasoning_emitted {
-        out.push_back(ModelTurnEvent::Delta(Delta::CommitPart {
-            part: Part::Reasoning(ReasoningPart::summary(state.reasoning_buffer.clone())),
-        }));
+        out.push_back(ModelTurnEvent::Delta(Delta::commit_part(Part::Reasoning(
+            ReasoningPart::summary(state.reasoning_buffer.clone()),
+        ))));
         state.reasoning_emitted = true;
     }
     if state.content_open && !state.content_emitted {
-        out.push_back(ModelTurnEvent::Delta(Delta::CommitPart {
-            part: Part::Text(TextPart::new(state.content_buffer.clone())),
-        }));
+        out.push_back(ModelTurnEvent::Delta(Delta::commit_part(Part::Text(
+            TextPart::new(state.content_buffer.clone()),
+        ))));
         state.content_emitted = true;
     }
 }
@@ -1116,9 +1112,9 @@ fn flush_tool_calls(
         let call = ToolCallPart::new(id, accum.name.clone(), input);
         accum.emitted = true;
         out.push_back(ModelTurnEvent::ToolCall(call.clone()));
-        out.push_back(ModelTurnEvent::Delta(Delta::CommitPart {
-            part: Part::ToolCall(call),
-        }));
+        out.push_back(ModelTurnEvent::Delta(Delta::commit_part(Part::ToolCall(
+            call,
+        ))));
     }
     Ok(())
 }
@@ -1187,10 +1183,8 @@ mod tests {
         );
         assert!(matches!(
             events.last(),
-            Some(ModelTurnEvent::Finished(ModelTurnResult {
-                finish_reason: FinishReason::Completed,
-                ..
-            }))
+            Some(ModelTurnEvent::Finished(result))
+                if result.finish_reason == FinishReason::Completed
         ));
     }
 
@@ -1236,9 +1230,10 @@ mod tests {
         assert_eq!(begin_count, 1, "expected one BeginPart for the image");
 
         let media_commit = events.iter().find_map(|e| match e {
-            ModelTurnEvent::Delta(Delta::CommitPart {
-                part: Part::Media(media),
-            }) => Some(media),
+            ModelTurnEvent::Delta(Delta::CommitPart { part }) => match part.as_ref() {
+                Part::Media(media) => Some(media),
+                _ => None,
+            },
             _ => None,
         });
         let media = media_commit.expect("CommitPart for media");

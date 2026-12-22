@@ -564,7 +564,7 @@ fn build_wire_request<'a>(
     // Synthesize tools
     let mut tools: Vec<AnthropicTool<'a>> =
         Vec::with_capacity(request.available_tools.len() + config.server_tools.len());
-    for spec in &request.available_tools {
+    for spec in request.available_tools.iter() {
         tools.push(build_tool_spec(spec)?);
     }
     for server_tool in &config.server_tools {
@@ -752,7 +752,7 @@ fn build_tool_result_blocks<'a>(parts: &'a [Part]) -> Result<Vec<AnthropicBlock<
         let content = tool_output_to_content(&result.output)?;
         blocks.push(AnthropicBlock::ToolResult {
             kind: "tool_result",
-            tool_use_id: result.call_id.0.as_str(),
+            tool_use_id: result.call_id.as_str(),
             content,
             is_error: result.is_error,
             cache_control: None,
@@ -854,7 +854,7 @@ fn build_assistant_content<'a>(parts: &'a [Part]) -> Result<Vec<AnthropicBlock<'
             Part::ToolCall(call) => {
                 content_blocks.push(AnthropicBlock::ToolUse {
                     kind: "tool_use",
-                    id: call.id.0.as_str(),
+                    id: call.id.as_str(),
                     name: call.name.as_str(),
                     input: &call.input,
                     cache_control: None,
@@ -1124,8 +1124,8 @@ mod tests {
         TurnRequest {
             session_id: SessionId::new("s"),
             turn_id: TurnId::new("t"),
-            transcript,
-            available_tools: Vec::new(),
+            transcript: transcript.into_iter().map(std::sync::Arc::new).collect(),
+            available_tools: std::sync::Arc::from([]),
             cache: None,
             metadata: MetadataMap::new(),
         }
@@ -1260,10 +1260,18 @@ mod tests {
     fn explicit_tools_end_breakpoint_targets_last_tool() {
         let transcript = vec![Item::text(ItemKind::User, "hi")];
         let mut req = base_request(transcript);
-        req.available_tools = vec![
-            ToolSpec::new(ToolName("alpha".into()), "a", json!({ "type": "object" })),
-            ToolSpec::new(ToolName("beta".into()), "b", json!({ "type": "object" })),
-        ];
+        req.available_tools = std::sync::Arc::from([
+            std::sync::Arc::new(ToolSpec::new(
+                ToolName("alpha".into()),
+                "a",
+                json!({ "type": "object" }),
+            )),
+            std::sync::Arc::new(ToolSpec::new(
+                ToolName("beta".into()),
+                "b",
+                json!({ "type": "object" }),
+            )),
+        ]);
         req.cache = Some(PromptCacheRequest::explicit([
             PromptCacheBreakpoint::ToolsEnd,
         ]));
@@ -1293,11 +1301,11 @@ mod tests {
     fn rejects_invalid_tool_names() {
         let transcript = vec![Item::text(ItemKind::User, "hi")];
         let mut req = base_request(transcript);
-        req.available_tools = vec![ToolSpec::new(
+        req.available_tools = std::sync::Arc::from([std::sync::Arc::new(ToolSpec::new(
             ToolName("bad.name".into()),
             "",
             json!({ "type": "object" }),
-        )];
+        ))]);
         let err = build_request_body(&cfg(), &req).unwrap_err().to_string();
         assert!(err.contains("bad.name"));
     }
@@ -1437,11 +1445,11 @@ mod tests {
             ),
             Item::notification("background done"),
         ]);
-        req.available_tools = vec![ToolSpec::new(
+        req.available_tools = std::sync::Arc::from([std::sync::Arc::new(ToolSpec::new(
             agentkit_tools_core::ToolName::new("get_weather"),
             "Get weather",
             json!({"type": "object", "properties": {"city": {"type": "string"}}}),
-        )];
+        ))]);
         req.cache = Some(PromptCacheRequest::automatic());
 
         let config = cfg();

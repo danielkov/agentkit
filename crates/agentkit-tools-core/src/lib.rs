@@ -656,6 +656,17 @@ impl fmt::Display for ToolOutputArtifactId {
     }
 }
 
+/// Metadata returned when storing an oversized tool result.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolOutputArtifactMeta {
+    pub id: ToolOutputArtifactId,
+    pub tool_name: ToolName,
+    pub call_id: ToolCallId,
+    pub session_id: SessionId,
+    pub turn_id: TurnId,
+    pub original_bytes: usize,
+}
+
 /// Stored representation of an oversized tool result.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolOutputArtifact {
@@ -686,7 +697,7 @@ pub trait ToolOutputArtifactStore: Send + Sync {
         ctx: &ToolOutputTruncationContext,
         body: String,
         original_bytes: usize,
-    ) -> Result<ToolOutputArtifact, ToolError>;
+    ) -> Result<ToolOutputArtifactMeta, ToolError>;
 
     async fn read(
         &self,
@@ -716,28 +727,36 @@ impl ToolOutputArtifactStore for InMemoryToolOutputArtifactStore {
         ctx: &ToolOutputTruncationContext,
         body: String,
         original_bytes: usize,
-    ) -> Result<ToolOutputArtifact, ToolError> {
+    ) -> Result<ToolOutputArtifactMeta, ToolError> {
         let n = self.next_id.fetch_add(1, Ordering::Relaxed);
         let id = ToolOutputArtifactId(format!(
             "{}:{}:{}",
-            sanitize_artifact_id_component(ctx.session_id.0.as_str()),
-            sanitize_artifact_id_component(ctx.call_id.0.as_str()),
+            sanitize_artifact_id_component(ctx.session_id.as_str()),
+            sanitize_artifact_id_component(ctx.call_id.as_str()),
             n
         ));
-        let artifact = ToolOutputArtifact {
+        let meta = ToolOutputArtifactMeta {
             id: id.clone(),
             tool_name: ctx.tool_name.clone(),
             call_id: ctx.call_id.clone(),
             session_id: ctx.session_id.clone(),
             turn_id: ctx.turn_id.clone(),
             original_bytes,
+        };
+        let artifact = ToolOutputArtifact {
+            id: id.clone(),
+            tool_name: meta.tool_name.clone(),
+            call_id: meta.call_id.clone(),
+            session_id: meta.session_id.clone(),
+            turn_id: meta.turn_id.clone(),
+            original_bytes,
             body,
         };
         self.artifacts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(id, artifact.clone());
-        Ok(artifact)
+            .insert(id, artifact);
+        Ok(meta)
     }
 
     async fn read(
@@ -865,7 +884,7 @@ impl ToolOutputTruncationStrategy for ConfigurableToolOutputTruncationStrategy {
                 model_bytes,
             )),
             ToolOutputOverflowAction::StoreForReadback => {
-                let body = tool_output_readback_body(&output);
+                let body = tool_output_readback_body(output);
                 let artifact = self.store.put(&ctx, body, model_bytes).await?;
                 Ok(fit_structured_tool_output(
                     json!({
@@ -918,14 +937,14 @@ enum BorrowedToolOutput<'a> {
     Structured(&'a Value),
 }
 
-fn tool_output_readback_body(output: &ToolOutput) -> String {
+fn tool_output_readback_body(output: ToolOutput) -> String {
     match output {
-        ToolOutput::Text(s) => s.clone(),
+        ToolOutput::Text(s) => s,
         ToolOutput::Structured(value) => {
-            serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+            serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string())
         }
-        ToolOutput::Parts(parts) => serde_json::to_string_pretty(parts).unwrap_or_default(),
-        ToolOutput::Files(files) => serde_json::to_string_pretty(files).unwrap_or_default(),
+        ToolOutput::Parts(parts) => serde_json::to_string_pretty(&parts).unwrap_or_default(),
+        ToolOutput::Files(files) => serde_json::to_string_pretty(&files).unwrap_or_default(),
     }
 }
 
@@ -939,7 +958,7 @@ fn clip_tool_output_inline(
             ToolOutput::Text(clip_string_with_marker(&s, max_bytes, original_bytes))
         }
         other => {
-            let body = tool_output_readback_body(&other);
+            let body = tool_output_readback_body(other);
             fit_structured_tool_output(
                 json!({
                     "truncated": true,
@@ -2266,15 +2285,24 @@ pub trait Tool: Send + Sync {
     /// Returns the static specification for this tool.
     fn spec(&self) -> &ToolSpec;
 
-    /// Returns the current specification for this tool, if it should be
-    /// advertised right now.
+    /// Returns a dynamically computed specification if this tool's advertised
+    /// spec can vary at runtime, or `None` (the default) when [`spec`](Self::spec)
+    /// is static and safe to cache across turns.
     ///
-    /// Most tools are static and can rely on the default implementation,
-    /// which clones [`spec`](Self::spec). Override this when the description
-    /// or input schema should reflect runtime state, or when the tool should
-    /// be temporarily hidden from the model.
-    fn current_spec(&self) -> Option<ToolSpec> {
-        Some(self.spec().clone())
+    /// Return `Some(None)` to temporarily hide the tool from the model, or
+    /// `Some(Some(spec))` to advertise a runtime-derived spec.
+    fn dynamic_spec(&self) -> Option<Option<Arc<ToolSpec>>> {
+        None
+    }
+
+    /// Resolves the current specification for this tool, preferring
+    /// [`dynamic_spec`](Self::dynamic_spec) when overridden and falling back to
+    /// [`spec`](Self::spec).
+    fn current_spec(&self) -> Option<Arc<ToolSpec>> {
+        match self.dynamic_spec() {
+            Some(spec) => spec,
+            None => Some(Arc::new(self.spec().clone())),
+        }
     }
 
     /// Returns permission requests the executor should evaluate before calling
@@ -2356,9 +2384,64 @@ pub trait Tool: Send + Sync {
 /// assert!(registry.get(&ToolName::new("noop")).is_some());
 /// assert_eq!(registry.specs().len(), 1);
 /// ```
-#[derive(Clone, Default)]
+#[derive(Clone)]
+struct RegisteredTool {
+    tool: Arc<dyn Tool>,
+    static_spec: Arc<ToolSpec>,
+}
+
+impl RegisteredTool {
+    fn new(tool: Arc<dyn Tool>) -> Self {
+        let static_spec = Arc::new(tool.spec().clone());
+        Self { tool, static_spec }
+    }
+}
+
+fn empty_specs_arc() -> Arc<[Arc<ToolSpec>]> {
+    static EMPTY: OnceLock<Arc<[Arc<ToolSpec>]>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from([])))
+}
+
+fn build_static_specs(tools: &BTreeMap<ToolName, RegisteredTool>) -> Option<Arc<[Arc<ToolSpec>]>> {
+    let mut out = Vec::with_capacity(tools.len());
+    for entry in tools.values() {
+        if entry.tool.dynamic_spec().is_some() {
+            return None;
+        }
+        out.push(Arc::clone(&entry.static_spec));
+    }
+    Some(Arc::from(out))
+}
+
+fn resolve_specs(tools: &BTreeMap<ToolName, RegisteredTool>) -> Arc<[Arc<ToolSpec>]> {
+    let mut out = Vec::with_capacity(tools.len());
+    for entry in tools.values() {
+        match entry.tool.dynamic_spec() {
+            None => out.push(Arc::clone(&entry.static_spec)),
+            Some(Some(spec)) => out.push(spec),
+            Some(None) => {}
+        }
+    }
+    Arc::from(out)
+}
+
+#[derive(Default)]
 pub struct ToolRegistry {
-    tools: BTreeMap<ToolName, Arc<dyn Tool>>,
+    tools: BTreeMap<ToolName, RegisteredTool>,
+    cached_specs: OnceLock<Option<Arc<[Arc<ToolSpec>]>>>,
+}
+
+impl Clone for ToolRegistry {
+    fn clone(&self) -> Self {
+        let cached_specs = OnceLock::new();
+        if let Some(cached) = self.cached_specs.get() {
+            let _ = cached_specs.set(cached.clone());
+        }
+        Self {
+            tools: self.tools.clone(),
+            cached_specs,
+        }
+    }
 }
 
 impl ToolRegistry {
@@ -2372,8 +2455,7 @@ impl ToolRegistry {
     where
         T: Tool + 'static,
     {
-        self.tools.insert(tool.spec().name.clone(), Arc::new(tool));
-        self
+        self.register_arc(Arc::new(tool))
     }
 
     /// Registers a tool by value and returns `self` for builder-style chaining.
@@ -2387,18 +2469,23 @@ impl ToolRegistry {
 
     /// Registers a pre-wrapped `Arc<dyn Tool>`.
     pub fn register_arc(&mut self, tool: Arc<dyn Tool>) -> &mut Self {
-        self.tools.insert(tool.spec().name.clone(), tool);
+        let entry = RegisteredTool::new(tool);
+        self.tools.insert(entry.static_spec.name.clone(), entry);
+        self.cached_specs = OnceLock::new();
         self
     }
 
     /// Looks up a tool by name, returning `None` if not registered.
     pub fn get(&self, name: &ToolName) -> Option<Arc<dyn Tool>> {
-        self.tools.get(name).cloned()
+        self.tools.get(name).map(|entry| Arc::clone(&entry.tool))
     }
 
     /// Returns all registered tools as a `Vec`.
     pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
-        self.tools.values().cloned().collect()
+        self.tools
+            .values()
+            .map(|entry| Arc::clone(&entry.tool))
+            .collect()
     }
 
     /// Merges all tools from another registry into this one, consuming it.
@@ -2411,15 +2498,19 @@ impl ToolRegistry {
     /// ```
     pub fn merge(mut self, other: Self) -> Self {
         self.tools.extend(other.tools);
+        self.cached_specs = OnceLock::new();
         self
     }
 
     /// Returns the [`ToolSpec`] for every registered tool.
-    pub fn specs(&self) -> Vec<ToolSpec> {
-        self.tools
-            .values()
-            .filter_map(|tool| tool.current_spec())
-            .collect()
+    pub fn specs(&self) -> Arc<[Arc<ToolSpec>]> {
+        if let Some(cached) = self
+            .cached_specs
+            .get_or_init(|| build_static_specs(&self.tools))
+        {
+            return Arc::clone(cached);
+        }
+        resolve_specs(&self.tools)
     }
 }
 
@@ -2432,7 +2523,7 @@ impl ToolRegistry {
 /// story; the executor only reads.
 pub trait ToolSource: Send + Sync {
     /// Returns the current spec for every tool in this source.
-    fn specs(&self) -> Vec<ToolSpec>;
+    fn specs(&self) -> Arc<[Arc<ToolSpec>]>;
 
     /// Looks up a tool by name, returning `None` if not present.
     fn get(&self, name: &ToolName) -> Option<Arc<dyn Tool>>;
@@ -2506,7 +2597,7 @@ pub trait ToolSource: Send + Sync {
 }
 
 impl ToolSource for ToolRegistry {
-    fn specs(&self) -> Vec<ToolSpec> {
+    fn specs(&self) -> Arc<[Arc<ToolSpec>]> {
         ToolRegistry::specs(self)
     }
 
@@ -2519,7 +2610,7 @@ impl<S> ToolSource for Arc<S>
 where
     S: ToolSource + ?Sized,
 {
-    fn specs(&self) -> Vec<ToolSpec> {
+    fn specs(&self) -> Arc<[Arc<ToolSpec>]> {
         (**self).specs()
     }
 
@@ -2532,11 +2623,14 @@ where
     }
 }
 
+type SpecCache = Mutex<Option<(Arc<[Arc<ToolSpec>]>, Arc<[Arc<ToolSpec>]>)>>;
+
 /// A [`ToolSource`] wrapper that prefixes every advertised tool name with
 /// `<prefix>_`. Constructed via [`ToolSource::prefixed`] or directly.
 pub struct Prefixed<S> {
     inner: S,
     prefix: String,
+    cache: SpecCache,
 }
 
 impl<S> Prefixed<S> {
@@ -2545,6 +2639,7 @@ impl<S> Prefixed<S> {
         Self {
             inner,
             prefix: prefix.into(),
+            cache: Mutex::new(None),
         }
     }
 
@@ -2562,15 +2657,27 @@ impl<S> ToolSource for Prefixed<S>
 where
     S: ToolSource,
 {
-    fn specs(&self) -> Vec<ToolSpec> {
-        self.inner
-            .specs()
-            .into_iter()
-            .map(|mut spec| {
-                spec.name = ToolName::new(self.rewrite(spec.name.0.as_str()));
-                spec
+    fn specs(&self) -> Arc<[Arc<ToolSpec>]> {
+        let inner_specs = self.inner.specs();
+        {
+            let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_in, cached_out)) = guard.as_ref()
+                && Arc::ptr_eq(cached_in, &inner_specs)
+            {
+                return Arc::clone(cached_out);
+            }
+        }
+        let out: Arc<[Arc<ToolSpec>]> = inner_specs
+            .iter()
+            .map(|spec| {
+                let mut cloned = (**spec).clone();
+                cloned.name = ToolName::new(self.rewrite(cloned.name.0.as_str()));
+                Arc::new(cloned)
             })
-            .collect()
+            .collect();
+        *self.cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((inner_specs, Arc::clone(&out)));
+        out
     }
 
     fn get(&self, name: &ToolName) -> Option<Arc<dyn Tool>> {
@@ -2603,12 +2710,17 @@ where
 pub struct Filtered<S, F> {
     inner: S,
     predicate: F,
+    cache: SpecCache,
 }
 
 impl<S, F> Filtered<S, F> {
     /// Creates a new filtered wrapper.
     pub fn new(inner: S, predicate: F) -> Self {
-        Self { inner, predicate }
+        Self {
+            inner,
+            predicate,
+            cache: Mutex::new(None),
+        }
     }
 }
 
@@ -2617,12 +2729,24 @@ where
     S: ToolSource,
     F: Fn(&ToolName) -> bool + Send + Sync + 'static,
 {
-    fn specs(&self) -> Vec<ToolSpec> {
-        self.inner
-            .specs()
-            .into_iter()
+    fn specs(&self) -> Arc<[Arc<ToolSpec>]> {
+        let inner_specs = self.inner.specs();
+        {
+            let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_in, cached_out)) = guard.as_ref()
+                && Arc::ptr_eq(cached_in, &inner_specs)
+            {
+                return Arc::clone(cached_out);
+            }
+        }
+        let out: Arc<[Arc<ToolSpec>]> = inner_specs
+            .iter()
             .filter(|spec| (self.predicate)(&spec.name))
-            .collect()
+            .cloned()
+            .collect();
+        *self.cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((inner_specs, Arc::clone(&out)));
+        out
     }
 
     fn get(&self, name: &ToolName) -> Option<Arc<dyn Tool>> {
@@ -2665,8 +2789,8 @@ impl<S> ToolSource for Unadvertised<S>
 where
     S: ToolSource,
 {
-    fn specs(&self) -> Vec<ToolSpec> {
-        Vec::new()
+    fn specs(&self) -> Arc<[Arc<ToolSpec>]> {
+        empty_specs_arc()
     }
 
     fn get(&self, name: &ToolName) -> Option<Arc<dyn Tool>> {
@@ -2691,6 +2815,7 @@ pub struct Renamed<S> {
     inner: S,
     forward: BTreeMap<ToolName, ToolName>,
     backward: BTreeMap<ToolName, ToolName>,
+    cache: SpecCache,
 }
 
 impl<S> Renamed<S> {
@@ -2708,6 +2833,7 @@ impl<S> Renamed<S> {
             inner,
             forward,
             backward,
+            cache: Mutex::new(None),
         }
     }
 }
@@ -2716,17 +2842,31 @@ impl<S> ToolSource for Renamed<S>
 where
     S: ToolSource,
 {
-    fn specs(&self) -> Vec<ToolSpec> {
-        self.inner
-            .specs()
-            .into_iter()
-            .map(|mut spec| {
+    fn specs(&self) -> Arc<[Arc<ToolSpec>]> {
+        let inner_specs = self.inner.specs();
+        {
+            let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_in, cached_out)) = guard.as_ref()
+                && Arc::ptr_eq(cached_in, &inner_specs)
+            {
+                return Arc::clone(cached_out);
+            }
+        }
+        let out: Arc<[Arc<ToolSpec>]> = inner_specs
+            .iter()
+            .map(|spec| {
                 if let Some(new_name) = self.forward.get(&spec.name) {
-                    spec.name = new_name.clone();
+                    let mut cloned = (**spec).clone();
+                    cloned.name = new_name.clone();
+                    Arc::new(cloned)
+                } else {
+                    Arc::clone(spec)
                 }
-                spec
             })
-            .collect()
+            .collect();
+        *self.cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((inner_specs, Arc::clone(&out)));
+        out
     }
 
     fn get(&self, name: &ToolName) -> Option<Arc<dyn Tool>> {
@@ -2837,15 +2977,13 @@ impl Tool for RewrittenTool {
         &self.public_spec
     }
 
-    fn current_spec(&self) -> Option<ToolSpec> {
-        let inner_current = self.inner.current_spec()?;
-        Some(ToolSpec {
-            name: self.public_spec.name.clone(),
-            description: inner_current.description,
-            input_schema: inner_current.input_schema,
-            output_schema: inner_current.output_schema,
-            annotations: inner_current.annotations,
-            metadata: inner_current.metadata,
+    fn dynamic_spec(&self) -> Option<Option<Arc<ToolSpec>>> {
+        self.inner.dynamic_spec().map(|opt| {
+            opt.map(|inner_current| {
+                let mut spec = (*inner_current).clone();
+                spec.name = self.public_spec.name.clone();
+                Arc::new(spec)
+            })
         })
     }
 
@@ -2894,22 +3032,32 @@ impl Tool for RewrittenTool {
 /// The `catalog_recovers_from_panicked_writer` test exercises the recovery
 /// path; if you change a write critical section, re-check that it still
 /// computes-then-mutates.
+struct CatalogState {
+    tools: BTreeMap<ToolName, RegisteredTool>,
+    static_specs: OnceLock<Option<Arc<[Arc<ToolSpec>]>>>,
+}
+
 struct ToolMap {
-    inner: std::sync::RwLock<BTreeMap<ToolName, Arc<dyn Tool>>>,
+    inner: std::sync::RwLock<CatalogState>,
 }
 
 impl ToolMap {
     fn new() -> Self {
+        let static_specs = OnceLock::new();
+        let _ = static_specs.set(Some(empty_specs_arc()));
         Self {
-            inner: std::sync::RwLock::new(BTreeMap::new()),
+            inner: std::sync::RwLock::new(CatalogState {
+                tools: BTreeMap::new(),
+                static_specs,
+            }),
         }
     }
 
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, BTreeMap<ToolName, Arc<dyn Tool>>> {
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, CatalogState> {
         self.inner.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn write(&self) -> std::sync::RwLockWriteGuard<'_, BTreeMap<ToolName, Arc<dyn Tool>>> {
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, CatalogState> {
         self.inner.write().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -2986,9 +3134,11 @@ impl CatalogWriter {
     /// Inserts or replaces a tool. Emits a single-entry catalog event with
     /// the tool's name in `added` (new) or `changed` (replaced).
     pub fn upsert(&self, tool: Arc<dyn Tool>) {
-        let name = tool.spec().name.clone();
+        let entry = RegisteredTool::new(tool);
+        let name = entry.static_spec.name.clone();
         let mut guard = self.inner.tools.write();
-        let existed = guard.insert(name.clone(), tool).is_some();
+        let existed = guard.tools.insert(name.clone(), entry).is_some();
+        guard.static_specs = OnceLock::new();
         drop(guard);
         let mut event = ToolCatalogEvent::new(self.inner.source_id.clone());
         if existed {
@@ -3003,7 +3153,10 @@ impl CatalogWriter {
     /// `removed` if it existed.
     pub fn remove(&self, name: &ToolName) -> bool {
         let mut guard = self.inner.tools.write();
-        let removed = guard.remove(name).is_some();
+        let removed = guard.tools.remove(name).is_some();
+        if removed {
+            guard.static_specs = OnceLock::new();
+        }
         drop(guard);
         if removed {
             let mut event = ToolCatalogEvent::new(self.inner.source_id.clone());
@@ -3016,33 +3169,37 @@ impl CatalogWriter {
     /// Atomically replaces the entire tool set. Emits one catalog event
     /// describing the diff against the previous contents.
     pub fn replace_all(&self, tools: impl IntoIterator<Item = Arc<dyn Tool>>) {
-        let new_map: BTreeMap<ToolName, Arc<dyn Tool>> = tools
+        let new_map: BTreeMap<ToolName, RegisteredTool> = tools
             .into_iter()
-            .map(|tool| (tool.spec().name.clone(), tool))
+            .map(|tool| {
+                let entry = RegisteredTool::new(tool);
+                (entry.static_spec.name.clone(), entry)
+            })
             .collect();
 
         let mut guard = self.inner.tools.write();
         let mut event = ToolCatalogEvent::new(self.inner.source_id.clone());
 
-        for (name, new_tool) in new_map.iter() {
-            match guard.get(name) {
+        for (name, new_entry) in new_map.iter() {
+            match guard.tools.get(name) {
                 None => event.added.push(name.0.clone()),
                 Some(existing)
-                    if !Arc::ptr_eq(existing, new_tool)
-                        && existing.current_spec() != new_tool.current_spec() =>
+                    if !Arc::ptr_eq(&existing.tool, &new_entry.tool)
+                        && existing.tool.current_spec() != new_entry.tool.current_spec() =>
                 {
                     event.changed.push(name.0.clone());
                 }
                 Some(_) => {}
             }
         }
-        for name in guard.keys() {
+        for name in guard.tools.keys() {
             if !new_map.contains_key(name) {
                 event.removed.push(name.0.clone());
             }
         }
 
-        *guard = new_map;
+        guard.tools = new_map;
+        guard.static_specs = OnceLock::new();
         drop(guard);
 
         if !event.added.is_empty() || !event.removed.is_empty() || !event.changed.is_empty() {
@@ -3090,17 +3247,24 @@ impl Clone for CatalogReader {
 }
 
 impl ToolSource for CatalogReader {
-    fn specs(&self) -> Vec<ToolSpec> {
-        self.inner
-            .tools
-            .read()
-            .values()
-            .filter_map(|tool| tool.current_spec())
-            .collect()
+    fn specs(&self) -> Arc<[Arc<ToolSpec>]> {
+        let guard = self.inner.tools.read();
+        if let Some(static_specs) = guard
+            .static_specs
+            .get_or_init(|| build_static_specs(&guard.tools))
+        {
+            return Arc::clone(static_specs);
+        }
+        resolve_specs(&guard.tools)
     }
 
     fn get(&self, name: &ToolName) -> Option<Arc<dyn Tool>> {
-        self.inner.tools.read().get(name).cloned()
+        self.inner
+            .tools
+            .read()
+            .tools
+            .get(name)
+            .map(|entry| Arc::clone(&entry.tool))
     }
 
     fn drain_catalog_events(&self) -> Vec<ToolCatalogEvent> {
@@ -3338,7 +3502,7 @@ pub enum ToolExecutionOutcome {
 #[async_trait]
 pub trait ToolExecutor: Send + Sync {
     /// Returns the current specification for every available tool.
-    fn specs(&self) -> Vec<ToolSpec>;
+    fn specs(&self) -> Arc<[Arc<ToolSpec>]>;
 
     /// Drains any pending dynamic catalog events.
     ///
@@ -3401,7 +3565,7 @@ impl<T> ToolExecutor for Arc<T>
 where
     T: ToolExecutor + ?Sized,
 {
-    fn specs(&self) -> Vec<ToolSpec> {
+    fn specs(&self) -> Arc<[Arc<ToolSpec>]> {
         (**self).specs()
     }
 
@@ -3459,10 +3623,13 @@ pub enum CollisionPolicy {
 /// let executor = BasicToolExecutor::new([static_registry]);
 /// // Pass `executor` to the agent loop.
 /// ```
+type FederatedSpecCache = Mutex<Option<(Vec<Arc<[Arc<ToolSpec>]>>, Arc<[Arc<ToolSpec>]>)>>;
+
 pub struct BasicToolExecutor {
     sources: Vec<Arc<dyn ToolSource>>,
     collision: CollisionPolicy,
     output_truncation: Option<Arc<dyn ToolOutputTruncationStrategy>>,
+    specs_cache: FederatedSpecCache,
 }
 
 impl BasicToolExecutor {
@@ -3472,6 +3639,7 @@ impl BasicToolExecutor {
             sources: sources.into_iter().collect(),
             collision: CollisionPolicy::default(),
             output_truncation: None,
+            specs_cache: Mutex::new(None),
         }
     }
 
@@ -3484,6 +3652,7 @@ impl BasicToolExecutor {
     /// multiple sources.
     pub fn with_collision_policy(mut self, policy: CollisionPolicy) -> Self {
         self.collision = policy;
+        self.specs_cache = Mutex::new(None);
         self
     }
 
@@ -3509,41 +3678,89 @@ impl BasicToolExecutor {
 
     /// Returns the [`ToolSpec`] for every tool across all sources, deduped
     /// by [`CollisionPolicy`].
-    pub fn specs(&self) -> Vec<ToolSpec> {
+    pub fn specs(&self) -> Arc<[Arc<ToolSpec>]> {
         match self.sources.as_slice() {
-            [] => Vec::new(),
+            [] => empty_specs_arc(),
             [only] => {
-                let mut specs = only.specs();
-                if specs.len() > 1 {
-                    let mut seen = std::collections::HashSet::with_capacity(specs.len());
-                    specs.retain(|spec| seen.insert(spec.name.clone()));
+                let specs = only.specs();
+                if specs.len() <= 1 {
+                    return specs;
                 }
-                specs
+                {
+                    let guard = self.specs_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some((cached_sources, cached_out)) = guard.as_ref()
+                        && cached_sources.len() == 1
+                        && Arc::ptr_eq(&cached_sources[0], &specs)
+                    {
+                        return Arc::clone(cached_out);
+                    }
+                }
+                let mut seen = std::collections::HashSet::with_capacity(specs.len());
+                let mut has_dup = false;
+                for spec in specs.iter() {
+                    if !seen.insert(spec.name.0.as_str()) {
+                        has_dup = true;
+                        break;
+                    }
+                }
+                let out = if !has_dup {
+                    Arc::clone(&specs)
+                } else {
+                    seen.clear();
+                    let deduped: Vec<Arc<ToolSpec>> = specs
+                        .iter()
+                        .filter(|spec| seen.insert(spec.name.0.as_str()))
+                        .cloned()
+                        .collect();
+                    Arc::from(deduped)
+                };
+                *self.specs_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((vec![specs], Arc::clone(&out)));
+                out
             }
             sources => {
-                let mut seen = BTreeSet::new();
-                let mut out = Vec::new();
+                let current: Vec<Arc<[Arc<ToolSpec>]>> =
+                    sources.iter().map(|s| s.specs()).collect();
+                {
+                    let guard = self.specs_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some((cached_sources, cached_out)) = guard.as_ref()
+                        && cached_sources.len() == current.len()
+                        && cached_sources
+                            .iter()
+                            .zip(current.iter())
+                            .all(|(a, b)| Arc::ptr_eq(a, b))
+                    {
+                        return Arc::clone(cached_out);
+                    }
+                }
+                let total_cap: usize = current.iter().map(|s| s.len()).sum();
+                let mut seen: std::collections::HashSet<&str> =
+                    std::collections::HashSet::with_capacity(total_cap);
+                let mut out = Vec::with_capacity(total_cap);
                 match self.collision {
                     CollisionPolicy::FirstWins => {
-                        for source in sources {
-                            for spec in source.specs() {
-                                if seen.insert(spec.name.clone()) {
-                                    out.push(spec);
+                        for specs in &current {
+                            for spec in specs.iter() {
+                                if seen.insert(spec.name.0.as_str()) {
+                                    out.push(Arc::clone(spec));
                                 }
                             }
                         }
                     }
                     CollisionPolicy::LastWins => {
-                        for source in sources.iter().rev() {
-                            for spec in source.specs() {
-                                if seen.insert(spec.name.clone()) {
-                                    out.push(spec);
+                        for specs in current.iter().rev() {
+                            for spec in specs.iter() {
+                                if seen.insert(spec.name.0.as_str()) {
+                                    out.push(Arc::clone(spec));
                                 }
                             }
                         }
                     }
                 }
-                out
+                let merged: Arc<[Arc<ToolSpec>]> = Arc::from(out);
+                *self.specs_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((current, Arc::clone(&merged)));
+                merged
             }
         }
     }
@@ -3616,7 +3833,7 @@ impl BasicToolExecutor {
 
 #[async_trait]
 impl ToolExecutor for BasicToolExecutor {
-    fn specs(&self) -> Vec<ToolSpec> {
+    fn specs(&self) -> Arc<[Arc<ToolSpec>]> {
         BasicToolExecutor::specs(self)
     }
 
@@ -3942,8 +4159,8 @@ mod tests {
             &self.spec
         }
 
-        fn current_spec(&self) -> Option<ToolSpec> {
-            None
+        fn dynamic_spec(&self) -> Option<Option<Arc<ToolSpec>>> {
+            Some(None)
         }
 
         async fn invoke(
@@ -4014,7 +4231,7 @@ mod tests {
             &self.spec
         }
 
-        fn current_spec(&self) -> Option<ToolSpec> {
+        fn dynamic_spec(&self) -> Option<Option<Arc<ToolSpec>>> {
             panic!("PanickingSpecTool::current_spec");
         }
 
@@ -4139,7 +4356,7 @@ mod tests {
     #[test]
     fn prefixed_rewrites_specs_and_resolves_lookups() {
         let source = registry_with(&["get_temp", "get_humidity"]).prefixed("weather");
-        let names: Vec<_> = source.specs().into_iter().map(|s| s.name.0).collect();
+        let names: Vec<_> = source.specs().iter().map(|s| s.name.0.clone()).collect();
         assert_eq!(names, vec!["weather_get_humidity", "weather_get_temp"]);
 
         assert!(source.get(&ToolName::new("weather_get_temp")).is_some());
@@ -4680,7 +4897,7 @@ mod tests {
     fn filtered_hides_tools_rejected_by_predicate() {
         let source = registry_with(&["safe", "danger_drop", "danger_delete"])
             .filtered(|name| !name.0.starts_with("danger_"));
-        let names: Vec<_> = source.specs().into_iter().map(|s| s.name.0).collect();
+        let names: Vec<_> = source.specs().iter().map(|s| s.name.0.clone()).collect();
         assert_eq!(names, vec!["safe"]);
 
         assert!(source.get(&ToolName::new("safe")).is_some());
@@ -4701,7 +4918,7 @@ mod tests {
     fn renamed_remaps_specs_and_lookups() {
         let source = registry_with(&["legacy_name", "passthrough"])
             .renamed([(ToolName::new("legacy_name"), ToolName::new("modern_name"))]);
-        let mut names: Vec<_> = source.specs().into_iter().map(|s| s.name.0).collect();
+        let mut names: Vec<_> = source.specs().iter().map(|s| s.name.0.clone()).collect();
         names.sort();
         assert_eq!(names, vec!["modern_name", "passthrough"]);
 
@@ -4760,7 +4977,7 @@ mod tests {
         let source = registry_with(&["read_file", "write_file", "delete_file"])
             .filtered(|name| name.0 != "delete_file")
             .prefixed("fs");
-        let mut names: Vec<_> = source.specs().into_iter().map(|s| s.name.0).collect();
+        let mut names: Vec<_> = source.specs().iter().map(|s| s.name.0.clone()).collect();
         names.sort();
         assert_eq!(names, vec!["fs_read_file", "fs_write_file"]);
     }
@@ -4793,5 +5010,80 @@ mod tests {
             specs.iter().filter(|s| s.name.0 == "modern_name").count(),
             1
         );
+    }
+
+    #[test]
+    fn basic_tool_executor_caches_static_specs_and_refreshes_dynamic_specs() {
+        let static_source = registry_with(&["alpha", "beta"]).prefixed("fs");
+        let static_exec =
+            BasicToolExecutor::new(vec![Arc::new(static_source) as Arc<dyn ToolSource>]);
+        let first = static_exec.specs();
+        let second = static_exec.specs();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "static specs should reuse the cached Arc<[Arc<ToolSpec>]>"
+        );
+        assert!(Arc::ptr_eq(&first[0], &second[0]));
+
+        struct DynamicDescTool {
+            spec: ToolSpec,
+            version: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        #[async_trait]
+        impl Tool for DynamicDescTool {
+            fn spec(&self) -> &ToolSpec {
+                &self.spec
+            }
+            fn dynamic_spec(&self) -> Option<Option<Arc<ToolSpec>>> {
+                let v = self.version.load(std::sync::atomic::Ordering::SeqCst);
+                let mut spec = self.spec.clone();
+                spec.description = format!("v{v}");
+                Some(Some(Arc::new(spec)))
+            }
+            async fn invoke(
+                &self,
+                request: ToolRequest,
+                _ctx: &mut ToolContext<'_>,
+            ) -> Result<ToolResult, ToolError> {
+                Ok(ToolResult::new(ToolResultPart::success(
+                    request.call_id,
+                    ToolOutput::text("ok"),
+                )))
+            }
+        }
+
+        let version = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let mut reg = ToolRegistry::new();
+        reg.register(DynamicDescTool {
+            spec: ToolSpec::new(ToolName::new("dyn"), "v0", json!({"type": "object"})),
+            version: Arc::clone(&version),
+        });
+        let dyn_exec = BasicToolExecutor::new(vec![Arc::new(reg) as Arc<dyn ToolSource>]);
+        assert_eq!(dyn_exec.specs()[0].description, "v1");
+        version.store(2, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(dyn_exec.specs()[0].description, "v2");
+    }
+
+    #[tokio::test]
+    async fn in_memory_artifact_store_put_returns_metadata_and_retains_body() {
+        let store = InMemoryToolOutputArtifactStore::new();
+        let body = "hello artifact body".to_owned();
+        let ctx = ToolOutputTruncationContext {
+            tool_name: ToolName::new("read_file"),
+            call_id: ToolCallId::new("c1"),
+            session_id: SessionId::new("s1"),
+            turn_id: TurnId::new("t1"),
+            tool_spec: ToolSpec::new(
+                ToolName::new("read_file"),
+                "read",
+                json!({"type": "object"}),
+            ),
+        };
+        let meta = store.put(&ctx, body.clone(), body.len()).await.unwrap();
+        assert_eq!(meta.original_bytes, body.len());
+        assert_eq!(meta.tool_name, ctx.tool_name);
+        let slice = store.read(&meta.id, 0, body.len() + 10).await.unwrap();
+        assert_eq!(slice.content, body);
+        assert!(slice.eof);
     }
 }

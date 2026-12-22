@@ -296,13 +296,17 @@ fn request(transcript: &[Item], turn: &str) -> TurnRequest {
     TurnRequest {
         session_id: SessionId::new("live-ws"),
         turn_id: TurnId::new(turn),
-        transcript: transcript.to_vec(),
-        available_tools: vec![checked(
+        transcript: transcript
+            .iter()
+            .cloned()
+            .map(std::sync::Arc::new)
+            .collect(),
+        available_tools: std::sync::Arc::from([std::sync::Arc::new(checked(
             serde_json::from_value(
                 json!({"name":"read_probe", "description":"Read the probe value. Call exactly once when asked to read it.", "metadata":{},"annotations":{"read_only_hint":true,"destructive_hint":false,"idempotent_hint":true,"needs_approval_hint":false,"supports_streaming_hint":false},"input_schema":{"type":"object","properties":{},"required":[],"additionalProperties":false}}),
             ),
             "probe tool specification",
-        )],
+        ))]),
         cache: None,
         metadata: MetadataMap::new(),
     }
@@ -322,8 +326,8 @@ async fn run_turn(
                 Some(ModelTurnEvent::Finished(result)) => {
                     // Same authoritative reduction as LoopDriver: preserve all output items and
                     // opaque continuation metadata, not a hand-built assistant/tool-call replay.
-                    transcript.extend(result.output_items.clone());
-                    return result;
+                    transcript.extend(result.output_items.iter().map(|item| (**item).clone()));
+                    return *result;
                 }
                 Some(_) => {}
                 None => panic!("model stream ended before Finished"),
