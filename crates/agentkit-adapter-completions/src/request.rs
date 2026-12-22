@@ -371,6 +371,10 @@ enum ItemMapping {
         /// Starting block index inside `UserContent::Parts` when merged into a
         /// preceding `User` message; `0` otherwise.
         block_offset: usize,
+        /// True when the wire message emits `tool_calls` separately after
+        /// `content`, so the final content block does not represent the end of
+        /// the entire item.
+        ends_with_tool_calls: bool,
         parts: PartBlockMap,
     },
     ToolResults {
@@ -424,6 +428,7 @@ fn build_messages<'a>(
                     item_map.push(ItemMapping::Single {
                         message_index,
                         block_offset: 0,
+                        ends_with_tool_calls: false,
                         parts: PartBlockMap::Single { last_emitted_part },
                     });
                 }
@@ -438,6 +443,7 @@ fn build_messages<'a>(
                     item_map.push(ItemMapping::Single {
                         message_index,
                         block_offset: 0,
+                        ends_with_tool_calls: false,
                         parts: PartBlockMap::Single { last_emitted_part },
                     });
                 }
@@ -450,6 +456,7 @@ fn build_messages<'a>(
                     item_map.push(ItemMapping::Single {
                         message_index,
                         block_offset: 0,
+                        ends_with_tool_calls: false,
                         parts,
                     });
                 }
@@ -464,6 +471,7 @@ fn build_messages<'a>(
                     item_map.push(ItemMapping::Single {
                         message_index,
                         block_offset: 0,
+                        ends_with_tool_calls: false,
                         parts: PartBlockMap::Single { last_emitted_part },
                     });
                 }
@@ -471,11 +479,16 @@ fn build_messages<'a>(
             ItemKind::Assistant => {
                 if let Some((message, parts)) = build_assistant_message(item, track_item_map)? {
                     let message_index = messages.len();
+                    let ends_with_tool_calls = matches!(
+                        &message,
+                        ChatMessage::Assistant { tool_calls, .. } if !tool_calls.is_empty()
+                    );
                     messages.push(message);
                     if track_item_map {
                         item_map.push(ItemMapping::Single {
                             message_index,
                             block_offset: 0,
+                            ends_with_tool_calls,
                             parts,
                         });
                     }
@@ -977,8 +990,12 @@ fn resolve_item_target(item_map: &[ItemMapping], target_index: usize) -> Option<
             ItemMapping::Single {
                 message_index,
                 block_offset,
+                ends_with_tool_calls,
                 parts,
             } => {
+                if *ends_with_tool_calls {
+                    return None;
+                }
                 let relative = parts.resolve_relative(None)?;
                 return Some((*message_index, block_offset.checked_add(relative)?));
             }
@@ -998,6 +1015,7 @@ fn resolve_part_target(
             message_index,
             block_offset,
             parts,
+            ..
         } => {
             if parts.block_count() == 0 {
                 return None;
@@ -1714,6 +1732,43 @@ mod tests {
             config: json!({"model": "claude-test"}),
         };
         assert!(build_request_body(&zero_budget, &req).is_err());
+
+        // Assistant item with text + tool call must reject required TranscriptItemEnd
+        // because tool calls are emitted separately after content; TranscriptPartEnd(0, 0)
+        // on the text part itself still succeeds.
+        let assistant_with_call = turn_request(
+            vec![Item::new(
+                ItemKind::Assistant,
+                vec![
+                    Part::text("Let me check."),
+                    Part::ToolCall(ToolCallPart::new("call-1", "search", json!({"q": "x"}))),
+                ],
+            )],
+            Vec::new(),
+        );
+        let item_end_on_tool_call = ExplicitCacheProvider {
+            strict: false,
+            breakpoints: vec![PromptCacheBreakpoint::TranscriptItemEnd { index: 0 }],
+            required: true,
+            max_breakpoints: 4,
+            config: json!({"model": "claude-test"}),
+        };
+        assert!(build_request_body(&item_end_on_tool_call, &assistant_with_call).is_err());
+        let part_end_on_text = ExplicitCacheProvider {
+            strict: false,
+            breakpoints: vec![PromptCacheBreakpoint::TranscriptPartEnd {
+                item_index: 0,
+                part_index: 0,
+            }],
+            required: true,
+            max_breakpoints: 4,
+            config: json!({"model": "claude-test"}),
+        };
+        let body = build_request_body(&part_end_on_text, &assistant_with_call).unwrap();
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
     }
 
     #[test]
