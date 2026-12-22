@@ -1,13 +1,17 @@
+use std::borrow::Cow;
+use std::sync::OnceLock;
+
 use agentkit_core::{Item, ItemKind, Modality, Part, PartKind};
 use agentkit_loop::{
     LoopError, PromptCacheBreakpoint, PromptCacheMode, PromptCacheRequest, PromptCacheRetention,
     PromptCacheStrategy, TurnRequest,
 };
 use agentkit_tools_core::ToolSpec;
-use serde_json::{Map, Value, json};
+use serde::Serialize;
+use serde_json::{Map, Value};
 use thiserror::Error;
 
-use crate::config::{AnthropicConfig, ThinkingConfig};
+use crate::config::{AnthropicConfig, AnthropicMcpServer, ThinkingConfig};
 use crate::media::{file_to_content, media_to_content};
 
 /// Internal error produced while building a request body.
@@ -41,16 +45,486 @@ impl From<BuildError> for LoopError {
 /// Max `cache_control` breakpoints Anthropic accepts per request.
 const MAX_CACHE_BREAKPOINTS: usize = 4;
 
-/// Builds the Messages API request body for a turn.
-pub(crate) fn build_request_body(
-    config: &AnthropicConfig,
-    request: &TurnRequest,
-) -> Result<Value, BuildError> {
+/// Returns `true` when `serde_json::Map` preserves insertion order
+/// (`serde_json/preserve_order` feature active) rather than sorting keys.
+fn map_preserves_insertion_order() -> bool {
+    static PRESERVES: OnceLock<bool> = OnceLock::new();
+    *PRESERVES.get_or_init(|| {
+        let mut map = Map::new();
+        map.insert("b".into(), Value::Null);
+        map.insert("a".into(), Value::Null);
+        map.keys().next().map(String::as_str) == Some("b")
+    })
+}
+
+#[derive(Clone, Copy)]
+struct CacheControl {
+    ttl: Option<&'static str>,
+    kind: &'static str,
+}
+
+impl CacheControl {
+    fn ephemeral(ttl: Option<&'static str>) -> Self {
+        Self {
+            ttl,
+            kind: "ephemeral",
+        }
+    }
+}
+
+impl Serialize for CacheControl {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let len = 1 + usize::from(self.ttl.is_some());
+        let mut map = serializer.serialize_map(Some(len))?;
+        if map_preserves_insertion_order() {
+            map.serialize_entry("type", self.kind)?;
+            if let Some(ttl) = self.ttl {
+                map.serialize_entry("ttl", ttl)?;
+            }
+        } else {
+            if let Some(ttl) = self.ttl {
+                map.serialize_entry("ttl", ttl)?;
+            }
+            map.serialize_entry("type", self.kind)?;
+        }
+        map.end()
+    }
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ToolResultContent<'a> {
+    Text(&'a str),
+    Blocks(Vec<AnthropicBlock<'a>>),
+}
+
+// Serialized field order mirrors the active serde_json::Map ordering (sorted
+// BTreeMap vs preserve_order IndexMap) so prompt-cache prefix hashes stay
+// byte-for-byte identical to the legacy serde_json::Value encoder.
+enum AnthropicBlock<'a> {
+    Text {
+        cache_control: Option<CacheControl>,
+        text: Cow<'a, str>,
+        kind: &'static str,
+    },
+    Thinking {
+        cache_control: Option<CacheControl>,
+        signature: &'a str,
+        thinking: &'a str,
+        kind: &'static str,
+    },
+    RedactedThinking {
+        cache_control: Option<CacheControl>,
+        data: &'a str,
+        kind: &'static str,
+    },
+    ToolUse {
+        cache_control: Option<CacheControl>,
+        id: &'a str,
+        input: &'a Value,
+        name: &'a str,
+        kind: &'static str,
+    },
+    ToolResult {
+        cache_control: Option<CacheControl>,
+        content: ToolResultContent<'a>,
+        is_error: bool,
+        tool_use_id: &'a str,
+        kind: &'static str,
+    },
+    Raw(Value),
+}
+
+impl Serialize for AnthropicBlock<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let preserve = map_preserves_insertion_order();
+        match self {
+            Self::Text {
+                cache_control,
+                text,
+                kind,
+            } => {
+                let mut map =
+                    serializer.serialize_map(Some(2 + usize::from(cache_control.is_some())))?;
+                if preserve {
+                    map.serialize_entry("type", kind)?;
+                    map.serialize_entry("text", text)?;
+                    if let Some(cc) = cache_control {
+                        map.serialize_entry("cache_control", cc)?;
+                    }
+                } else {
+                    if let Some(cc) = cache_control {
+                        map.serialize_entry("cache_control", cc)?;
+                    }
+                    map.serialize_entry("text", text)?;
+                    map.serialize_entry("type", kind)?;
+                }
+                map.end()
+            }
+            Self::Thinking {
+                cache_control,
+                signature,
+                thinking,
+                kind,
+            } => {
+                let mut map =
+                    serializer.serialize_map(Some(3 + usize::from(cache_control.is_some())))?;
+                if preserve {
+                    map.serialize_entry("type", kind)?;
+                    map.serialize_entry("thinking", thinking)?;
+                    map.serialize_entry("signature", signature)?;
+                    if let Some(cc) = cache_control {
+                        map.serialize_entry("cache_control", cc)?;
+                    }
+                } else {
+                    if let Some(cc) = cache_control {
+                        map.serialize_entry("cache_control", cc)?;
+                    }
+                    map.serialize_entry("signature", signature)?;
+                    map.serialize_entry("thinking", thinking)?;
+                    map.serialize_entry("type", kind)?;
+                }
+                map.end()
+            }
+            Self::RedactedThinking {
+                cache_control,
+                data,
+                kind,
+            } => {
+                let mut map =
+                    serializer.serialize_map(Some(2 + usize::from(cache_control.is_some())))?;
+                if preserve {
+                    map.serialize_entry("type", kind)?;
+                    map.serialize_entry("data", data)?;
+                    if let Some(cc) = cache_control {
+                        map.serialize_entry("cache_control", cc)?;
+                    }
+                } else {
+                    if let Some(cc) = cache_control {
+                        map.serialize_entry("cache_control", cc)?;
+                    }
+                    map.serialize_entry("data", data)?;
+                    map.serialize_entry("type", kind)?;
+                }
+                map.end()
+            }
+            Self::ToolUse {
+                cache_control,
+                id,
+                input,
+                name,
+                kind,
+            } => {
+                let mut map =
+                    serializer.serialize_map(Some(4 + usize::from(cache_control.is_some())))?;
+                if preserve {
+                    map.serialize_entry("type", kind)?;
+                    map.serialize_entry("id", id)?;
+                    map.serialize_entry("name", name)?;
+                    map.serialize_entry("input", input)?;
+                    if let Some(cc) = cache_control {
+                        map.serialize_entry("cache_control", cc)?;
+                    }
+                } else {
+                    if let Some(cc) = cache_control {
+                        map.serialize_entry("cache_control", cc)?;
+                    }
+                    map.serialize_entry("id", id)?;
+                    map.serialize_entry("input", input)?;
+                    map.serialize_entry("name", name)?;
+                    map.serialize_entry("type", kind)?;
+                }
+                map.end()
+            }
+            Self::ToolResult {
+                cache_control,
+                content,
+                is_error,
+                tool_use_id,
+                kind,
+            } => {
+                let mut map = serializer.serialize_map(Some(
+                    3 + usize::from(*is_error) + usize::from(cache_control.is_some()),
+                ))?;
+                if preserve {
+                    map.serialize_entry("type", kind)?;
+                    map.serialize_entry("tool_use_id", tool_use_id)?;
+                    map.serialize_entry("content", content)?;
+                    if *is_error {
+                        map.serialize_entry("is_error", is_error)?;
+                    }
+                    if let Some(cc) = cache_control {
+                        map.serialize_entry("cache_control", cc)?;
+                    }
+                } else {
+                    if let Some(cc) = cache_control {
+                        map.serialize_entry("cache_control", cc)?;
+                    }
+                    map.serialize_entry("content", content)?;
+                    if *is_error {
+                        map.serialize_entry("is_error", is_error)?;
+                    }
+                    map.serialize_entry("tool_use_id", tool_use_id)?;
+                    map.serialize_entry("type", kind)?;
+                }
+                map.end()
+            }
+            Self::Raw(value) => value.serialize(serializer),
+        }
+    }
+}
+
+impl<'a> AnthropicBlock<'a> {
+    fn text(text: impl Into<Cow<'a, str>>) -> Self {
+        Self::Text {
+            kind: "text",
+            text: text.into(),
+            cache_control: None,
+        }
+    }
+
+    fn attach_cache_control(&mut self, ttl: Option<&'static str>) {
+        let cc = CacheControl::ephemeral(ttl);
+        match self {
+            Self::Text { cache_control, .. }
+            | Self::Thinking { cache_control, .. }
+            | Self::RedactedThinking { cache_control, .. }
+            | Self::ToolUse { cache_control, .. }
+            | Self::ToolResult { cache_control, .. } => *cache_control = Some(cc),
+            Self::Raw(value) => attach_cache_control_value(value, ttl),
+        }
+    }
+}
+
+enum AnthropicTool<'a> {
+    Function {
+        cache_control: Option<CacheControl>,
+        description: &'a str,
+        input_schema: &'a Value,
+        name: &'a str,
+    },
+    Server(Value),
+}
+
+impl Serialize for AnthropicTool<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        match self {
+            Self::Function {
+                cache_control,
+                description,
+                input_schema,
+                name,
+            } => {
+                let mut map =
+                    serializer.serialize_map(Some(3 + usize::from(cache_control.is_some())))?;
+                if map_preserves_insertion_order() {
+                    map.serialize_entry("name", name)?;
+                    map.serialize_entry("description", description)?;
+                    map.serialize_entry("input_schema", input_schema)?;
+                    if let Some(cc) = cache_control {
+                        map.serialize_entry("cache_control", cc)?;
+                    }
+                } else {
+                    if let Some(cc) = cache_control {
+                        map.serialize_entry("cache_control", cc)?;
+                    }
+                    map.serialize_entry("description", description)?;
+                    map.serialize_entry("input_schema", input_schema)?;
+                    map.serialize_entry("name", name)?;
+                }
+                map.end()
+            }
+            Self::Server(value) => value.serialize(serializer),
+        }
+    }
+}
+
+impl AnthropicTool<'_> {
+    fn attach_cache_control(&mut self, ttl: Option<&'static str>) {
+        let cc = CacheControl::ephemeral(ttl);
+        match self {
+            Self::Function { cache_control, .. } => *cache_control = Some(cc),
+            Self::Server(value) => attach_cache_control_value(value, ttl),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct RequestMetadata<'a> {
+    user_id: &'a str,
+}
+
+struct OutputConfigWire {
+    effort: Option<&'static str>,
+    format: Option<Value>,
+}
+
+impl Serialize for OutputConfigWire {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let len = usize::from(self.effort.is_some()) + usize::from(self.format.is_some());
+        let mut map = serializer.serialize_map(Some(len))?;
+        if map_preserves_insertion_order() {
+            if let Some(format) = &self.format {
+                map.serialize_entry("format", format)?;
+            }
+            if let Some(effort) = self.effort {
+                map.serialize_entry("effort", effort)?;
+            }
+        } else {
+            if let Some(effort) = self.effort {
+                map.serialize_entry("effort", effort)?;
+            }
+            if let Some(format) = &self.format {
+                map.serialize_entry("format", format)?;
+            }
+        }
+        map.end()
+    }
+}
+
+struct McpServersSlice<'a>(&'a [AnthropicMcpServer]);
+
+impl Serialize for McpServersSlice<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for server in self.0 {
+            seq.serialize_element(&server.0)?;
+        }
+        seq.end()
+    }
+}
+
+struct AnthropicWireRequest<'a> {
+    container: Option<&'a str>,
+    max_tokens: u32,
+    mcp_servers: Option<McpServersSlice<'a>>,
+    messages: Vec<Message<'a>>,
+    metadata: Option<RequestMetadata<'a>>,
+    model: &'a str,
+    output_config: Option<OutputConfigWire>,
+    service_tier: Option<&'static str>,
+    stop_sequences: Option<&'a [String]>,
+    stream: bool,
+    system: Vec<AnthropicBlock<'a>>,
+    temperature: Option<Value>,
+    thinking: Option<Value>,
+    tool_choice: Option<Value>,
+    tools: Vec<AnthropicTool<'a>>,
+    top_k: Option<u32>,
+    top_p: Option<Value>,
+}
+
+impl Serialize for AnthropicWireRequest<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        if map_preserves_insertion_order() {
+            map.serialize_entry("model", self.model)?;
+            map.serialize_entry("max_tokens", &self.max_tokens)?;
+            if !self.system.is_empty() {
+                map.serialize_entry("system", &self.system)?;
+            }
+            map.serialize_entry("messages", &self.messages)?;
+            if !self.tools.is_empty() {
+                map.serialize_entry("tools", &self.tools)?;
+            }
+            if let Some(tool_choice) = &self.tool_choice {
+                map.serialize_entry("tool_choice", tool_choice)?;
+            }
+            if let Some(temperature) = &self.temperature {
+                map.serialize_entry("temperature", temperature)?;
+            }
+            if let Some(top_p) = &self.top_p {
+                map.serialize_entry("top_p", top_p)?;
+            }
+            if let Some(top_k) = self.top_k {
+                map.serialize_entry("top_k", &top_k)?;
+            }
+            if let Some(stop_sequences) = self.stop_sequences {
+                map.serialize_entry("stop_sequences", stop_sequences)?;
+            }
+            if let Some(thinking) = &self.thinking {
+                map.serialize_entry("thinking", thinking)?;
+            }
+            if let Some(service_tier) = self.service_tier {
+                map.serialize_entry("service_tier", service_tier)?;
+            }
+            if let Some(metadata) = &self.metadata {
+                map.serialize_entry("metadata", metadata)?;
+            }
+            if let Some(container) = self.container {
+                map.serialize_entry("container", container)?;
+            }
+            if let Some(output_config) = &self.output_config {
+                map.serialize_entry("output_config", output_config)?;
+            }
+            if let Some(mcp_servers) = &self.mcp_servers {
+                map.serialize_entry("mcp_servers", mcp_servers)?;
+            }
+            map.serialize_entry("stream", &self.stream)?;
+        } else {
+            if let Some(container) = self.container {
+                map.serialize_entry("container", container)?;
+            }
+            map.serialize_entry("max_tokens", &self.max_tokens)?;
+            if let Some(mcp_servers) = &self.mcp_servers {
+                map.serialize_entry("mcp_servers", mcp_servers)?;
+            }
+            map.serialize_entry("messages", &self.messages)?;
+            if let Some(metadata) = &self.metadata {
+                map.serialize_entry("metadata", metadata)?;
+            }
+            map.serialize_entry("model", self.model)?;
+            if let Some(output_config) = &self.output_config {
+                map.serialize_entry("output_config", output_config)?;
+            }
+            if let Some(service_tier) = self.service_tier {
+                map.serialize_entry("service_tier", service_tier)?;
+            }
+            if let Some(stop_sequences) = self.stop_sequences {
+                map.serialize_entry("stop_sequences", stop_sequences)?;
+            }
+            map.serialize_entry("stream", &self.stream)?;
+            if !self.system.is_empty() {
+                map.serialize_entry("system", &self.system)?;
+            }
+            if let Some(temperature) = &self.temperature {
+                map.serialize_entry("temperature", temperature)?;
+            }
+            if let Some(thinking) = &self.thinking {
+                map.serialize_entry("thinking", thinking)?;
+            }
+            if let Some(tool_choice) = &self.tool_choice {
+                map.serialize_entry("tool_choice", tool_choice)?;
+            }
+            if !self.tools.is_empty() {
+                map.serialize_entry("tools", &self.tools)?;
+            }
+            if let Some(top_k) = self.top_k {
+                map.serialize_entry("top_k", &top_k)?;
+            }
+            if let Some(top_p) = &self.top_p {
+                map.serialize_entry("top_p", top_p)?;
+            }
+        }
+        map.end()
+    }
+}
+
+fn build_wire_request<'a>(
+    config: &'a AnthropicConfig,
+    request: &'a TurnRequest,
+) -> Result<AnthropicWireRequest<'a>, BuildError> {
     validate_thinking_budget(config)?;
 
     // Split the transcript up front into system blocks + interleaved messages.
-    let mut system_blocks: Vec<Value> = Vec::new();
-    let mut messages: Vec<Message> = Vec::new();
+    let mut system_blocks: Vec<AnthropicBlock<'a>> = Vec::new();
+    let mut messages: Vec<Message<'a>> = Vec::new();
 
     for item in &request.transcript {
         match item.kind {
@@ -88,88 +562,76 @@ pub(crate) fn build_request_body(
     }
 
     // Synthesize tools
-    let mut tools: Vec<Value> = request
-        .available_tools
-        .iter()
-        .map(build_tool_spec)
-        .collect::<Result<_, _>>()?;
+    let mut tools: Vec<AnthropicTool<'a>> =
+        Vec::with_capacity(request.available_tools.len() + config.server_tools.len());
+    for spec in &request.available_tools {
+        tools.push(build_tool_spec(spec)?);
+    }
     for server_tool in &config.server_tools {
-        tools.push(server_tool.to_tool_json());
+        tools.push(AnthropicTool::Server(server_tool.to_tool_json()));
     }
 
     // Apply prompt caching (may mutate tools/system/messages)
     apply_prompt_cache(&mut system_blocks, &mut messages, &mut tools, request)?;
 
-    // Assemble body
-    let mut body = Map::new();
-    body.insert("model".into(), Value::String(config.model.clone()));
-    body.insert("max_tokens".into(), Value::from(config.max_tokens));
+    let output_config = match (&config.output_format, config.output_effort) {
+        (Some(format), effort) => Some(OutputConfigWire {
+            format: Some(format.to_json()),
+            effort: effort.map(|e| e.as_str()),
+        }),
+        (None, Some(effort)) => Some(OutputConfigWire {
+            format: None,
+            effort: Some(effort.as_str()),
+        }),
+        (None, None) => None,
+    };
 
-    if !system_blocks.is_empty() {
-        body.insert("system".into(), Value::Array(system_blocks));
-    }
-    body.insert(
-        "messages".into(),
-        Value::Array(messages.into_iter().map(Message::into_value).collect()),
-    );
-    if !tools.is_empty() {
-        body.insert("tools".into(), Value::Array(tools));
-    }
+    Ok(AnthropicWireRequest {
+        model: config.model.as_str(),
+        max_tokens: config.max_tokens,
+        system: system_blocks,
+        messages,
+        tools,
+        tool_choice: config
+            .tool_choice
+            .as_ref()
+            .map(|c| c.to_json(config.disable_parallel_tool_use)),
+        temperature: config.temperature.map(|t| json_number(t as f64)),
+        top_p: config.top_p.map(|p| json_number(p as f64)),
+        top_k: config.top_k,
+        stop_sequences: config.stop_sequences.as_deref(),
+        thinking: config.thinking.as_ref().map(|t| t.to_json()),
+        service_tier: config.service_tier.map(|t| t.as_str()),
+        metadata: config
+            .metadata_user_id
+            .as_deref()
+            .map(|user_id| RequestMetadata { user_id }),
+        container: config.container.as_deref(),
+        output_config,
+        mcp_servers: (!config.mcp_servers.is_empty())
+            .then_some(McpServersSlice(&config.mcp_servers)),
+        stream: config.streaming,
+    })
+}
 
-    if let Some(choice) = &config.tool_choice {
-        body.insert(
-            "tool_choice".into(),
-            choice.to_json(config.disable_parallel_tool_use),
-        );
-    }
+/// Encodes the Messages API request body directly to JSON bytes without
+/// materializing an intermediate `serde_json::Value` tree.
+pub(crate) fn encode_request_bytes(
+    config: &AnthropicConfig,
+    request: &TurnRequest,
+) -> Result<Vec<u8>, BuildError> {
+    let wire = build_wire_request(config, request)?;
+    Ok(serde_json::to_vec(&wire)?)
+}
 
-    if let Some(temp) = config.temperature {
-        body.insert("temperature".into(), json_number(temp as f64));
-    }
-    if let Some(top_p) = config.top_p {
-        body.insert("top_p".into(), json_number(top_p as f64));
-    }
-    if let Some(top_k) = config.top_k {
-        body.insert("top_k".into(), Value::from(top_k));
-    }
-    if let Some(stops) = &config.stop_sequences {
-        body.insert(
-            "stop_sequences".into(),
-            Value::Array(stops.iter().cloned().map(Value::String).collect()),
-        );
-    }
-    if let Some(thinking) = &config.thinking {
-        body.insert("thinking".into(), thinking.to_json());
-    }
-    if let Some(tier) = config.service_tier {
-        body.insert("service_tier".into(), Value::String(tier.as_str().into()));
-    }
-    if let Some(user_id) = &config.metadata_user_id {
-        body.insert("metadata".into(), json!({ "user_id": user_id }));
-    }
-    if let Some(container) = &config.container {
-        body.insert("container".into(), Value::String(container.clone()));
-    }
-    if let Some(format) = &config.output_format {
-        let mut oc = Map::new();
-        oc.insert("format".into(), format.to_json());
-        if let Some(effort) = config.output_effort {
-            oc.insert("effort".into(), Value::String(effort.as_str().into()));
-        }
-        body.insert("output_config".into(), Value::Object(oc));
-    } else if let Some(effort) = config.output_effort {
-        body.insert("output_config".into(), json!({ "effort": effort.as_str() }));
-    }
-    if !config.mcp_servers.is_empty() {
-        body.insert(
-            "mcp_servers".into(),
-            Value::Array(config.mcp_servers.iter().map(|s| s.0.clone()).collect()),
-        );
-    }
-
-    body.insert("stream".into(), Value::Bool(config.streaming));
-
-    Ok(Value::Object(body))
+/// Builds the Messages API request body as a `Value` (used by unit tests).
+#[cfg(test)]
+pub(crate) fn build_request_body(
+    config: &AnthropicConfig,
+    request: &TurnRequest,
+) -> Result<Value, BuildError> {
+    let wire = build_wire_request(config, request)?;
+    Ok(serde_json::to_value(&wire)?)
 }
 
 fn json_number(n: f64) -> Value {
@@ -193,17 +655,21 @@ fn validate_thinking_budget(config: &AnthropicConfig) -> Result<(), BuildError> 
 
 // --- System extraction ---
 
-fn extend_system_blocks(blocks: &mut Vec<Value>, item: &Item) -> Result<(), BuildError> {
+fn extend_system_blocks<'a>(
+    blocks: &mut Vec<AnthropicBlock<'a>>,
+    item: &'a Item,
+) -> Result<(), BuildError> {
     for part in &item.parts {
         match part {
-            Part::Text(text) => blocks.push(json!({ "type": "text", "text": text.text })),
-            Part::Structured(structured) => blocks.push(json!({
-                "type": "text",
-                "text": serde_json::to_string_pretty(&structured.value)?,
-            })),
+            Part::Text(text) => blocks.push(AnthropicBlock::text(text.text.as_str())),
+            Part::Structured(structured) => {
+                blocks.push(AnthropicBlock::text(serde_json::to_string_pretty(
+                    &structured.value,
+                )?));
+            }
             Part::Reasoning(reasoning) => {
                 if let Some(summary) = &reasoning.summary {
-                    blocks.push(json!({ "type": "text", "text": summary }));
+                    blocks.push(AnthropicBlock::text(summary.as_str()));
                 }
             }
             _ => {
@@ -219,8 +685,8 @@ fn extend_system_blocks(blocks: &mut Vec<Value>, item: &Item) -> Result<(), Buil
 
 // --- Notification (out-of-band side-channel) ---
 
-fn build_notification_block(parts: &[Part]) -> Result<Value, BuildError> {
-    let mut buf = String::new();
+fn build_notification_block<'a>(parts: &'a [Part]) -> Result<AnthropicBlock<'a>, BuildError> {
+    let mut buf = String::from("<system-reminder>\n");
     for part in parts {
         match part {
             Part::Text(text) => buf.push_str(&text.text),
@@ -240,30 +706,29 @@ fn build_notification_block(parts: &[Part]) -> Result<Value, BuildError> {
             }
         }
     }
-    Ok(json!({
-        "type": "text",
-        "text": format!("<system-reminder>\n{buf}\n</system-reminder>"),
-    }))
+    buf.push_str("\n</system-reminder>");
+    Ok(AnthropicBlock::text(buf))
 }
 
 // --- User / tool-result message content ---
 
-fn build_user_content(parts: &[Part]) -> Result<Vec<Value>, BuildError> {
+fn build_user_content<'a>(parts: &'a [Part]) -> Result<Vec<AnthropicBlock<'a>>, BuildError> {
     let mut blocks = Vec::new();
     for part in parts {
         match part {
-            Part::Text(text) => blocks.push(json!({ "type": "text", "text": text.text })),
-            Part::Structured(structured) => blocks.push(json!({
-                "type": "text",
-                "text": serde_json::to_string_pretty(&structured.value)?,
-            })),
+            Part::Text(text) => blocks.push(AnthropicBlock::text(text.text.as_str())),
+            Part::Structured(structured) => {
+                blocks.push(AnthropicBlock::text(serde_json::to_string_pretty(
+                    &structured.value,
+                )?));
+            }
             Part::Reasoning(reasoning) => {
                 if let Some(summary) = &reasoning.summary {
-                    blocks.push(json!({ "type": "text", "text": summary }));
+                    blocks.push(AnthropicBlock::text(summary.as_str()));
                 }
             }
-            Part::Media(media) => blocks.push(media_to_content(media)?),
-            Part::File(file) => blocks.push(file_to_content(file)?),
+            Part::Media(media) => blocks.push(AnthropicBlock::Raw(media_to_content(media)?)),
+            Part::File(file) => blocks.push(AnthropicBlock::Raw(file_to_content(file)?)),
             Part::ToolCall(_) | Part::ToolResult(_) | Part::Custom(_) => {
                 return Err(BuildError::UnsupportedPart {
                     role: ItemKind::User,
@@ -275,7 +740,7 @@ fn build_user_content(parts: &[Part]) -> Result<Vec<Value>, BuildError> {
     Ok(blocks)
 }
 
-fn build_tool_result_blocks(parts: &[Part]) -> Result<Vec<Value>, BuildError> {
+fn build_tool_result_blocks<'a>(parts: &'a [Part]) -> Result<Vec<AnthropicBlock<'a>>, BuildError> {
     let mut blocks = Vec::new();
     for part in parts {
         let Part::ToolResult(result) = part else {
@@ -285,40 +750,42 @@ fn build_tool_result_blocks(parts: &[Part]) -> Result<Vec<Value>, BuildError> {
             });
         };
         let content = tool_output_to_content(&result.output)?;
-        let mut block = Map::new();
-        block.insert("type".into(), Value::String("tool_result".into()));
-        block.insert(
-            "tool_use_id".into(),
-            Value::String(result.call_id.0.clone()),
-        );
-        block.insert("content".into(), content);
-        if result.is_error {
-            block.insert("is_error".into(), Value::Bool(true));
-        }
-        blocks.push(Value::Object(block));
+        blocks.push(AnthropicBlock::ToolResult {
+            kind: "tool_result",
+            tool_use_id: result.call_id.0.as_str(),
+            content,
+            is_error: result.is_error,
+            cache_control: None,
+        });
     }
     Ok(blocks)
 }
 
-fn tool_output_to_content(output: &agentkit_core::ToolOutput) -> Result<Value, BuildError> {
+fn tool_output_to_content<'a>(
+    output: &'a agentkit_core::ToolOutput,
+) -> Result<ToolResultContent<'a>, BuildError> {
     use agentkit_core::ToolOutput;
     match output {
-        ToolOutput::Text(text) => Ok(Value::String(text.clone())),
-        ToolOutput::Structured(value) => Ok(Value::Array(vec![json!({
-            "type": "text",
-            "text": serde_json::to_string(&value)?,
-        })])),
+        ToolOutput::Text(text) => Ok(ToolResultContent::Text(text.as_str())),
+        ToolOutput::Structured(value) => Ok(ToolResultContent::Blocks(vec![AnthropicBlock::text(
+            serde_json::to_string(value)?,
+        )])),
         ToolOutput::Parts(parts) => {
             let mut blocks = Vec::new();
             for part in parts {
                 match part {
-                    Part::Text(text) => blocks.push(json!({ "type": "text", "text": text.text })),
-                    Part::Structured(structured) => blocks.push(json!({
-                        "type": "text",
-                        "text": serde_json::to_string(&structured.value)?,
-                    })),
-                    Part::Media(media) => blocks.push(media_to_content(media)?),
-                    Part::File(file) => blocks.push(file_to_content(file)?),
+                    Part::Text(text) => blocks.push(AnthropicBlock::text(text.text.as_str())),
+                    Part::Structured(structured) => {
+                        blocks.push(AnthropicBlock::text(serde_json::to_string(
+                            &structured.value,
+                        )?));
+                    }
+                    Part::Media(media) => {
+                        blocks.push(AnthropicBlock::Raw(media_to_content(media)?));
+                    }
+                    Part::File(file) => {
+                        blocks.push(AnthropicBlock::Raw(file_to_content(file)?));
+                    }
                     _ => {
                         return Err(BuildError::UnsupportedPart {
                             role: ItemKind::Tool,
@@ -327,21 +794,21 @@ fn tool_output_to_content(output: &agentkit_core::ToolOutput) -> Result<Value, B
                     }
                 }
             }
-            Ok(Value::Array(blocks))
+            Ok(ToolResultContent::Blocks(blocks))
         }
         ToolOutput::Files(files) => {
             let mut blocks = Vec::new();
             for file in files {
-                blocks.push(file_to_content(file)?);
+                blocks.push(AnthropicBlock::Raw(file_to_content(file)?));
             }
-            Ok(Value::Array(blocks))
+            Ok(ToolResultContent::Blocks(blocks))
         }
     }
 }
 
 // --- Assistant message content ---
 
-fn build_assistant_content(parts: &[Part]) -> Result<Vec<Value>, BuildError> {
+fn build_assistant_content<'a>(parts: &'a [Part]) -> Result<Vec<AnthropicBlock<'a>>, BuildError> {
     // Anthropic requires thinking blocks first, then text/tool_use.
     let mut thinking_blocks = Vec::new();
     let mut content_blocks = Vec::new();
@@ -354,41 +821,44 @@ fn build_assistant_content(parts: &[Part]) -> Result<Vec<Value>, BuildError> {
                         .metadata
                         .get("anthropic.redacted_data")
                         .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    thinking_blocks.push(json!({ "type": "redacted_thinking", "data": data }));
+                        .unwrap_or_default();
+                    thinking_blocks.push(AnthropicBlock::RedactedThinking {
+                        kind: "redacted_thinking",
+                        data,
+                        cache_control: None,
+                    });
                 } else if let Some(summary) = &reasoning.summary {
                     let signature = reasoning
                         .metadata
                         .get("anthropic.thinking_signature")
                         .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    thinking_blocks.push(json!({
-                        "type": "thinking",
-                        "thinking": summary,
-                        "signature": signature,
-                    }));
+                        .unwrap_or_default();
+                    thinking_blocks.push(AnthropicBlock::Thinking {
+                        kind: "thinking",
+                        thinking: summary.as_str(),
+                        signature,
+                        cache_control: None,
+                    });
                 }
             }
             Part::Text(text) => {
                 if !text.text.is_empty() {
-                    content_blocks.push(json!({ "type": "text", "text": text.text }));
+                    content_blocks.push(AnthropicBlock::text(text.text.as_str()));
                 }
             }
             Part::Structured(structured) => {
-                content_blocks.push(json!({
-                    "type": "text",
-                    "text": serde_json::to_string(&structured.value)?,
-                }));
+                content_blocks.push(AnthropicBlock::text(serde_json::to_string(
+                    &structured.value,
+                )?));
             }
             Part::ToolCall(call) => {
-                content_blocks.push(json!({
-                    "type": "tool_use",
-                    "id": call.id.0,
-                    "name": call.name,
-                    "input": call.input,
-                }));
+                content_blocks.push(AnthropicBlock::ToolUse {
+                    kind: "tool_use",
+                    id: call.id.0.as_str(),
+                    name: call.name.as_str(),
+                    input: &call.input,
+                    cache_control: None,
+                });
             }
             Part::Custom(custom) => {
                 // Round-trip server tool blocks stashed by the response parser.
@@ -401,7 +871,7 @@ fn build_assistant_content(parts: &[Part]) -> Result<Vec<Value>, BuildError> {
                     {
                         obj.insert("type".into(), Value::String(kind.to_string()));
                     }
-                    content_blocks.push(cloned);
+                    content_blocks.push(AnthropicBlock::Raw(cloned));
                     continue;
                 }
                 return Err(BuildError::UnsupportedPart {
@@ -418,23 +888,23 @@ fn build_assistant_content(parts: &[Part]) -> Result<Vec<Value>, BuildError> {
         }
     }
 
-    let mut combined = thinking_blocks;
-    combined.extend(content_blocks);
-    Ok(combined)
+    if thinking_blocks.is_empty() {
+        return Ok(content_blocks);
+    }
+    thinking_blocks.extend(content_blocks);
+    Ok(thinking_blocks)
 }
 
 // --- Tools ---
 
-fn build_tool_spec(spec: &ToolSpec) -> Result<Value, BuildError> {
+fn build_tool_spec<'a>(spec: &'a ToolSpec) -> Result<AnthropicTool<'a>, BuildError> {
     validate_tool_name(&spec.name.0)?;
-    let mut body = Map::new();
-    body.insert("name".into(), Value::String(spec.name.0.clone()));
-    body.insert(
-        "description".into(),
-        Value::String(spec.description.clone()),
-    );
-    body.insert("input_schema".into(), spec.input_schema.clone());
-    Ok(Value::Object(body))
+    Ok(AnthropicTool::Function {
+        name: spec.name.0.as_str(),
+        description: spec.description.as_str(),
+        input_schema: &spec.input_schema,
+        cache_control: None,
+    })
 }
 
 fn validate_tool_name(name: &str) -> Result<(), BuildError> {
@@ -452,24 +922,34 @@ fn validate_tool_name(name: &str) -> Result<(), BuildError> {
 
 // --- Role alternation helpers ---
 
-enum Message {
-    User { content: Vec<Value> },
-    Assistant { content: Vec<Value> },
+enum Message<'a> {
+    User { content: Vec<AnthropicBlock<'a>> },
+    Assistant { content: Vec<AnthropicBlock<'a>> },
 }
 
-impl Message {
-    fn into_value(self) -> Value {
-        match self {
-            Self::User { content } => json!({ "role": "user", "content": content }),
-            Self::Assistant { content } => json!({ "role": "assistant", "content": content }),
+impl Serialize for Message<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let (role, content) = match self {
+            Self::User { content } => ("user", content),
+            Self::Assistant { content } => ("assistant", content),
+        };
+        let mut map = serializer.serialize_map(Some(2))?;
+        if map_preserves_insertion_order() {
+            map.serialize_entry("role", role)?;
+            map.serialize_entry("content", content)?;
+        } else {
+            map.serialize_entry("content", content)?;
+            map.serialize_entry("role", role)?;
         }
+        map.end()
     }
 }
 
 /// Append user content to the last message if it's already a user message,
 /// otherwise start a new user message. Keeps tool_results and fresh user text
 /// in the same message so role alternation holds.
-fn append_user_message(messages: &mut Vec<Message>, mut content: Vec<Value>) {
+fn append_user_message<'a>(messages: &mut Vec<Message<'a>>, mut content: Vec<AnthropicBlock<'a>>) {
     if let Some(Message::User { content: prev }) = messages.last_mut() {
         prev.append(&mut content);
     } else {
@@ -480,9 +960,9 @@ fn append_user_message(messages: &mut Vec<Message>, mut content: Vec<Value>) {
 // --- Prompt cache mapping ---
 
 fn apply_prompt_cache(
-    system_blocks: &mut [Value],
-    messages: &mut [Message],
-    tools: &mut [Value],
+    system_blocks: &mut [AnthropicBlock<'_>],
+    messages: &mut [Message<'_>],
+    tools: &mut [AnthropicTool<'_>],
     request: &TurnRequest,
 ) -> Result<(), BuildError> {
     let Some(cache) = &request.cache else {
@@ -525,8 +1005,8 @@ fn apply_prompt_cache(
 }
 
 fn place_on_last_block(
-    messages: &mut [Message],
-    system_blocks: &mut [Value],
+    messages: &mut [Message<'_>],
+    system_blocks: &mut [AnthropicBlock<'_>],
     ttl: Option<&'static str>,
 ) -> bool {
     for message in messages.iter_mut().rev() {
@@ -534,12 +1014,12 @@ fn place_on_last_block(
             Message::User { content } | Message::Assistant { content } => content,
         };
         if let Some(block) = content.last_mut() {
-            attach_cache_control(block, ttl);
+            block.attach_cache_control(ttl);
             return true;
         }
     }
     if let Some(last) = system_blocks.last_mut() {
-        attach_cache_control(last, ttl);
+        last.attach_cache_control(ttl);
         return true;
     }
     false
@@ -547,16 +1027,16 @@ fn place_on_last_block(
 
 fn try_place_breakpoint(
     bp: &PromptCacheBreakpoint,
-    system_blocks: &mut [Value],
-    messages: &mut [Message],
-    tools: &mut [Value],
+    system_blocks: &mut [AnthropicBlock<'_>],
+    messages: &mut [Message<'_>],
+    tools: &mut [AnthropicTool<'_>],
     ttl: Option<&'static str>,
     cache: &PromptCacheRequest,
 ) -> Result<bool, BuildError> {
     match bp {
         PromptCacheBreakpoint::ToolsEnd => {
             if let Some(last) = tools.last_mut() {
-                attach_cache_control(last, ttl);
+                last.attach_cache_control(ttl);
                 Ok(true)
             } else if matches!(cache.mode, PromptCacheMode::Required) {
                 Err(BuildError::CacheViolation(
@@ -567,21 +1047,17 @@ fn try_place_breakpoint(
             }
         }
         PromptCacheBreakpoint::TranscriptItemEnd { index } => {
-            // agentkit transcript index -> our post-normalization message stream.
-            // We don't have a one-to-one map (system items dropped, user items merged),
-            // so we approximate by clamping to the message index range.
             if let Some(message) = messages.get_mut(*index) {
                 let content = match message {
                     Message::User { content } | Message::Assistant { content } => content,
                 };
                 if let Some(last) = content.last_mut() {
-                    attach_cache_control(last, ttl);
+                    last.attach_cache_control(ttl);
                     return Ok(true);
                 }
             }
-            // Fall back to placing on system blocks if the index targets a system item.
             if let Some(last) = system_blocks.last_mut() {
-                attach_cache_control(last, ttl);
+                last.attach_cache_control(ttl);
                 return Ok(true);
             }
             Ok(false)
@@ -595,7 +1071,7 @@ fn try_place_breakpoint(
                     Message::User { content } | Message::Assistant { content } => content,
                 };
                 if let Some(block) = content.get_mut(*part_index) {
-                    attach_cache_control(block, ttl);
+                    block.attach_cache_control(ttl);
                     return Ok(true);
                 }
             }
@@ -604,7 +1080,7 @@ fn try_place_breakpoint(
     }
 }
 
-fn attach_cache_control(block: &mut Value, ttl: Option<&str>) {
+fn attach_cache_control_value(block: &mut Value, ttl: Option<&str>) {
     let Some(obj) = block.as_object_mut() else {
         return;
     };
@@ -934,5 +1410,52 @@ mod tests {
         assert_eq!(assistant["content"][0]["type"], "thinking");
         assert_eq!(assistant["content"][0]["signature"], "sig-123");
         assert_eq!(assistant["content"][1]["type"], "text");
+    }
+
+    #[test]
+    fn encode_request_bytes_matches_build_request_body() {
+        let mut req = base_request(vec![
+            Item::text(ItemKind::System, "Be concise."),
+            Item::text(ItemKind::User, "check weather"),
+            Item::new(
+                ItemKind::Assistant,
+                vec![
+                    Part::Text(TextPart::new("checking")),
+                    Part::ToolCall(ToolCallPart::new(
+                        "call_1",
+                        "get_weather",
+                        json!({"city": "NYC"}),
+                    )),
+                ],
+            ),
+            Item::new(
+                ItemKind::Tool,
+                vec![Part::ToolResult(ToolResultPart::success(
+                    "call_1",
+                    ToolOutput::text("sunny"),
+                ))],
+            ),
+            Item::notification("background done"),
+        ]);
+        req.available_tools = vec![ToolSpec::new(
+            agentkit_tools_core::ToolName::new("get_weather"),
+            "Get weather",
+            json!({"type": "object", "properties": {"city": {"type": "string"}}}),
+        )];
+        req.cache = Some(PromptCacheRequest::automatic());
+
+        let config = cfg();
+        let expected = build_request_body(&config, &req).unwrap();
+        let bytes = encode_request_bytes(&config, &req).unwrap();
+        let decoded: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(decoded, expected);
+        // Preserve sorted-map key order byte-for-byte so warm Anthropic prompt caches stay hot.
+        assert_eq!(bytes, serde_json::to_vec(&expected).unwrap());
+        let legacy_tool_use = json!({"type": "tool_use", "id": "call_1", "name": "get_weather", "input": {"city": "NYC"}});
+        assert!(
+            String::from_utf8(bytes)
+                .unwrap()
+                .contains(&legacy_tool_use.to_string())
+        );
     }
 }

@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use agentkit_core::{Item, ItemKind, Part, PartKind};
 use agentkit_loop::TurnRequest;
 use agentkit_tools_core::ToolSpec;
@@ -63,20 +65,22 @@ pub(crate) fn build_request_body<P: CompletionsProvider>(
 // ---------------------------------------------------------------------------
 
 #[derive(Serialize)]
-struct ToolDefinition {
+struct ToolDefinition<'a> {
     #[serde(rename = "type")]
     kind: &'static str,
-    function: ToolFunction,
+    function: ToolFunction<'a>,
 }
 
 #[derive(Serialize)]
-struct ToolFunction {
-    name: String,
-    description: String,
-    parameters: Value,
+struct ToolFunction<'a> {
+    name: &'a str,
+    description: &'a str,
+    parameters: &'a Value,
 }
 
-fn build_tools(tool_specs: &[ToolSpec]) -> Result<Vec<ToolDefinition>, CompletionsError> {
+fn build_tools<'a>(
+    tool_specs: &'a [ToolSpec],
+) -> Result<Vec<ToolDefinition<'a>>, CompletionsError> {
     tool_specs
         .iter()
         .map(|spec| {
@@ -84,9 +88,9 @@ fn build_tools(tool_specs: &[ToolSpec]) -> Result<Vec<ToolDefinition>, Completio
             Ok(ToolDefinition {
                 kind: "function",
                 function: ToolFunction {
-                    name: spec.name.0.clone(),
-                    description: spec.description.clone(),
-                    parameters: spec.input_schema.clone(),
+                    name: spec.name.0.as_str(),
+                    description: spec.description.as_str(),
+                    parameters: &spec.input_schema,
                 },
             })
         })
@@ -115,64 +119,75 @@ fn validate_tool_name(name: &str) -> Result<(), CompletionsError> {
 
 #[derive(Serialize)]
 #[serde(tag = "role", rename_all = "lowercase")]
-enum ChatMessage {
+enum ChatMessage<'a> {
     System {
-        content: String,
+        content: Cow<'a, str>,
     },
     Developer {
-        content: String,
+        content: Cow<'a, str>,
     },
     User {
-        content: UserContent,
+        content: UserContent<'a>,
     },
     Assistant {
         #[serde(skip_serializing_if = "Option::is_none")]
-        content: Option<AssistantContent>,
+        content: Option<AssistantContent<'a>>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
-        tool_calls: Vec<ToolCall>,
+        tool_calls: Vec<ToolCall<'a>>,
     },
     Tool {
-        tool_call_id: String,
-        content: String,
+        tool_call_id: &'a str,
+        content: Cow<'a, str>,
     },
 }
 
 #[derive(Serialize)]
 #[serde(untagged)]
-enum UserContent {
-    Text(String),
-    Parts(Vec<Value>),
+enum UserContent<'a> {
+    Text(Cow<'a, str>),
+    Parts(Vec<UserPart<'a>>),
 }
 
 #[derive(Serialize)]
 #[serde(untagged)]
-enum AssistantContent {
-    Text(String),
-    Parts(Vec<TextPart>),
+enum UserPart<'a> {
+    Text {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        text: Cow<'a, str>,
+    },
+    Raw(Value),
 }
 
 #[derive(Serialize)]
-struct TextPart {
+#[serde(untagged)]
+enum AssistantContent<'a> {
+    Text(Cow<'a, str>),
+    Parts(Vec<TextPart<'a>>),
+}
+
+#[derive(Serialize)]
+struct TextPart<'a> {
     #[serde(rename = "type")]
     kind: &'static str,
-    text: String,
+    text: Cow<'a, str>,
 }
 
 #[derive(Serialize)]
-struct ToolCall {
-    id: String,
+struct ToolCall<'a> {
+    id: &'a str,
     #[serde(rename = "type")]
     kind: &'static str,
-    function: ToolCallFunction,
+    function: ToolCallFunction<'a>,
 }
 
 #[derive(Serialize)]
-struct ToolCallFunction {
-    name: String,
+struct ToolCallFunction<'a> {
+    name: &'a str,
     arguments: String,
 }
 
-fn build_messages(transcript: &[Item]) -> Result<Vec<ChatMessage>, CompletionsError> {
+fn build_messages<'a>(transcript: &'a [Item]) -> Result<Vec<ChatMessage<'a>>, CompletionsError> {
     let mut messages = Vec::new();
 
     for item in transcript {
@@ -186,8 +201,8 @@ fn build_messages(transcript: &[Item]) -> Result<Vec<ChatMessage>, CompletionsEr
                         });
                     };
                     messages.push(ChatMessage::Tool {
-                        tool_call_id: result.call_id.0.clone(),
-                        content: tool_output_to_string(&result.output),
+                        tool_call_id: result.call_id.0.as_str(),
+                        content: tool_output_to_cow(&result.output),
                     });
                 }
             }
@@ -208,10 +223,10 @@ fn build_messages(transcript: &[Item]) -> Result<Vec<ChatMessage>, CompletionsEr
             }
             ItemKind::Notification => {
                 messages.push(ChatMessage::User {
-                    content: UserContent::Text(wrap_notification(&stringify_parts(
+                    content: UserContent::Text(Cow::Owned(wrap_notification(&stringify_parts(
                         &item.parts,
                         item.kind,
-                    )?)),
+                    )?))),
                 });
             }
             ItemKind::Assistant => {
@@ -236,9 +251,11 @@ fn wrap_notification(text: &str) -> String {
 /// no content and no tool calls. Emitting such an item produces
 /// `{"content": null, "tool_calls": []}` which OpenAI rejects with
 /// "Either content or tool_calls must be set".
-fn build_assistant_message(item: &Item) -> Result<Option<ChatMessage>, CompletionsError> {
+fn build_assistant_message<'a>(
+    item: &'a Item,
+) -> Result<Option<ChatMessage<'a>>, CompletionsError> {
     let mut tool_calls = Vec::new();
-    let mut content_parts: Vec<TextPart> = Vec::new();
+    let mut content_parts: Vec<TextPart<'a>> = Vec::new();
 
     for part in &item.parts {
         match part {
@@ -246,31 +263,33 @@ fn build_assistant_message(item: &Item) -> Result<Option<ChatMessage>, Completio
                 if !text.text.is_empty() {
                     content_parts.push(TextPart {
                         kind: "text",
-                        text: text.text.clone(),
+                        text: Cow::Borrowed(text.text.as_str()),
                     });
                 }
             }
             Part::Structured(structured) => {
                 content_parts.push(TextPart {
                     kind: "text",
-                    text: serde_json::to_string(&structured.value)
-                        .map_err(CompletionsError::Serialize)?,
+                    text: Cow::Owned(
+                        serde_json::to_string(&structured.value)
+                            .map_err(CompletionsError::Serialize)?,
+                    ),
                 });
             }
             Part::Reasoning(reasoning) => {
                 if let Some(summary) = &reasoning.summary {
                     content_parts.push(TextPart {
                         kind: "text",
-                        text: summary.clone(),
+                        text: Cow::Borrowed(summary.as_str()),
                     });
                 }
             }
             Part::ToolCall(call) => {
                 tool_calls.push(ToolCall {
-                    id: call.id.0.clone(),
+                    id: call.id.0.as_str(),
                     kind: "function",
                     function: ToolCallFunction {
-                        name: call.name.clone(),
+                        name: call.name.as_str(),
                         arguments: serde_json::to_string(&call.input)
                             .map_err(CompletionsError::Serialize)?,
                     },
@@ -303,33 +322,49 @@ fn build_assistant_message(item: &Item) -> Result<Option<ChatMessage>, Completio
     }))
 }
 
-fn build_user_content(parts: &[Part]) -> Result<UserContent, CompletionsError> {
+fn build_user_content<'a>(parts: &'a [Part]) -> Result<UserContent<'a>, CompletionsError> {
     if let [Part::Text(text)] = parts {
-        return Ok(UserContent::Text(text.text.clone()));
+        return Ok(UserContent::Text(Cow::Borrowed(text.text.as_str())));
     }
     let mut content = Vec::new();
 
     for part in parts {
         match part {
-            Part::Text(text) => content.push(serde_json::json!({
-                "type": "text",
-                "text": text.text,
-            })),
-            Part::Structured(structured) => content.push(serde_json::json!({
-                "type": "text",
-                "text": serde_json::to_string_pretty(&structured.value)
-                    .map_err(CompletionsError::Serialize)?,
-            })),
+            Part::Text(text) => content.push(UserPart::Text {
+                kind: "text",
+                text: Cow::Borrowed(text.text.as_str()),
+            }),
+            Part::Structured(structured) => content.push(UserPart::Text {
+                kind: "text",
+                text: Cow::Owned(
+                    serde_json::to_string_pretty(&structured.value)
+                        .map_err(CompletionsError::Serialize)?,
+                ),
+            }),
             Part::Reasoning(reasoning) => {
                 if let Some(summary) = &reasoning.summary {
-                    content.push(serde_json::json!({
-                        "type": "text",
-                        "text": summary,
-                    }));
+                    content.push(UserPart::Text {
+                        kind: "text",
+                        text: Cow::Borrowed(summary.as_str()),
+                    });
                 }
             }
-            Part::Media(media) => content.push(media_to_content(media)?),
-            Part::File(file) => content.push(file_to_content(file)?),
+            Part::Media(media) => content.push(UserPart::Raw(media_to_content(media)?)),
+            Part::File(file) => match file_to_content(file)? {
+                Value::Object(mut obj)
+                    if obj.get("type").and_then(Value::as_str) == Some("text")
+                        && matches!(obj.get("text"), Some(Value::String(_))) =>
+                {
+                    let Some(Value::String(text)) = obj.remove("text") else {
+                        unreachable!();
+                    };
+                    content.push(UserPart::Text {
+                        kind: "text",
+                        text: Cow::Owned(text),
+                    });
+                }
+                other => content.push(UserPart::Raw(other)),
+            },
             Part::ToolCall(_) | Part::ToolResult(_) | Part::Custom(_) => {
                 return Err(CompletionsError::UnsupportedPart {
                     role: ItemKind::User,
@@ -339,29 +374,35 @@ fn build_user_content(parts: &[Part]) -> Result<UserContent, CompletionsError> {
         }
     }
 
-    if content.len() == 1 && content[0]["type"] == "text" {
-        Ok(UserContent::Text(
-            content[0]["text"].as_str().unwrap_or_default().to_string(),
-        ))
+    if content.len() == 1
+        && matches!(content[0], UserPart::Text { .. })
+        && let Some(UserPart::Text { text, .. }) = content.pop()
+    {
+        Ok(UserContent::Text(text))
     } else {
         Ok(UserContent::Parts(content))
     }
 }
 
-fn stringify_parts(parts: &[Part], role: ItemKind) -> Result<String, CompletionsError> {
-    let mut segments = Vec::new();
+fn stringify_parts<'a>(
+    parts: &'a [Part],
+    role: ItemKind,
+) -> Result<Cow<'a, str>, CompletionsError> {
+    let mut first: Option<Cow<'a, str>> = None;
+    let mut joined: Option<String> = None;
 
     for part in parts {
-        match part {
-            Part::Text(text) => segments.push(text.text.clone()),
-            Part::Structured(structured) => segments.push(
+        let segment: Cow<'a, str> = match part {
+            Part::Text(text) => Cow::Borrowed(text.text.as_str()),
+            Part::Structured(structured) => Cow::Owned(
                 serde_json::to_string_pretty(&structured.value)
                     .map_err(CompletionsError::Serialize)?,
             ),
             Part::Reasoning(reasoning) => {
-                if let Some(summary) = &reasoning.summary {
-                    segments.push(summary.clone());
-                }
+                let Some(summary) = &reasoning.summary else {
+                    continue;
+                };
+                Cow::Borrowed(summary.as_str())
             }
             _ => {
                 return Err(CompletionsError::UnsupportedPart {
@@ -369,21 +410,37 @@ fn stringify_parts(parts: &[Part], role: ItemKind) -> Result<String, Completions
                     part_kind: part_kind(part),
                 });
             }
+        };
+        if let Some(buf) = &mut joined {
+            buf.push_str("\n\n");
+            buf.push_str(&segment);
+        } else if let Some(prev) = first.take() {
+            let mut buf = String::with_capacity(prev.len() + 2 + segment.len());
+            buf.push_str(&prev);
+            buf.push_str("\n\n");
+            buf.push_str(&segment);
+            joined = Some(buf);
+        } else {
+            first = Some(segment);
         }
     }
 
-    Ok(segments.join("\n\n"))
+    Ok(match (joined, first) {
+        (Some(buf), _) => Cow::Owned(buf),
+        (None, Some(single)) => single,
+        (None, None) => Cow::Borrowed(""),
+    })
 }
 
-fn tool_output_to_string(output: &agentkit_core::ToolOutput) -> String {
+fn tool_output_to_cow(output: &agentkit_core::ToolOutput) -> Cow<'_, str> {
     match output {
-        agentkit_core::ToolOutput::Text(text) => text.clone(),
-        agentkit_core::ToolOutput::Structured(value) => value.to_string(),
+        agentkit_core::ToolOutput::Text(text) => Cow::Borrowed(text.as_str()),
+        agentkit_core::ToolOutput::Structured(value) => Cow::Owned(value.to_string()),
         agentkit_core::ToolOutput::Parts(parts) => {
-            serde_json::to_string(parts).unwrap_or_else(|_| "[]".into())
+            Cow::Owned(serde_json::to_string(parts).unwrap_or_else(|_| "[]".into()))
         }
         agentkit_core::ToolOutput::Files(files) => {
-            serde_json::to_string(files).unwrap_or_else(|_| "[]".into())
+            Cow::Owned(serde_json::to_string(files).unwrap_or_else(|_| "[]".into()))
         }
     }
 }
@@ -411,8 +468,8 @@ fn part_kind(part: &Part) -> PartKind {
 /// (https://github.com/vllm-project/vllm/issues/6862) and the Mistral
 /// hosted API. Tool messages are left untouched: they participate in the
 /// `assistant → tool* → assistant` pattern that those templates do allow.
-fn merge_consecutive_user_messages(messages: &mut Vec<ChatMessage>) {
-    let mut merged: Vec<ChatMessage> = Vec::with_capacity(messages.len());
+fn merge_consecutive_user_messages<'a>(messages: &mut Vec<ChatMessage<'a>>) {
+    let mut merged: Vec<ChatMessage<'a>> = Vec::with_capacity(messages.len());
 
     for message in messages.drain(..) {
         match (merged.last_mut(), message) {
@@ -426,7 +483,7 @@ fn merge_consecutive_user_messages(messages: &mut Vec<ChatMessage>) {
     *messages = merged;
 }
 
-fn merge_user_content(prev: &mut UserContent, next: UserContent) {
+fn merge_user_content<'a>(prev: &mut UserContent<'a>, next: UserContent<'a>) {
     let prev_parts =
         take_user_content_as_parts(std::mem::replace(prev, UserContent::Parts(Vec::new())));
     let next_parts = take_user_content_as_parts(next);
@@ -435,12 +492,9 @@ fn merge_user_content(prev: &mut UserContent, next: UserContent) {
     *prev = UserContent::Parts(combined);
 }
 
-fn take_user_content_as_parts(content: UserContent) -> Vec<Value> {
+fn take_user_content_as_parts<'a>(content: UserContent<'a>) -> Vec<UserPart<'a>> {
     match content {
-        UserContent::Text(text) => vec![serde_json::json!({
-            "type": "text",
-            "text": text,
-        })],
+        UserContent::Text(text) => vec![UserPart::Text { kind: "text", text }],
         UserContent::Parts(parts) => parts,
     }
 }
@@ -838,5 +892,20 @@ mod tests {
         assert_eq!(messages[2]["role"], "tool");
         assert_eq!(messages[2]["tool_call_id"], "call-1");
         assert_eq!(messages[2]["content"], "hit");
+    }
+
+    #[test]
+    fn standalone_file_placeholder_collapses_to_string_content() {
+        let file = agentkit_core::FilePart::named(
+            "report.pdf",
+            agentkit_core::DataRef::Uri("https://example.test/report.pdf".into()),
+        )
+        .with_mime_type("application/pdf");
+        let parts = [Part::File(file)];
+        let content = build_user_content(&parts).unwrap();
+        assert_eq!(
+            serde_json::to_value(content).unwrap(),
+            json!("Attached file: report.pdf (application/pdf)")
+        );
     }
 }
