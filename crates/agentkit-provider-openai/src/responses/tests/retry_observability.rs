@@ -1352,3 +1352,67 @@ async fn later_unauthorized_reopens_refresh_the_rejected_grant_within_retry_cap(
         );
     }
 }
+
+#[tokio::test]
+async fn deadline_bound_responses_turn_checks_deadline_between_buffered_events() {
+    let client = Arc::new(ScriptedClient {
+        responses: Mutex::new(VecDeque::from([wire(StatusCode::OK, SUCCESS)])),
+        requests: Mutex::new(Vec::new()),
+    });
+    let resilience = ResilienceConfig {
+        max_retries: 0,
+        retry_budget: Duration::from_millis(50),
+        attempt_timeout: Some(Duration::from_millis(50)),
+        stream_idle_timeout: None,
+        initial_backoff: Duration::ZERO,
+        max_backoff: Duration::ZERO,
+    };
+    let adapter = OpenAIResponsesAdapter::with_client(
+        OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(resilience),
+        Http::from_arc(client),
+    );
+    let saw_append_text = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_append_text_clone = Arc::clone(&saw_append_text);
+
+    struct ExhaustDeadlineOnBeginPart {
+        saw_append_text: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl agentkit_loop::LoopObserver for ExhaustDeadlineOnBeginPart {
+        fn handle_event(&self, event: &agentkit_loop::ObservedEvent) {
+            match &event.event {
+                agentkit_loop::AgentEvent::ContentDelta(agentkit_core::Delta::BeginPart {
+                    ..
+                }) => {
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                agentkit_loop::AgentEvent::ContentDelta(agentkit_core::Delta::AppendText {
+                    ..
+                }) => {
+                    self.saw_append_text.store(true, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let agent = agentkit_loop::Agent::builder()
+        .model(adapter)
+        .input(vec![Item::text(ItemKind::User, "hello")])
+        .observer(ExhaustDeadlineOnBeginPart {
+            saw_append_text: saw_append_text_clone,
+        })
+        .build()
+        .unwrap();
+    let mut driver = agent.start(SessionConfig::new("session")).await.unwrap();
+    let error = driver.next().await.unwrap_err();
+    let failure = error.provider_failure().unwrap();
+    assert!(matches!(
+        failure.reason,
+        ProviderFailureReason::AttemptTimeout | ProviderFailureReason::RetryBudget
+    ));
+    assert!(
+        !saw_append_text.load(Ordering::SeqCst),
+        "buffered AppendText must not be delivered after provider deadline expires"
+    );
+}

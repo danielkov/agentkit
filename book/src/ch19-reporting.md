@@ -6,7 +6,7 @@ An agent that you can't observe is an agent you can't debug. This chapter covers
 
 ```rust
 pub trait LoopObserver: Send + Sync {
-    fn handle_event(&self, event: ObservedEvent);
+    fn handle_event(&self, event: &ObservedEvent);
 }
 ```
 
@@ -219,7 +219,7 @@ struct ToolCallCounter {
 }
 
 impl LoopObserver for ToolCallCounter {
-    fn handle_event(&self, event: ObservedEvent) {
+    fn handle_event(&self, event: &ObservedEvent) {
         if matches!(event.event, AgentEvent::ToolCallRequested(_)) {
             self.count.fetch_add(1, Ordering::Relaxed);
         }
@@ -237,7 +237,7 @@ struct AuditLogger {
 }
 
 impl LoopObserver for AuditLogger {
-    fn handle_event(&self, event: ObservedEvent) {
+    fn handle_event(&self, event: &ObservedEvent) {
         let mut writer = self.writer.lock().unwrap();
         match &event.event {
             AgentEvent::ToolCallRequested(call) => {

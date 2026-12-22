@@ -635,21 +635,19 @@ impl ModelTurn for OpenAIResponsesTurn {
     }
 
     fn drain_ready(&mut self, out: &mut VecDeque<ModelTurnEvent>) {
+        // Keep deadline-bound turns on `next_event` so both logical and
+        // per-attempt deadlines are checked between every buffered event.
         if self.finished
             || self.pending_reopen
             || self.interrupted_operation.is_some()
-            || deadline_remaining(self.context.deadline.as_ref()).is_err()
+            || self.context.deadline.is_some()
         {
             return;
         }
         let Some(attempt) = self.attempt.as_mut() else {
             return;
         };
-        if attempt
-            .deadline
-            .as_ref()
-            .is_some_and(|deadline| deadline.started_at.elapsed() >= deadline.budget)
-        {
+        if attempt.deadline.is_some() {
             return;
         }
         while let Some(front) = attempt.decoder.peek_event() {

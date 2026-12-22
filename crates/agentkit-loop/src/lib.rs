@@ -784,6 +784,16 @@ pub trait LoopObserver: Send + Sync {
     /// atomics, channels) so the driver can share an `Arc<dyn LoopObserver>`
     /// across reusable [`Agent`] starts.
     fn handle_event(&self, event: &ObservedEvent);
+
+    /// Called when the dispatcher owns the final reference to `event` (for
+    /// example, the sole or last registered observer).
+    ///
+    /// Observers that retain or forward owned [`ObservedEvent`] values (such as
+    /// channel or buffered reporters) can override this to avoid cloning. The
+    /// default implementation delegates to [`handle_event`](Self::handle_event).
+    fn handle_event_owned(&self, event: ObservedEvent) {
+        self.handle_event(&event);
+    }
 }
 
 /// Session-addressed [`AgentEvent`] envelope delivered to [`LoopObserver`]s.
@@ -5562,9 +5572,11 @@ fn fan_out_observed_event(
         session_id: Arc::clone(session_id),
         event,
     };
-    for observer in observers {
+    let last = observers.len() - 1;
+    for observer in &observers[..last] {
         observer.handle_event(&observed);
     }
+    observers[last].handle_event_owned(observed);
 }
 
 /// Hard-fails when a mutator's edit leaves the transcript protocol-invalid.
@@ -11158,5 +11170,47 @@ mod tests {
         assert!(matches!(step, LoopStep::Finished(_)));
         // 1 call for first Delta (which drained the next 2 Deltas synchronously) + 1 call for Finished.
         assert_eq!(next_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn fan_out_borrows_for_earlier_observers_and_moves_to_final_observer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingObserver {
+            borrowed: AtomicUsize,
+            owned: AtomicUsize,
+        }
+
+        impl LoopObserver for CountingObserver {
+            fn handle_event(&self, _event: &ObservedEvent) {
+                self.borrowed.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn handle_event_owned(&self, _event: ObservedEvent) {
+                self.owned.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let first = Arc::new(CountingObserver {
+            borrowed: AtomicUsize::new(0),
+            owned: AtomicUsize::new(0),
+        });
+        let last = Arc::new(CountingObserver {
+            borrowed: AtomicUsize::new(0),
+            owned: AtomicUsize::new(0),
+        });
+        let observers: Vec<Arc<dyn LoopObserver>> = vec![first.clone(), last.clone()];
+        let session_id = Arc::new(SessionId::new("s1"));
+        fan_out_observed_event(
+            &observers,
+            &session_id,
+            AgentEvent::Warning {
+                message: "hi".into(),
+            },
+        );
+        assert_eq!(first.borrowed.load(Ordering::SeqCst), 1);
+        assert_eq!(first.owned.load(Ordering::SeqCst), 0);
+        assert_eq!(last.borrowed.load(Ordering::SeqCst), 0);
+        assert_eq!(last.owned.load(Ordering::SeqCst), 1);
     }
 }

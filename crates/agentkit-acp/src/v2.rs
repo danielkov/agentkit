@@ -798,7 +798,7 @@ impl AcpIntegration {
             });
             part_kinds.clear();
         }
-        let update = event_to_update(event.clone(), current_messages.as_ref(), &mut part_kinds);
+        let update = event_to_update(event, current_messages.as_ref(), &mut part_kinds);
         drop(current_messages);
         let Some(update) = update else {
             return;
@@ -1975,7 +1975,7 @@ fn resource_item(resource: &wire::EmbeddedResource) -> Result<Item, AcpRuntimeEr
 }
 
 fn event_to_update(
-    event: AgentEvent,
+    event: &AgentEvent,
     message_ids: Option<&CurrentMessageIds>,
     part_kinds: &mut HashMap<PartId, PartKind>,
 ) -> Option<wire::SessionUpdate> {
@@ -1988,11 +1988,11 @@ fn event_to_update(
             tool_status_update(&call.id, wire::ToolCallStatus::InProgress),
         )),
         AgentEvent::ToolExecutionProgress(result) => Some(wire::SessionUpdate::ToolCallUpdate(
-            tool_result_update(&result, wire::ToolCallStatus::InProgress),
+            tool_result_update(result, wire::ToolCallStatus::InProgress),
         )),
         AgentEvent::ToolResultReceived(result) => {
             Some(wire::SessionUpdate::ToolCallUpdate(tool_result_update(
-                &result,
+                result,
                 if result.is_error {
                     wire::ToolCallStatus::Failed
                 } else {
@@ -2013,24 +2013,29 @@ fn event_to_update(
 }
 
 fn delta_to_update(
-    delta: Delta,
+    delta: &Delta,
     message_ids: Option<&CurrentMessageIds>,
     part_kinds: &mut HashMap<PartId, PartKind>,
 ) -> Option<wire::SessionUpdate> {
     match delta {
         Delta::BeginPart { part_id, kind } => {
-            part_kinds.insert(part_id, kind);
+            part_kinds.insert(part_id.clone(), *kind);
             None
         }
         Delta::AppendText { part_id, chunk } => {
             let message_ids = message_ids?;
-            let content = wire::ContentBlock::Text(wire::TextContent::new(chunk));
-            match part_kinds.get(&part_id) {
+            match part_kinds.get(part_id) {
                 Some(PartKind::Reasoning) => Some(wire::SessionUpdate::AgentThoughtChunk(
-                    wire::ContentChunk::new(content, message_ids.thought.clone()),
+                    wire::ContentChunk::new(
+                        wire::ContentBlock::Text(wire::TextContent::new(chunk.clone())),
+                        message_ids.thought.clone(),
+                    ),
                 )),
                 Some(PartKind::Text) | None => Some(wire::SessionUpdate::AgentMessageChunk(
-                    wire::ContentChunk::new(content, message_ids.agent.clone()),
+                    wire::ContentChunk::new(
+                        wire::ContentBlock::Text(wire::TextContent::new(chunk.clone())),
+                        message_ids.agent.clone(),
+                    ),
                 )),
                 Some(_) => None,
             }
@@ -2042,11 +2047,11 @@ fn delta_to_update(
     }
 }
 
-fn tool_call_update(call: ToolCallPart) -> wire::ToolCallUpdate {
-    wire::ToolCallUpdate::new(call.id.0)
-        .title(call.name)
+fn tool_call_update(call: &ToolCallPart) -> wire::ToolCallUpdate {
+    wire::ToolCallUpdate::new(call.id.0.clone())
+        .title(call.name.clone())
         .status(wire::ToolCallStatus::Pending)
-        .raw_input(call.input)
+        .raw_input(call.input.clone())
 }
 
 fn tool_status_update(

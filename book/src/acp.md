@@ -123,7 +123,7 @@ ACP routing is possible because loop observation is session-addressed. `LoopObse
 
 ```rust,ignore
 impl LoopObserver for AcpIntegration {
-    fn handle_event(&self, event: ObservedEvent) {
+    fn handle_event(&self, event: &ObservedEvent) {
         // Routes by event.session_id into per-session ACP state.
     }
 }

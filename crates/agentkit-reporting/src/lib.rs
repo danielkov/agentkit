@@ -100,8 +100,10 @@ pub struct EventEnvelope<'a> {
 /// Fan-out reporter that forwards every [`AgentEvent`] to multiple child observers.
 ///
 /// `CompositeReporter` itself implements [`LoopObserver`], so it can be
-/// handed directly to the agent loop. Each event is cloned once per child
-/// observer.
+/// handed directly to the agent loop. Non-final children receive a borrowed
+/// `&ObservedEvent`, and when delivered via
+/// [`LoopObserver::handle_event_owned`], the final child receives the owned
+/// envelope without cloning.
 ///
 /// # Example
 ///
@@ -155,6 +157,15 @@ impl LoopObserver for CompositeReporter {
     fn handle_event(&self, event: &ObservedEvent) {
         for child in &self.children {
             child.handle_event(event);
+        }
+    }
+
+    fn handle_event_owned(&self, event: ObservedEvent) {
+        if let Some((last, rest)) = self.children.split_last() {
+            for child in rest {
+                child.handle_event(&event);
+            }
+            last.handle_event_owned(event);
         }
     }
 }
@@ -483,6 +494,20 @@ impl LoopObserver for TranscriptReporter {
             AgentEvent::TurnFinished(result) => {
                 let mut transcript = self.transcript.lock().unwrap_or_else(|e| e.into_inner());
                 transcript.items.extend(result.items.iter().cloned());
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_event_owned(&self, event: ObservedEvent) {
+        match event.event {
+            AgentEvent::InputAccepted { items, .. } => {
+                let mut transcript = self.transcript.lock().unwrap_or_else(|e| e.into_inner());
+                transcript.items.extend(items);
+            }
+            AgentEvent::TurnFinished(result) => {
+                let mut transcript = self.transcript.lock().unwrap_or_else(|e| e.into_inner());
+                transcript.items.extend(result.items);
             }
             _ => {}
         }
