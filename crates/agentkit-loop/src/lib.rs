@@ -2524,20 +2524,29 @@ where
             // Seed known identity before begin_turn so request setup failures and
             // cancellation remain attributable. Successful per-turn routing below
             // overwrites these values with the effective selection.
-            if !chat_span.is_disabled() {
+            let current_span = tracing::Span::current();
+            let chat_enabled = !chat_span.is_disabled();
+            let parent_enabled = !current_span.is_disabled();
+            if chat_enabled || parent_enabled {
                 let initial_provider_name =
                     effective_provider_name(session.provider_name(), self.provider_name.as_deref());
                 if let Some(provider) = &initial_provider_name {
-                    chat_span.record("gen_ai.provider.name", provider.as_str());
-                    tracing::Span::current().record("gen_ai.provider.name", provider.as_str());
-                }
-                match session.model_name() {
-                    Some(model) => {
-                        chat_span.record("gen_ai.request.model", model);
-                        chat_span.record("otel.name", format!("chat {model}").as_str());
+                    if chat_enabled {
+                        chat_span.record("gen_ai.provider.name", provider.as_str());
                     }
-                    None => {
-                        chat_span.record("otel.name", "chat");
+                    if parent_enabled {
+                        current_span.record("gen_ai.provider.name", provider.as_str());
+                    }
+                }
+                if chat_enabled {
+                    match session.model_name() {
+                        Some(model) => {
+                            chat_span.record("gen_ai.request.model", model);
+                            chat_span.record("otel.name", format!("chat {model}").as_str());
+                        }
+                        None => {
+                            chat_span.record("otel.name", "chat");
+                        }
                     }
                 }
             }
@@ -2546,9 +2555,11 @@ where
                 session_id: self.session_id.clone(),
                 turn_id: turn_id.clone(),
                 transcript: self.transcript.clone(),
-                available_tools: available_tools
-                    .take()
-                    .unwrap_or_else(|| self.tool_executor.specs()),
+                available_tools: if may_retry {
+                    available_tools.clone().unwrap_or_default()
+                } else {
+                    available_tools.take().unwrap_or_default()
+                },
                 cache: if may_retry {
                     cache.clone()
                 } else {
@@ -4821,7 +4832,7 @@ impl StreamedAssistantContent {
         {
             return Some(last_idx);
         }
-        self.parts.iter().rposition(
+        self.parts.iter().position(
             |part| matches!(part, StreamedPart::Open { id: open_id, .. } if open_id == id),
         )
     }
@@ -4849,12 +4860,16 @@ impl StreamedAssistantContent {
                     ..
                 } if duplicate_tool_call.is_none() && call_id == Some(&existing.id) => {
                     duplicate_tool_call = Some(index);
+                    break;
                 }
                 StreamedPart::Open {
                     kind: open_kind, ..
                 } => {
                     if matching_open.is_none() && slot.open_matches_part(part) {
                         matching_open = Some(index);
+                        if call_id.is_none() {
+                            break;
+                        }
                     }
                     if *open_kind == kind {
                         if first_open_with_kind.is_none() {
@@ -5192,50 +5207,96 @@ fn interrupted_assistant_items() -> Vec<Item> {
     ]
 }
 
-fn unanswered_tool_call_ids(transcript: &[Item]) -> Vec<ToolCallId> {
-    let mut answered: HashSet<&str> = HashSet::new();
-    let mut open = Vec::new();
-    for part in transcript
-        .iter()
-        .rev()
-        .flat_map(|item| item.parts.iter().rev())
-    {
+fn unanswered_tool_call_refs(transcript: &[Item]) -> Vec<&ToolCallPart> {
+    enum OpenSlots {
+        One(usize),
+        Many(Vec<usize>),
+    }
+
+    let mut small: Vec<&ToolCallPart> = Vec::new();
+    let mut indexed: Option<(Vec<Option<&ToolCallPart>>, HashMap<&str, OpenSlots>)> = None;
+
+    for part in transcript.iter().flat_map(|item| &item.parts) {
         match part {
-            Part::ToolResult(result) => {
-                answered.insert(result.call_id.0.as_str());
+            Part::ToolCall(call) => {
+                if let Some((slots, by_id)) = &mut indexed {
+                    let idx = slots.len();
+                    slots.push(Some(call));
+                    by_id
+                        .entry(call.id.0.as_str())
+                        .and_modify(|entry| match entry {
+                            OpenSlots::One(first) => {
+                                *entry = OpenSlots::Many(vec![*first, idx]);
+                            }
+                            OpenSlots::Many(list) => list.push(idx),
+                        })
+                        .or_insert(OpenSlots::One(idx));
+                } else {
+                    small.push(call);
+                    if small.len() > 16 {
+                        let mut slots = Vec::with_capacity(small.len());
+                        let mut by_id: HashMap<&str, OpenSlots> =
+                            HashMap::with_capacity(small.len());
+                        for (idx, open_call) in small.drain(..).enumerate() {
+                            slots.push(Some(open_call));
+                            by_id
+                                .entry(open_call.id.0.as_str())
+                                .and_modify(|entry| match entry {
+                                    OpenSlots::One(first) => {
+                                        *entry = OpenSlots::Many(vec![*first, idx]);
+                                    }
+                                    OpenSlots::Many(list) => list.push(idx),
+                                })
+                                .or_insert(OpenSlots::One(idx));
+                        }
+                        indexed = Some((slots, by_id));
+                    }
+                }
             }
-            Part::ToolCall(call) if !answered.contains(call.id.0.as_str()) => {
-                open.push(call.id.clone());
+            Part::ToolResult(result) => {
+                if let Some((slots, by_id)) = &mut indexed {
+                    if let Some(entry) = by_id.remove(result.call_id.0.as_str()) {
+                        match entry {
+                            OpenSlots::One(idx) => slots[idx] = None,
+                            OpenSlots::Many(list) => {
+                                for idx in list {
+                                    slots[idx] = None;
+                                }
+                            }
+                        }
+                        if by_id.is_empty() {
+                            slots.clear();
+                        }
+                    }
+                } else if !small.is_empty() {
+                    small.retain(|call| call.id != result.call_id);
+                }
             }
             _ => {}
         }
     }
-    open.reverse();
-    open
+
+    if let Some((slots, _)) = indexed {
+        slots.into_iter().flatten().collect()
+    } else {
+        small
+    }
+}
+
+fn unanswered_tool_call_ids(transcript: &[Item]) -> Vec<ToolCallId> {
+    unanswered_tool_call_refs(transcript)
+        .into_iter()
+        .map(|call| call.id.clone())
+        .collect()
 }
 
 /// Tool calls in `transcript` that no `tool_result` answers, in call order.
 #[cfg(test)]
 fn unanswered_tool_calls(transcript: &[Item]) -> Vec<ToolCallPart> {
-    let mut answered: HashSet<&str> = HashSet::new();
-    let mut open = Vec::new();
-    for part in transcript
-        .iter()
-        .rev()
-        .flat_map(|item| item.parts.iter().rev())
-    {
-        match part {
-            Part::ToolResult(result) => {
-                answered.insert(result.call_id.0.as_str());
-            }
-            Part::ToolCall(call) if !answered.contains(call.id.0.as_str()) => {
-                open.push(call.clone());
-            }
-            _ => {}
-        }
-    }
-    open.reverse();
-    open
+    unanswered_tool_call_refs(transcript)
+        .into_iter()
+        .cloned()
+        .collect()
 }
 
 /// The result recorded for a call the cancelled turn abandoned.

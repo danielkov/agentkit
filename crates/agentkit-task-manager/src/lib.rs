@@ -570,8 +570,12 @@ impl TaskManager for AsyncTaskManager {
         let task_id_for_future = task_id.clone();
         let turn_id = snapshot.turn_id.clone();
 
+        let (start_tx, start_rx) = tokio::sync::oneshot::channel();
         let mut state = self.inner.state.lock().await;
         let join = tokio::spawn(async move {
+            if start_rx.await.is_err() {
+                return;
+            }
             if let RoutingDecision::ForegroundThenDetachAfter(duration) = route {
                 let inner = inner.clone();
                 let task_id = task_id_for_future.clone();
@@ -689,6 +693,7 @@ impl TaskManager for AsyncTaskManager {
         }
         let _ = self.inner.host_event_tx.send(TaskEvent::Started(snapshot));
         drop(state);
+        let _ = start_tx.send(());
 
         Ok(TaskStartOutcome::Pending {
             task_id,

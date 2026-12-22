@@ -249,16 +249,35 @@ thread_local! {
 }
 
 fn with_scratch_buf<R>(f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
-    REPORT_SCRATCH.with(|cell| {
-        let mut buf = cell.borrow_mut();
-        buf.clear();
-        let result = f(&mut buf);
-        if buf.capacity() > 64 * 1024 {
+    struct ScratchGuard(Vec<u8>);
+
+    impl Drop for ScratchGuard {
+        fn drop(&mut self) {
+            let mut buf = std::mem::take(&mut self.0);
             buf.clear();
-            buf.shrink_to(4 * 1024);
+            if buf.capacity() > 64 * 1024 {
+                buf.shrink_to(4 * 1024);
+            }
+            let _ = REPORT_SCRATCH.try_with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut()
+                    && buf.capacity() > slot.capacity()
+                {
+                    *slot = buf;
+                }
+            });
         }
-        result
-    })
+    }
+
+    let buf = REPORT_SCRATCH
+        .try_with(|cell| {
+            cell.try_borrow_mut()
+                .map(|mut slot| std::mem::take(&mut *slot))
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    let mut guard = ScratchGuard(buf);
+    guard.0.clear();
+    f(&mut guard.0)
 }
 
 impl<W> LoopObserver for JsonlReporter<W>
@@ -543,11 +562,10 @@ where
         let event = event.event;
         let result = with_scratch_buf(|buf| -> Result<(), ReportError> {
             write_stdout_event(buf, &event, self.show_usage)?;
-            if buf.is_empty() {
-                return Ok(());
-            }
             let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-            writer.write_all(buf)?;
+            if !buf.is_empty() {
+                writer.write_all(buf)?;
+            }
             writer.flush()?;
             Ok(())
         });
@@ -987,5 +1005,95 @@ mod tests {
         drop(rx);
         let policy = PolicyReporter::new(reporter, FailurePolicy::FailFast);
         policy.handle_event(observed(run_started_event()));
+    }
+
+    #[test]
+    fn scratch_buf_supports_reentrant_reporting_without_panicking() {
+        use std::sync::{Arc, Mutex};
+
+        struct ForwardingWriter {
+            inner: Arc<JsonlReporter<Vec<u8>>>,
+            out: Arc<Mutex<Vec<u8>>>,
+        }
+
+        impl Write for ForwardingWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.inner.handle_event(observed(run_started_event()));
+                self.out.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let inner = Arc::new(JsonlReporter::new(Vec::new()));
+        let outer_buf = Arc::new(Mutex::new(Vec::new()));
+        let outer = StdoutReporter::new(ForwardingWriter {
+            inner: Arc::clone(&inner),
+            out: Arc::clone(&outer_buf),
+        });
+
+        outer.handle_event(observed(run_started_event()));
+        assert!(outer.take_errors().is_empty());
+        assert!(inner.take_errors().is_empty());
+        drop(outer);
+        let inner_bytes = Arc::try_unwrap(inner).ok().unwrap().into_inner();
+        let inner_text = String::from_utf8(inner_bytes).unwrap();
+        assert_eq!(inner_text.lines().count(), 1);
+        assert!(!outer_buf.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn stdout_reporter_still_flushes_on_hidden_events() {
+        use std::sync::{Arc, Mutex};
+
+        struct FailFirstFlushWriter {
+            pending: Vec<u8>,
+            flushed: Arc<Mutex<Vec<u8>>>,
+            flushes: usize,
+        }
+
+        impl Write for FailFirstFlushWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.pending.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flushes += 1;
+                if self.flushes == 1 {
+                    return Err(std::io::Error::other("transient flush failure"));
+                }
+                self.flushed.lock().unwrap().append(&mut self.pending);
+                Ok(())
+            }
+        }
+
+        let flushed = Arc::new(Mutex::new(Vec::new()));
+        let reporter = StdoutReporter::new(FailFirstFlushWriter {
+            pending: Vec::new(),
+            flushed: Arc::clone(&flushed),
+            flushes: 0,
+        })
+        .with_usage(false);
+
+        reporter.handle_event(observed(run_started_event()));
+        assert!(flushed.lock().unwrap().is_empty());
+        assert_eq!(reporter.take_errors().len(), 1);
+
+        reporter.handle_event(observed(AgentEvent::UsageUpdated(Usage {
+            tokens: Some(TokenUsage {
+                input_tokens: 1,
+                output_tokens: 2,
+                reasoning_tokens: None,
+                cached_input_tokens: None,
+                cache_write_input_tokens: None,
+            }),
+            cost: None,
+            metadata: MetadataMap::new(),
+        })));
+        assert!(reporter.take_errors().is_empty());
+        let output = String::from_utf8(flushed.lock().unwrap().clone()).unwrap();
+        assert!(output.contains("[run] started"));
     }
 }
