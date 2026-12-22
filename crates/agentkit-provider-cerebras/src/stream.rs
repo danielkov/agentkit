@@ -6,17 +6,348 @@
 //! `data: [DONE]`. Errors arrive either as `event: error` frames or as
 //! unnamed frames whose JSON carries a top-level `error` key.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, VecDeque};
 
 use agentkit_core::{
     Delta, FinishReason, Item, ItemKind, MetadataMap, Part, PartId, PartKind, ReasoningPart,
     TextPart, ToolCallPart, Usage,
 };
 use agentkit_loop::{ModelTurnEvent, ModelTurnResult, set_provider_finish_reasons};
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::error::ResponseError;
 pub(crate) use crate::sse::{SseDecoder, SseEvent};
+
+struct OneOrMany<T> {
+    first: Option<T>,
+    rest: Vec<T>,
+}
+
+impl<T> OneOrMany<T> {
+    fn into_iter(self) -> impl Iterator<Item = T> {
+        self.first.into_iter().chain(self.rest)
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for OneOrMany<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct OneOrManyVisitor<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for OneOrManyVisitor<T> {
+            type Value = OneOrMany<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a sequence")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let first = seq.next_element()?;
+                let mut rest = Vec::new();
+                while let Some(elem) = seq.next_element()? {
+                    rest.push(elem);
+                }
+                Ok(OneOrMany { first, rest })
+            }
+        }
+        deserializer.deserialize_seq(OneOrManyVisitor(std::marker::PhantomData))
+    }
+}
+
+struct BorrowedStr<'a>(Cow<'a, str>);
+
+impl<'a> BorrowedStr<'a> {
+    fn as_str(&self) -> &str {
+        self.0.as_ref()
+    }
+
+    fn into_owned(self) -> String {
+        self.0.into_owned()
+    }
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for BorrowedStr<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = BorrowedStr<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a string")
+            }
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                v: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(BorrowedStr(Cow::Borrowed(v)))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(BorrowedStr(Cow::Owned(v.to_owned())))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(BorrowedStr(Cow::Owned(v)))
+            }
+        }
+        deserializer.deserialize_str(Visitor)
+    }
+}
+
+struct ValidJson;
+
+impl<'de> Deserialize<'de> for ValidJson {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ValidJson;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any valid JSON value")
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_borrowed_str<E>(self, _: &'de str) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_string<E>(self, _: String) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<ValidJson>()?.is_some() {}
+                Ok(ValidJson)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<ValidJson, ValidJson>()?.is_some() {}
+                Ok(ValidJson)
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+struct StreamChunk<'a> {
+    id: Option<BorrowedStr<'a>>,
+    model: Option<BorrowedStr<'a>>,
+    choices: Option<OneOrMany<StreamChoice<'a>>>,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for StreamChunk<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = StreamChunk<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a Cerebras stream chunk object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut id = None;
+                let mut model = None;
+                let mut choices = None;
+                while let Some(key) = map.next_key::<BorrowedStr<'de>>()? {
+                    match key.as_str() {
+                        // Presence of `error` or `usage` (even `null`) routes to the Value path.
+                        "error" | "usage" => return Err(serde::de::Error::custom("fallback")),
+                        "id" => id = map.next_value()?,
+                        "model" => model = map.next_value()?,
+                        "choices" => choices = map.next_value()?,
+                        _ => {
+                            map.next_value::<ValidJson>()?;
+                        }
+                    }
+                }
+                Ok(StreamChunk { id, model, choices })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+struct StreamChoice<'a> {
+    index: Option<u64>,
+    delta: Option<StreamDelta<'a>>,
+    finish_reason: Option<BorrowedStr<'a>>,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for StreamChoice<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = StreamChoice<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a Cerebras choice object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut index = None;
+                let mut delta = None;
+                let mut finish_reason = None;
+                while let Some(key) = map.next_key::<BorrowedStr<'de>>()? {
+                    match key.as_str() {
+                        "index" => index = map.next_value()?,
+                        "delta" => delta = map.next_value()?,
+                        "finish_reason" => finish_reason = map.next_value()?,
+                        _ => {
+                            map.next_value::<ValidJson>()?;
+                        }
+                    }
+                }
+                Ok(StreamChoice {
+                    index,
+                    delta,
+                    finish_reason,
+                })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+struct StreamDelta<'a> {
+    content: Option<BorrowedStr<'a>>,
+    reasoning: Option<BorrowedStr<'a>>,
+    tool_calls: Option<Vec<StreamToolCall<'a>>>,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for StreamDelta<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = StreamDelta<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a Cerebras delta object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut content = None;
+                let mut reasoning = None;
+                let mut tool_calls = None;
+                while let Some(key) = map.next_key::<BorrowedStr<'de>>()? {
+                    match key.as_str() {
+                        "content" => content = map.next_value()?,
+                        "reasoning" => reasoning = map.next_value()?,
+                        "tool_calls" => tool_calls = map.next_value()?,
+                        _ => {
+                            map.next_value::<ValidJson>()?;
+                        }
+                    }
+                }
+                Ok(StreamDelta {
+                    content,
+                    reasoning,
+                    tool_calls,
+                })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+struct StreamToolCall<'a> {
+    index: Option<u64>,
+    id: Option<BorrowedStr<'a>>,
+    function: Option<StreamToolCallFunction<'a>>,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for StreamToolCall<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = StreamToolCall<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a Cerebras tool_call object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut index = None;
+                let mut id = None;
+                let mut function = None;
+                while let Some(key) = map.next_key::<BorrowedStr<'de>>()? {
+                    match key.as_str() {
+                        "index" => index = map.next_value()?,
+                        "id" => id = map.next_value()?,
+                        "function" => function = map.next_value()?,
+                        _ => {
+                            map.next_value::<ValidJson>()?;
+                        }
+                    }
+                }
+                Ok(StreamToolCall {
+                    index,
+                    id,
+                    function,
+                })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+struct StreamToolCallFunction<'a> {
+    name: Option<BorrowedStr<'a>>,
+    arguments: Option<BorrowedStr<'a>>,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for StreamToolCallFunction<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = StreamToolCallFunction<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a Cerebras tool_call function object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut name = None;
+                let mut arguments = None;
+                while let Some(key) = map.next_key::<BorrowedStr<'de>>()? {
+                    match key.as_str() {
+                        "name" => name = map.next_value()?,
+                        "arguments" => arguments = map.next_value()?,
+                        _ => {
+                            map.next_value::<ValidJson>()?;
+                        }
+                    }
+                }
+                Ok(StreamToolCallFunction { name, arguments })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
 
 /// Per-choice assembly state.
 struct ChoiceState {
@@ -56,6 +387,7 @@ struct ToolCallAccum {
     id: Option<String>,
     name: Option<String>,
     arguments: String,
+    parsed_input: Option<Value>,
     emitted: bool,
 }
 
@@ -65,6 +397,7 @@ impl ToolCallAccum {
             id: None,
             name: None,
             arguments: String::new(),
+            parsed_input: None,
             emitted: false,
         }
     }
@@ -92,12 +425,23 @@ impl EventTranslator {
     }
 
     /// Translates a single SSE record into zero or more `ModelTurnEvent`s.
+    #[cfg(test)]
     pub(crate) fn handle(
         &mut self,
         event: &SseEvent,
     ) -> Result<Vec<ModelTurnEvent>, ResponseError> {
+        let mut out = VecDeque::new();
+        self.handle_into(event, &mut out)?;
+        Ok(out.into_iter().collect())
+    }
+
+    pub(crate) fn handle_into(
+        &mut self,
+        event: &SseEvent,
+        out: &mut VecDeque<ModelTurnEvent>,
+    ) -> Result<(), ResponseError> {
         if self.finished {
-            return Ok(Vec::new());
+            return Ok(());
         }
         // Error dispatch ----------------------------------------------------
         if event.name.as_deref() == Some("error") {
@@ -105,16 +449,133 @@ impl EventTranslator {
         }
         if event.name.is_some() && event.name.as_deref() != Some("error") {
             // Unknown named event — forward compat, silently ignore.
-            return Ok(Vec::new());
+            return Ok(());
         }
         // Terminator -------------------------------------------------------
         if event.data.trim() == "[DONE]" {
-            return Ok(self.finalize());
+            self.finalize_into(out);
+            return Ok(());
         }
-        // Parse the JSON payload -------------------------------------------
-        let json: Value = serde_json::from_str(&event.data)
-            .map_err(|e| ResponseError::Protocol(format!("invalid SSE JSON: {e}")))?;
 
+        let checkpoint = out.len();
+        let res = if let Ok(chunk) = serde_json::from_str::<StreamChunk<'_>>(&event.data) {
+            self.handle_typed(chunk, out)
+        } else {
+            // Fallback to full Value parsing for error/usage chunks or non-standard field shapes.
+            let json: Value = serde_json::from_str(&event.data)
+                .map_err(|e| ResponseError::Protocol(format!("invalid SSE JSON: {e}")))?;
+            self.handle_value(json, out)
+        };
+        if res.is_err() {
+            out.truncate(checkpoint);
+        }
+        res
+    }
+
+    fn handle_typed(
+        &mut self,
+        chunk: StreamChunk<'_>,
+        out: &mut VecDeque<ModelTurnEvent>,
+    ) -> Result<(), ResponseError> {
+        if let Some(id) = chunk.id
+            && self.message_id.is_none()
+        {
+            self.message_id = Some(id.into_owned());
+        }
+        if let Some(model) = chunk.model
+            && self.model.is_none()
+        {
+            self.model = Some(model.into_owned());
+        }
+
+        let Some(choices) = chunk.choices else {
+            return Ok(());
+        };
+        for choice in choices.into_iter() {
+            let index = choice.index.unwrap_or(0) as u32;
+            let state = self.choices.entry(index).or_insert_with(ChoiceState::new);
+            if let Some(delta) = choice.delta {
+                if let Some(content) = delta.content
+                    && !content.as_str().is_empty()
+                {
+                    if !state.content_open {
+                        state.content_open = true;
+                        let pid = PartId::new(format!("part-{index}-content"));
+                        state.content_part_id = Some(pid.clone());
+                        out.push_back(ModelTurnEvent::Delta(Delta::BeginPart {
+                            part_id: pid,
+                            kind: PartKind::Text,
+                        }));
+                    }
+                    state.content_buffer.push_str(content.as_str());
+                    if let Some(pid) = &state.content_part_id {
+                        out.push_back(ModelTurnEvent::Delta(Delta::AppendText {
+                            part_id: pid.clone(),
+                            chunk: content.into_owned(),
+                        }));
+                    }
+                }
+
+                if let Some(reasoning) = delta.reasoning
+                    && !reasoning.as_str().is_empty()
+                {
+                    if !state.reasoning_open {
+                        state.reasoning_open = true;
+                        let pid = PartId::new(format!("part-{index}-reasoning"));
+                        state.reasoning_part_id = Some(pid.clone());
+                        out.push_back(ModelTurnEvent::Delta(Delta::BeginPart {
+                            part_id: pid,
+                            kind: PartKind::Reasoning,
+                        }));
+                    }
+                    state.reasoning_buffer.push_str(reasoning.as_str());
+                    if let Some(pid) = &state.reasoning_part_id {
+                        out.push_back(ModelTurnEvent::Delta(Delta::AppendText {
+                            part_id: pid.clone(),
+                            chunk: reasoning.into_owned(),
+                        }));
+                    }
+                }
+
+                if let Some(tool_calls) = delta.tool_calls {
+                    for call in tool_calls {
+                        let idx = call.index.unwrap_or(0) as u32;
+                        let accum = state
+                            .tool_calls
+                            .entry(idx)
+                            .or_insert_with(ToolCallAccum::new);
+                        if let Some(id) = call.id {
+                            accum.id = Some(id.into_owned());
+                        }
+                        if let Some(function) = call.function {
+                            if let Some(name) = function.name {
+                                let existing = accum.name.get_or_insert_with(String::new);
+                                existing.push_str(name.as_str());
+                            }
+                            if let Some(args) = function.arguments {
+                                accum.arguments.push_str(args.as_str());
+                                accum.parsed_input = None;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(reason) = choice.finish_reason {
+                state.finish_reason = Some(crate::response::map_finish_reason(reason.as_str()));
+                state.finish_reason_raw = Some(reason.into_owned());
+                commit_choice(state, out);
+                flush_tool_calls(state, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_value(
+        &mut self,
+        json: Value,
+        out: &mut VecDeque<ModelTurnEvent>,
+    ) -> Result<(), ResponseError> {
         // Unnamed frames whose JSON has a top-level `error` key are treated
         // as terminal errors too.
         if let Some(err_obj) = json.get("error") {
@@ -153,9 +614,8 @@ impl EventTranslator {
             self.terminal_usage = Some(usage);
         }
 
-        let mut out = Vec::new();
         let Some(choices) = json.get("choices").and_then(Value::as_array) else {
-            return Ok(out);
+            return Ok(());
         };
         for choice in choices {
             let index = choice.get("index").and_then(Value::as_u64).unwrap_or(0) as u32;
@@ -170,14 +630,14 @@ impl EventTranslator {
                     state.content_open = true;
                     let pid = PartId::new(format!("part-{index}-content"));
                     state.content_part_id = Some(pid.clone());
-                    out.push(ModelTurnEvent::Delta(Delta::BeginPart {
+                    out.push_back(ModelTurnEvent::Delta(Delta::BeginPart {
                         part_id: pid,
                         kind: PartKind::Text,
                     }));
                 }
                 state.content_buffer.push_str(content);
                 if let Some(pid) = &state.content_part_id {
-                    out.push(ModelTurnEvent::Delta(Delta::AppendText {
+                    out.push_back(ModelTurnEvent::Delta(Delta::AppendText {
                         part_id: pid.clone(),
                         chunk: content.to_string(),
                     }));
@@ -192,14 +652,14 @@ impl EventTranslator {
                     state.reasoning_open = true;
                     let pid = PartId::new(format!("part-{index}-reasoning"));
                     state.reasoning_part_id = Some(pid.clone());
-                    out.push(ModelTurnEvent::Delta(Delta::BeginPart {
+                    out.push_back(ModelTurnEvent::Delta(Delta::BeginPart {
                         part_id: pid,
                         kind: PartKind::Reasoning,
                     }));
                 }
                 state.reasoning_buffer.push_str(reasoning);
                 if let Some(pid) = &state.reasoning_part_id {
-                    out.push(ModelTurnEvent::Delta(Delta::AppendText {
+                    out.push_back(ModelTurnEvent::Delta(Delta::AppendText {
                         part_id: pid.clone(),
                         chunk: reasoning.to_string(),
                     }));
@@ -224,6 +684,7 @@ impl EventTranslator {
                         }
                         if let Some(args) = function.get("arguments").and_then(Value::as_str) {
                             accum.arguments.push_str(args);
+                            accum.parsed_input = None;
                         }
                     }
                 }
@@ -233,15 +694,12 @@ impl EventTranslator {
             if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
                 state.finish_reason = Some(crate::response::map_finish_reason(reason));
                 state.finish_reason_raw = Some(reason.to_owned());
-                // Commit content/reasoning as soon as we see the finish.
-                out.extend(commit_choice(state));
-                // Flush any ready tool calls.
-                let flushed = flush_tool_calls(state)?;
-                out.extend(flushed);
+                commit_choice(state, out);
+                flush_tool_calls(state, out)?;
             }
         }
 
-        Ok(out)
+        Ok(())
     }
 
     /// True once the translator has emitted its terminal `Finished`.
@@ -269,15 +727,14 @@ impl EventTranslator {
         }
     }
 
-    fn finalize(&mut self) -> Vec<ModelTurnEvent> {
+    fn finalize_into(&mut self, events: &mut VecDeque<ModelTurnEvent>) {
         if self.finished {
-            return Vec::new();
+            return;
         }
         self.finished = true;
 
-        let mut events = Vec::new();
         if let Some(usage) = self.terminal_usage.clone() {
-            events.push(ModelTurnEvent::Usage(usage));
+            events.push_back(ModelTurnEvent::Usage(usage));
         }
 
         // Commit any still-open content/reasoning buffers and emit tool calls
@@ -285,26 +742,22 @@ impl EventTranslator {
         let mut aggregate_finish: Option<FinishReason> = None;
         let mut native_finish_reasons = Vec::new();
         let mut output_items: Vec<Item> = Vec::new();
-        for (_index, state) in std::mem::take(&mut self.choices) {
-            let mut state = state;
-            events.extend(commit_choice(&mut state));
-            match flush_tool_calls(&mut state) {
-                Ok(flushed) => events.extend(flushed),
-                Err(e) => {
-                    events.push(ModelTurnEvent::Finished(ModelTurnResult {
-                        finish_reason: FinishReason::Error,
-                        output_items: Vec::new(),
-                        usage: self.terminal_usage.clone(),
-                        metadata: {
-                            let mut m = MetadataMap::new();
-                            m.insert("cerebras.error".into(), Value::String(e.to_string()));
-                            m
-                        },
-                        model: self.model.clone(),
-                        response_id: self.message_id.clone(),
-                    }));
-                    return events;
-                }
+        for (_index, mut state) in std::mem::take(&mut self.choices) {
+            commit_choice(&mut state, events);
+            if let Err(e) = flush_tool_calls(&mut state, events) {
+                events.push_back(ModelTurnEvent::Finished(ModelTurnResult {
+                    finish_reason: FinishReason::Error,
+                    output_items: Vec::new(),
+                    usage: self.terminal_usage.take(),
+                    metadata: {
+                        let mut m = MetadataMap::new();
+                        m.insert("cerebras.error".into(), Value::String(e.to_string()));
+                        m
+                    },
+                    model: self.model.take(),
+                    response_id: self.message_id.take(),
+                }));
+                return;
             }
             if aggregate_finish.is_none() {
                 aggregate_finish = state.finish_reason.clone();
@@ -316,21 +769,23 @@ impl EventTranslator {
             let mut parts: Vec<Part> = Vec::new();
             if state.reasoning_emitted && !state.reasoning_buffer.is_empty() {
                 parts.push(Part::Reasoning(ReasoningPart::summary(
-                    state.reasoning_buffer.clone(),
+                    state.reasoning_buffer,
                 )));
             }
             if state.content_emitted && !state.content_buffer.is_empty() {
-                parts.push(Part::Text(TextPart::new(state.content_buffer.clone())));
+                parts.push(Part::Text(TextPart::new(state.content_buffer)));
             }
             for (_i, accum) in state.tool_calls {
                 if !accum.emitted {
                     continue;
                 }
-                let input: Value = if accum.arguments.trim().is_empty() {
-                    Value::Object(Default::default())
-                } else {
-                    serde_json::from_str(&accum.arguments).unwrap_or(Value::Null)
-                };
+                let input: Value = accum.parsed_input.unwrap_or_else(|| {
+                    if accum.arguments.trim().is_empty() {
+                        Value::Object(Default::default())
+                    } else {
+                        serde_json::from_str(&accum.arguments).unwrap_or(Value::Null)
+                    }
+                });
                 let id = accum.id.unwrap_or_default();
                 let name = accum.name.unwrap_or_default();
                 parts.push(Part::ToolCall(ToolCallPart::new(id, name, input)));
@@ -350,43 +805,43 @@ impl EventTranslator {
 
         let mut turn_metadata = MetadataMap::new();
         set_provider_finish_reasons(&mut turn_metadata, native_finish_reasons);
-        events.push(ModelTurnEvent::Finished(ModelTurnResult {
+        events.push_back(ModelTurnEvent::Finished(ModelTurnResult {
             finish_reason: aggregate_finish.unwrap_or(FinishReason::Completed),
             output_items,
-            usage: self.terminal_usage.clone(),
+            usage: self.terminal_usage.take(),
             metadata: turn_metadata,
-            model: self.model.clone(),
-            response_id: self.message_id.clone(),
+            model: self.model.take(),
+            response_id: self.message_id.take(),
         }));
-        events
     }
 }
 
 /// Emits `CommitPart` for any open content/reasoning buffers on a single
 /// choice. Idempotent — called both when `finish_reason` arrives mid-stream
 /// and again at `[DONE]`.
-fn commit_choice(state: &mut ChoiceState) -> Vec<ModelTurnEvent> {
-    let mut out = Vec::new();
+fn commit_choice(state: &mut ChoiceState, out: &mut VecDeque<ModelTurnEvent>) {
     if state.reasoning_open && !state.reasoning_emitted {
-        out.push(ModelTurnEvent::Delta(Delta::CommitPart {
+        out.push_back(ModelTurnEvent::Delta(Delta::CommitPart {
             part: Part::Reasoning(ReasoningPart::summary(state.reasoning_buffer.clone())),
         }));
         state.reasoning_emitted = true;
     }
     if state.content_open && !state.content_emitted {
-        out.push(ModelTurnEvent::Delta(Delta::CommitPart {
+        out.push_back(ModelTurnEvent::Delta(Delta::CommitPart {
             part: Part::Text(TextPart::new(state.content_buffer.clone())),
         }));
         state.content_emitted = true;
     }
-    out
 }
 
 /// Emits `ToolCall` events for every accumulator whose `arguments` buffer
 /// parses as JSON. Returns a `ResponseError::Protocol` if arguments fail to
 /// parse — we don't want to silently swallow a malformed tool invocation.
-fn flush_tool_calls(state: &mut ChoiceState) -> Result<Vec<ModelTurnEvent>, ResponseError> {
-    let mut out = Vec::new();
+fn flush_tool_calls(
+    state: &mut ChoiceState,
+    out: &mut VecDeque<ModelTurnEvent>,
+) -> Result<(), ResponseError> {
+    let checkpoint = out.len();
     for accum in state.tool_calls.values_mut() {
         if accum.emitted {
             continue;
@@ -394,22 +849,27 @@ fn flush_tool_calls(state: &mut ChoiceState) -> Result<Vec<ModelTurnEvent>, Resp
         let input: Value = if accum.arguments.trim().is_empty() {
             Value::Object(Default::default())
         } else {
-            serde_json::from_str(&accum.arguments).map_err(|e| {
-                ResponseError::Protocol(format!(
-                    "failed to parse streamed tool_call arguments: {e}"
-                ))
-            })?
+            match serde_json::from_str(&accum.arguments) {
+                Ok(v) => v,
+                Err(e) => {
+                    out.truncate(checkpoint);
+                    return Err(ResponseError::Protocol(format!(
+                        "failed to parse streamed tool_call arguments: {e}"
+                    )));
+                }
+            }
         };
+        accum.parsed_input = Some(input.clone());
         let id = accum.id.clone().unwrap_or_default();
         let name = accum.name.clone().unwrap_or_default();
         let call = ToolCallPart::new(id, name, input);
         accum.emitted = true;
-        out.push(ModelTurnEvent::ToolCall(call.clone()));
-        out.push(ModelTurnEvent::Delta(Delta::CommitPart {
+        out.push_back(ModelTurnEvent::ToolCall(call.clone()));
+        out.push_back(ModelTurnEvent::Delta(Delta::CommitPart {
             part: Part::ToolCall(call),
         }));
     }
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -603,5 +1063,71 @@ mod tests {
             };
             assert_eq!(result.finish_reason, expected, "mismatch on {wire}");
         }
+    }
+
+    #[test]
+    fn failed_tool_batch_at_done_discards_earlier_calls_in_batch() {
+        let stream = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[",
+            "{\"index\":0,\"id\":\"c0\",\"function\":{\"name\":\"ok\",\"arguments\":\"{}\"}},",
+            "{\"index\":1,\"id\":\"c1\",\"function\":{\"name\":\"bad\",\"arguments\":\"{\"}}",
+            "]}}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let events = translate(stream).unwrap();
+        assert!(
+            events
+                .iter()
+                .all(|e| !matches!(e, ModelTurnEvent::ToolCall(_))),
+            "partial ToolCall leaked ahead of Finished(Error): {events:?}"
+        );
+        let Some(ModelTurnEvent::Finished(result)) = events.last() else {
+            panic!("missing Finished");
+        };
+        assert_eq!(result.finish_reason, FinishReason::Error);
+        assert!(result.output_items.is_empty());
+    }
+
+    #[test]
+    fn explicit_null_error_and_usage_and_late_arg_invalidation_preserved() {
+        let mut translator = EventTranslator::new();
+        let mut out = VecDeque::new();
+        let err_frame = SseEvent {
+            name: None,
+            data: r#"{"error":null,"status_code":429}"#.into(),
+        };
+        assert!(translator.handle_into(&err_frame, &mut out).is_err());
+        assert!(out.is_empty());
+
+        // Out-of-range skipped field rejects the frame.
+        let bad_num = SseEvent {
+            name: None,
+            data: r#"{"choices":[{"index":0,"delta":{"content":"hi"}}],"extra":1e400}"#.into(),
+        };
+        assert!(translator.handle_into(&bad_num, &mut out).is_err());
+        assert!(out.is_empty());
+
+        // Late argument fragment invalidates cached parsed_input.
+        let stream = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"f\",\"arguments\":\"\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"k\\\":2}\"}}]}}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let events = translate(stream).unwrap();
+        let Some(ModelTurnEvent::Finished(result)) = events.last() else {
+            panic!("missing Finished");
+        };
+        let Part::ToolCall(tc) = &result.output_items[0].parts[0] else {
+            panic!("expected tool call");
+        };
+        assert_eq!(tc.input, serde_json::json!({"k": 2}));
+
+        // Explicit `"usage": null` still enters Value usage parsing.
+        let usage_stream = concat!(
+            "data: {\"usage\":null,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let events = translate(usage_stream).unwrap();
+        assert!(events.iter().any(|e| matches!(e, ModelTurnEvent::Usage(_))));
     }
 }

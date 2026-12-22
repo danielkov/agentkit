@@ -990,9 +990,7 @@ async fn next_streaming_event(
                     .feed_bytes(&bytes)
                     .map_err(|_| local_error(ProviderFailureReason::Protocol))?;
                 for sse in sse_events {
-                    for produced in state.translator.handle(&sse)? {
-                        state.pending.push_back(produced);
-                    }
+                    state.translator.handle_into(&sse, &mut state.pending)?;
                 }
                 None
             }
@@ -1018,9 +1016,7 @@ async fn next_streaming_event(
                         truncated_tail = true;
                         break;
                     }
-                    for produced in state.translator.handle(&sse)? {
-                        state.pending.push_back(produced);
-                    }
+                    state.translator.handle_into(&sse, &mut state.pending)?;
                 }
 
                 let integrity_ok = state.integrity.finish();
@@ -1028,9 +1024,7 @@ async fn next_streaming_event(
                     && state.translator.saw_terminal_signal()
                     && integrity_ok.is_ok();
                 if complete {
-                    for produced in state.translator.finalize() {
-                        state.pending.push_back(produced);
-                    }
+                    state.translator.finalize_into(&mut state.pending);
                     None
                 } else {
                     Some(local_error(ProviderFailureReason::Transport))

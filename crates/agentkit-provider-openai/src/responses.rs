@@ -850,14 +850,12 @@ impl OpenAIResponsesTurn {
                         match &mut attempt.body {
                             LiveBody::Http(_) => attempt.decoder.push(&chunk),
                             LiveBody::WebSocket(connection) => {
-                                let result = attempt.decoder.push_json(&chunk);
-                                if result.is_ok() {
-                                    connection.observe(
-                                        &chunk,
-                                        &attempt.decoder.state,
-                                        &self.context,
-                                    );
-                                }
+                                let result = attempt.decoder.push_json_with_observer(
+                                    &chunk,
+                                    |kind, value, state| {
+                                        connection.observe_event(kind, value, state, &self.context);
+                                    },
+                                );
                                 if result.is_ok() && attempt.decoder.state.terminal {
                                     attempt.eof = true;
                                 }
@@ -2654,7 +2652,16 @@ impl ResponsesSseDecoder {
         self.state.finish()
     }
 
+    #[cfg(test)]
     fn push_json(&mut self, bytes: &[u8]) -> Result<(), AttemptFailure> {
+        self.push_json_with_observer(bytes, |_, _, _| {})
+    }
+
+    fn push_json_with_observer(
+        &mut self,
+        bytes: &[u8],
+        observer: impl FnOnce(&str, &Value, &ResponsesState),
+    ) -> Result<(), AttemptFailure> {
         self.received = self.received.saturating_add(bytes.len());
         if self.received > self.max_attempt_bytes {
             return Err(protocol_failure(
@@ -2667,6 +2674,7 @@ impl ResponsesSseDecoder {
             &mut self.state,
             &mut self.request_rejected,
             &mut self.previous_response_missing,
+            observer,
         )
     }
 }
@@ -2741,7 +2749,174 @@ fn consume_frame_slice(
         state,
         request_rejected,
         previous_response_missing,
+        |_, _, _| {},
     )
+}
+
+struct BorrowedStr<'a>(std::borrow::Cow<'a, str>);
+
+impl<'a> BorrowedStr<'a> {
+    fn as_str(&self) -> &str {
+        self.0.as_ref()
+    }
+}
+
+impl<'de: 'a, 'a> serde::Deserialize<'de> for BorrowedStr<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = BorrowedStr<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a string")
+            }
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                v: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(BorrowedStr(std::borrow::Cow::Borrowed(v)))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(BorrowedStr(std::borrow::Cow::Owned(v.to_owned())))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(BorrowedStr(std::borrow::Cow::Owned(v)))
+            }
+        }
+        deserializer.deserialize_str(Visitor)
+    }
+}
+
+struct ValidJson;
+
+impl<'de> serde::Deserialize<'de> for ValidJson {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ValidJson;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any valid JSON value")
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_borrowed_str<E>(self, _: &'de str) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_string<E>(self, _: String) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ValidJson)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<ValidJson>()?.is_some() {}
+                Ok(ValidJson)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<ValidJson, ValidJson>()?.is_some() {}
+                Ok(ValidJson)
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+fn is_fast_delta_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "response.output_text.delta"
+            | "response.refusal.delta"
+            | "response.reasoning_summary_text.delta"
+            | "response.function_call_arguments.delta"
+    )
+}
+
+struct FastDeltaEvent<'a> {
+    kind: BorrowedStr<'a>,
+    sequence_number: Option<u64>,
+    item_id: Option<BorrowedStr<'a>>,
+    output_index: Option<u64>,
+    content_index: Option<u64>,
+    summary_index: Option<u64>,
+    delta: Option<BorrowedStr<'a>>,
+}
+
+impl<'de: 'a, 'a> serde::Deserialize<'de> for FastDeltaEvent<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = FastDeltaEvent<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a Responses delta event object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut kind: Option<BorrowedStr<'de>> = None;
+                let mut sequence_number: Option<u64> = None;
+                let mut item_id: Option<BorrowedStr<'de>> = None;
+                let mut output_index: Option<u64> = None;
+                let mut content_index: Option<u64> = None;
+                let mut summary_index: Option<u64> = None;
+                let mut delta: Option<BorrowedStr<'de>> = None;
+                while let Some(key) = map.next_key::<BorrowedStr<'de>>()? {
+                    match key.as_str() {
+                        "type" => {
+                            let parsed: BorrowedStr<'de> = map.next_value()?;
+                            if !is_fast_delta_kind(parsed.as_str()) {
+                                // Bail before scanning large lifecycle payloads on fallback events.
+                                return Err(serde::de::Error::custom("fallback"));
+                            }
+                            kind = Some(parsed);
+                        }
+                        // Explicit `null` must fail so Value path rejects non-u64 sequence_number.
+                        "sequence_number" => sequence_number = Some(map.next_value::<u64>()?),
+                        "item_id" => item_id = map.next_value()?,
+                        "output_index" => output_index = map.next_value()?,
+                        "content_index" => content_index = map.next_value()?,
+                        "summary_index" => summary_index = map.next_value()?,
+                        "delta" => delta = map.next_value()?,
+                        _ => {
+                            map.next_value::<ValidJson>()?;
+                        }
+                    }
+                }
+                let kind = kind.ok_or_else(|| serde::de::Error::missing_field("type"))?;
+                Ok(FastDeltaEvent {
+                    kind,
+                    sequence_number,
+                    item_id,
+                    output_index,
+                    content_index,
+                    summary_index,
+                    delta,
+                })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
 }
 
 fn consume_json_into(
@@ -2750,7 +2925,37 @@ fn consume_json_into(
     state: &mut ResponsesState,
     request_rejected: &mut bool,
     previous_response_missing: &mut Option<String>,
+    observer: impl FnOnce(&str, &Value, &ResponsesState),
 ) -> Result<(), AttemptFailure> {
+    if event.is_none_or(is_fast_delta_kind)
+        && let Ok(fast) = serde_json::from_slice::<FastDeltaEvent<'_>>(data)
+    {
+        if event.is_some_and(|name| name != fast.kind.as_str()) {
+            return Err(protocol_failure("Responses SSE event name/type mismatch"));
+        }
+        if let (Some(item_id), Some(output_index), Some(delta)) =
+            (fast.item_id, fast.output_index, fast.delta)
+        {
+            let sub_index = match fast.kind.as_str() {
+                "response.reasoning_summary_text.delta" => fast.summary_index,
+                "response.output_text.delta" | "response.refusal.delta" => fast.content_index,
+                "response.function_call_arguments.delta" => Some(output_index),
+                _ => None,
+            };
+            if let Some(sub_index) = sub_index {
+                *previous_response_missing = None;
+                return state.consume_fast_delta(
+                    fast.kind.as_str(),
+                    fast.sequence_number,
+                    item_id.as_str(),
+                    output_index,
+                    sub_index,
+                    delta.as_str(),
+                );
+            }
+        }
+    }
+
     let mut value: Value = serde_json::from_slice(data)
         .map_err(|_| protocol_failure("Responses SSE data is malformed JSON"))?;
     let kind = value
@@ -2764,6 +2969,14 @@ fn consume_json_into(
     }
     *previous_response_missing = None;
     let mut result = state.consume(&kind, &value);
+    if result.is_ok()
+        && matches!(
+            kind.as_str(),
+            "response.completed" | "response.output_item.done"
+        )
+    {
+        observer(&kind, &value, state);
+    }
     if kind == "error"
         && let Err(failure) = &mut result
         && failure
@@ -2841,6 +3054,75 @@ struct PartAccumulator {
     text: String,
 }
 
+/// Borrowed-lookup replacement for `BTreeSet<(String, u64)>` avoiding per-token
+/// `String` allocations on hot streaming deltas.
+#[derive(Default, PartialEq, Eq)]
+struct ItemPartSet(BTreeMap<String, BTreeSet<u64>>);
+
+impl ItemPartSet {
+    fn insert(&mut self, item_id: &str, index: u64) -> bool {
+        if let Some(set) = self.0.get_mut(item_id) {
+            set.insert(index)
+        } else {
+            let mut set = BTreeSet::new();
+            set.insert(index);
+            self.0.insert(item_id.to_owned(), set);
+            true
+        }
+    }
+
+    fn contains(&self, item_id: &str, index: u64) -> bool {
+        self.0.get(item_id).is_some_and(|set| set.contains(&index))
+    }
+}
+
+/// Borrowed-lookup replacement for `BTreeMap<(String, u64), V>` that auto-prunes
+/// empty inner maps on removal so `is_empty()` matches the flat map exactly.
+struct ItemPartMap<V>(BTreeMap<String, BTreeMap<u64, V>>);
+
+impl<V> Default for ItemPartMap<V> {
+    fn default() -> Self {
+        Self(BTreeMap::new())
+    }
+}
+
+impl<V> ItemPartMap<V> {
+    fn get(&self, item_id: &str, index: u64) -> Option<&V> {
+        self.0.get(item_id)?.get(&index)
+    }
+
+    fn get_mut(&mut self, item_id: &str, index: u64) -> Option<&mut V> {
+        self.0.get_mut(item_id)?.get_mut(&index)
+    }
+
+    fn insert(&mut self, item_id: &str, index: u64, value: V) {
+        if let Some(inner) = self.0.get_mut(item_id) {
+            inner.insert(index, value);
+        } else {
+            let mut inner = BTreeMap::new();
+            inner.insert(index, value);
+            self.0.insert(item_id.to_owned(), inner);
+        }
+    }
+
+    fn remove(&mut self, item_id: &str, index: u64) -> Option<V> {
+        let inner = self.0.get_mut(item_id)?;
+        let removed = inner.remove(&index);
+        if inner.is_empty() {
+            self.0.remove(item_id);
+        }
+        removed
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
 struct ResponsesState {
     requested_model: String,
     profile: OpenAIResponsesProfile,
@@ -2862,13 +3144,13 @@ struct ResponsesState {
     seen_indices: BTreeSet<u64>,
     done_ids: BTreeSet<String>,
     seen_call_ids: BTreeSet<String>,
-    content_added: BTreeSet<(String, u64)>,
-    content_done: BTreeSet<(String, u64)>,
-    summary_added: BTreeSet<(String, u64)>,
-    summary_done: BTreeSet<(String, u64)>,
+    content_added: ItemPartSet,
+    content_done: ItemPartSet,
+    summary_added: ItemPartSet,
+    summary_done: ItemPartSet,
     argument_done: BTreeSet<String>,
-    text: BTreeMap<(String, u64), PartAccumulator>,
-    reasoning: BTreeMap<(String, u64), PartAccumulator>,
+    text: ItemPartMap<PartAccumulator>,
+    reasoning: ItemPartMap<PartAccumulator>,
     function_arguments: BTreeMap<String, String>,
     usage: Option<Usage>,
     finish_reason: Option<FinishReason>,
@@ -2909,13 +3191,13 @@ impl ResponsesState {
             seen_indices: BTreeSet::new(),
             done_ids: BTreeSet::new(),
             seen_call_ids: BTreeSet::new(),
-            content_added: BTreeSet::new(),
-            content_done: BTreeSet::new(),
-            summary_added: BTreeSet::new(),
-            summary_done: BTreeSet::new(),
+            content_added: ItemPartSet::default(),
+            content_done: ItemPartSet::default(),
+            summary_added: ItemPartSet::default(),
+            summary_done: ItemPartSet::default(),
             argument_done: BTreeSet::new(),
-            text: BTreeMap::new(),
-            reasoning: BTreeMap::new(),
+            text: ItemPartMap::default(),
+            reasoning: ItemPartMap::default(),
             function_arguments: BTreeMap::new(),
             usage: None,
             finish_reason: None,
@@ -2926,24 +3208,20 @@ impl ResponsesState {
         }
     }
 
-    fn consume(&mut self, kind: &str, value: &Value) -> Result<(), AttemptFailure> {
+    fn begin_event(
+        &mut self,
+        counts_as_progress: bool,
+        sequence: Option<u64>,
+    ) -> Result<(), AttemptFailure> {
         if self.terminal {
             return Err(protocol_failure(
                 "Responses event followed a terminal event",
             ));
         }
-        if kind.starts_with("response.")
-            && !matches!(
-                kind,
-                "response.queued" | "response.in_progress" | "response.metadata"
-            )
-        {
+        if counts_as_progress {
             self.progress = self.progress.saturating_add(1);
         }
-        if let Some(sequence) = value.get("sequence_number") {
-            let sequence = sequence.as_u64().ok_or_else(|| {
-                protocol_failure("Responses SSE sequence is not an unsigned integer")
-            })?;
+        if let Some(sequence) = sequence {
             if self
                 .sequence
                 .is_some_and(|last| last.checked_add(1) != Some(sequence))
@@ -2954,6 +3232,140 @@ impl ResponsesState {
             }
             self.sequence = Some(sequence);
         }
+        Ok(())
+    }
+
+    fn validate_event_item(
+        &self,
+        id: &str,
+        output_index: u64,
+        sub_index: u64,
+    ) -> Result<(), AttemptFailure> {
+        self.require_created()?;
+        if id.is_empty() || id.len() > 512 {
+            return Err(protocol_failure(
+                "Responses ID is missing or outside bounds",
+            ));
+        }
+        if output_index >= self.limits.max_items as u64 {
+            return Err(protocol_failure(
+                "Responses index is missing or outside bounds",
+            ));
+        }
+        if self.item_indices.get(id).copied() != Some(output_index) {
+            return Err(protocol_failure(
+                "content event refers to an unknown or inconsistent output item",
+            ));
+        }
+        if sub_index >= self.limits.max_items as u64 {
+            return Err(protocol_failure(
+                "Responses index is missing or outside bounds",
+            ));
+        }
+        Ok(())
+    }
+
+    fn apply_text_delta_for_item(
+        &mut self,
+        id: &str,
+        sub_index: u64,
+        delta: Option<&str>,
+        reasoning: bool,
+    ) -> Result<(), AttemptFailure> {
+        let added = if reasoning {
+            &self.summary_added
+        } else {
+            &self.content_added
+        };
+        if !added.contains(id, sub_index) {
+            return Err(protocol_failure(
+                "Responses text delta preceded content-part add",
+            ));
+        }
+        let delta = delta
+            .filter(|text| text.len() <= self.limits.max_text_bytes)
+            .ok_or_else(|| protocol_failure("Responses text field is missing or too large"))?;
+        let target = if reasoning {
+            &mut self.reasoning
+        } else {
+            &mut self.text
+        };
+        append_part(
+            target,
+            id,
+            sub_index,
+            delta,
+            if reasoning {
+                PartKind::Reasoning
+            } else {
+                PartKind::Text
+            },
+            &mut self.events,
+            self.limits,
+        )
+    }
+
+    fn apply_arguments_delta_for_item(
+        &mut self,
+        id: &str,
+        delta: Option<&str>,
+    ) -> Result<(), AttemptFailure> {
+        if self
+            .item_types
+            .get(id)
+            .is_some_and(|item_kind| item_kind != "function_call")
+        {
+            return Err(protocol_failure(
+                "function arguments referred to a non-call item",
+            ));
+        }
+        let delta = delta
+            .filter(|text| text.len() <= self.limits.max_text_bytes)
+            .ok_or_else(|| protocol_failure("Responses text field is missing or too large"))?;
+        append_bounded(
+            &mut self.function_arguments,
+            id,
+            delta,
+            self.limits.max_text_bytes,
+        )
+    }
+
+    fn consume_fast_delta(
+        &mut self,
+        kind: &str,
+        sequence: Option<u64>,
+        item_id: &str,
+        output_index: u64,
+        sub_index: u64,
+        delta: &str,
+    ) -> Result<(), AttemptFailure> {
+        self.begin_event(true, sequence)?;
+        self.validate_event_item(item_id, output_index, sub_index)?;
+        if kind == "response.function_call_arguments.delta" {
+            self.apply_arguments_delta_for_item(item_id, Some(delta))
+        } else {
+            self.apply_text_delta_for_item(
+                item_id,
+                sub_index,
+                Some(delta),
+                kind == "response.reasoning_summary_text.delta",
+            )
+        }
+    }
+
+    fn consume(&mut self, kind: &str, value: &Value) -> Result<(), AttemptFailure> {
+        let counts_as_progress = kind.starts_with("response.")
+            && !matches!(
+                kind,
+                "response.queued" | "response.in_progress" | "response.metadata"
+            );
+        let sequence = match value.get("sequence_number") {
+            Some(sequence) => Some(sequence.as_u64().ok_or_else(|| {
+                protocol_failure("Responses SSE sequence is not an unsigned integer")
+            })?),
+            None => None,
+        };
+        self.begin_event(counts_as_progress, sequence)?;
 
         match kind {
             "response.created" => self.created(value),
@@ -3137,11 +3549,11 @@ impl ResponsesState {
         Ok(())
     }
 
-    fn event_item(
+    fn event_item<'a>(
         &self,
-        value: &Value,
+        value: &'a Value,
         index_field: &str,
-    ) -> Result<(String, u64), AttemptFailure> {
+    ) -> Result<(&'a str, u64), AttemptFailure> {
         self.require_created()?;
         let id = bounded_id(value.get("item_id"))?;
         let output_index = nonnegative(value, "output_index", self.limits.max_items)?;
@@ -3150,10 +3562,7 @@ impl ResponsesState {
                 "content event refers to an unknown or inconsistent output item",
             ));
         }
-        Ok((
-            id.to_owned(),
-            nonnegative(value, index_field, self.limits.max_items)?,
-        ))
+        Ok((id, nonnegative(value, index_field, self.limits.max_items)?))
     }
 
     fn section_added(&mut self, value: &Value, reasoning: bool) -> Result<(), AttemptFailure> {
@@ -3162,7 +3571,7 @@ impl ResponsesState {
         } else {
             "content_index"
         };
-        let key = self.event_item(value, field)?;
+        let (id, sub_index) = self.event_item(value, field)?;
         let expected_type = if reasoning {
             "summary_text"
         } else {
@@ -3183,7 +3592,7 @@ impl ResponsesState {
         } else {
             &mut self.content_added
         };
-        if !set.insert(key) {
+        if !set.insert(id, sub_index) {
             return Err(protocol_failure("duplicate Responses content-part add"));
         }
         Ok(())
@@ -3195,7 +3604,7 @@ impl ResponsesState {
         } else {
             "content_index"
         };
-        let key = self.event_item(value, field)?;
+        let (id, sub_index) = self.event_item(value, field)?;
         let expected_type = if reasoning {
             "summary_text"
         } else {
@@ -3223,7 +3632,7 @@ impl ResponsesState {
         } else {
             &mut self.content_done
         };
-        if !added.contains(&key) || !done.insert(key) {
+        if !added.contains(id, sub_index) || !done.insert(id, sub_index) {
             return Err(protocol_failure(
                 "Responses content part completed without add or twice",
             ));
@@ -3237,34 +3646,12 @@ impl ResponsesState {
         } else {
             "content_index"
         };
-        let key = self.event_item(value, field)?;
-        let added = if reasoning {
-            &self.summary_added
-        } else {
-            &self.content_added
-        };
-        if !added.contains(&key) {
-            return Err(protocol_failure(
-                "Responses text delta preceded content-part add",
-            ));
-        }
-        let delta = bounded_field(value, "delta", self.limits.max_text_bytes)?;
-        let target = if reasoning {
-            &mut self.reasoning
-        } else {
-            &mut self.text
-        };
-        append_part(
-            target,
-            key,
-            delta,
-            if reasoning {
-                PartKind::Reasoning
-            } else {
-                PartKind::Text
-            },
-            &mut self.events,
-            self.limits,
+        let (id, sub_index) = self.event_item(value, field)?;
+        self.apply_text_delta_for_item(
+            id,
+            sub_index,
+            value.get("delta").and_then(Value::as_str),
+            reasoning,
         )
     }
 
@@ -3274,13 +3661,13 @@ impl ResponsesState {
         } else {
             "content_index"
         };
-        let key = self.event_item(value, field)?;
+        let (id, sub_index) = self.event_item(value, field)?;
         let added = if reasoning {
             &self.summary_added
         } else {
             &self.content_added
         };
-        if !added.contains(&key) {
+        if !added.contains(id, sub_index) {
             return Err(protocol_failure(
                 "Responses text done preceded content-part add",
             ));
@@ -3298,7 +3685,7 @@ impl ResponsesState {
                 &self.text
             };
             if target
-                .get(&key)
+                .get(id, sub_index)
                 .is_some_and(|streamed| streamed.text != completed)
             {
                 return Err(protocol_failure(
@@ -3311,21 +3698,7 @@ impl ResponsesState {
 
     fn arguments_delta(&mut self, value: &Value) -> Result<(), AttemptFailure> {
         let (id, _) = self.event_item(value, "output_index")?;
-        if self
-            .item_types
-            .get(&id)
-            .is_some_and(|kind| kind != "function_call")
-        {
-            return Err(protocol_failure(
-                "function arguments referred to a non-call item",
-            ));
-        }
-        append_bounded(
-            &mut self.function_arguments,
-            &id,
-            bounded_field(value, "delta", self.limits.max_text_bytes)?,
-            self.limits.max_text_bytes,
-        )
+        self.apply_arguments_delta_for_item(id, value.get("delta").and_then(Value::as_str))
     }
 
     fn arguments_done(&mut self, value: &Value) -> Result<(), AttemptFailure> {
@@ -3399,11 +3772,11 @@ impl ResponsesState {
                 }
                 let mut parts = Vec::new();
                 for (index, raw) in content.iter().enumerate() {
-                    let key = (item_id.to_owned(), index as u64);
+                    let sub_index = index as u64;
                     let content_type = raw.get("type").and_then(Value::as_str);
                     if !matches!(content_type, Some("output_text" | "refusal"))
-                        || !self.content_added.contains(&key)
-                        || !self.content_done.contains(&key)
+                        || !self.content_added.contains(item_id, sub_index)
+                        || !self.content_done.contains(item_id, sub_index)
                     {
                         return Err(protocol_failure(
                             "output message content lifecycle is incomplete",
@@ -3414,7 +3787,7 @@ impl ResponsesState {
                     } else {
                         bounded_field(raw, "text", self.limits.max_text_bytes)?
                     };
-                    let streamed = self.text.remove(&key);
+                    let streamed = self.text.remove(item_id, sub_index);
                     if streamed
                         .as_ref()
                         .is_some_and(|streamed| streamed.text != text)
@@ -3580,17 +3953,17 @@ impl ResponsesState {
                 }
                 let mut summary_texts = Vec::new();
                 for (index, raw) in summaries.iter().enumerate() {
-                    let key = (item_id.to_owned(), index as u64);
+                    let sub_index = index as u64;
                     if raw.get("type").and_then(Value::as_str) != Some("summary_text")
-                        || !self.summary_added.contains(&key)
-                        || !self.summary_done.contains(&key)
+                        || !self.summary_added.contains(item_id, sub_index)
+                        || !self.summary_done.contains(item_id, sub_index)
                     {
                         return Err(protocol_failure(
                             "reasoning summary lifecycle is incomplete",
                         ));
                     }
                     let text = bounded_field(raw, "text", self.limits.max_text_bytes)?;
-                    let streamed = self.reasoning.remove(&key);
+                    let streamed = self.reasoning.remove(item_id, sub_index);
                     if streamed
                         .as_ref()
                         .is_some_and(|streamed| streamed.text != text)
@@ -3702,20 +4075,22 @@ impl ResponsesState {
 
     fn flush_partial_text(&mut self) -> Result<(), AttemptFailure> {
         let partial = std::mem::take(&mut self.text);
-        for ((item_id, _), accumulator) in partial {
+        for (item_id, by_index) in partial.0 {
             let Some(index) = self.item_indices.get(&item_id).copied() else {
                 continue;
             };
-            if accumulator.text.is_empty() {
-                continue;
+            for (_, accumulator) in by_index {
+                if accumulator.text.is_empty() {
+                    continue;
+                }
+                let part = Part::Text(TextPart::new(accumulator.text));
+                push_event(
+                    &mut self.events,
+                    ModelTurnEvent::Delta(Delta::CommitPart { part: part.clone() }),
+                )?;
+                self.output
+                    .insert(index, provider_item(&item_id, vec![part]));
             }
-            let part = Part::Text(TextPart::new(accumulator.text));
-            push_event(
-                &mut self.events,
-                ModelTurnEvent::Delta(Delta::CommitPart { part: part.clone() }),
-            )?;
-            self.output
-                .insert(index, provider_item(&item_id, vec![part]));
         }
         Ok(())
     }
@@ -3797,20 +4172,23 @@ fn push_event(
 }
 
 fn append_part(
-    parts: &mut BTreeMap<(String, u64), PartAccumulator>,
-    key: (String, u64),
+    parts: &mut ItemPartMap<PartAccumulator>,
+    item_id: &str,
+    sub_index: u64,
     delta: &str,
     kind: PartKind,
     events: &mut VecDeque<ModelTurnEvent>,
     limits: OpenAIResponsesLimits,
 ) -> Result<(), AttemptFailure> {
-    if !parts.contains_key(&key) {
+    let part = if let Some(part) = parts.get_mut(item_id, sub_index) {
+        part
+    } else {
         let id = PartId::new(format!(
             "openai-responses:{}:{}:{:?}:{}",
-            key.0.len(),
-            key.0,
+            item_id.len(),
+            item_id,
             kind,
-            key.1
+            sub_index
         ));
         push_event(
             events,
@@ -3820,14 +4198,17 @@ fn append_part(
             }),
         )?;
         parts.insert(
-            key.clone(),
+            item_id,
+            sub_index,
             PartAccumulator {
                 id,
                 text: String::new(),
             },
         );
-    }
-    let part = parts.get_mut(&key).expect("inserted part accumulator");
+        parts
+            .get_mut(item_id, sub_index)
+            .expect("inserted part accumulator")
+    };
     if part.text.len().saturating_add(delta.len()) > limits.max_text_bytes {
         return Err(protocol_failure(
             "Responses streamed content exceeds configured text bounds",
@@ -4019,7 +4400,11 @@ fn append_bounded(
     delta: &str,
     max_text_bytes: usize,
 ) -> Result<(), AttemptFailure> {
-    let value = target.entry(id.to_owned()).or_default();
+    let value = if let Some(value) = target.get_mut(id) {
+        value
+    } else {
+        target.entry(id.to_owned()).or_default()
+    };
     if value.len().saturating_add(delta.len()) > max_text_bytes {
         return Err(protocol_failure(
             "Responses output exceeds configured text bounds",
@@ -6165,5 +6550,91 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
         decoder.process_pending().unwrap();
         decoder.push(&vec![b'c'; 8 * 1024]).unwrap();
         assert_eq!(decoder.buffer.capacity(), capacity);
+    }
+
+    #[test]
+    fn fast_delta_path_preserves_null_sequence_and_event_mismatch_errors() {
+        let mut decoder = ResponsesSseDecoder::new("gpt-5", "sess-1");
+        decoder
+            .push_json(br#"{"type":"response.created","sequence_number":0,"response":{"id":"resp_1","model":"gpt-5","status":"in_progress","output":[]}}"#)
+            .unwrap();
+        decoder
+            .push_json(br#"{"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"type":"message","id":"msg_1","status":"in_progress","role":"assistant","content":[]}}"#)
+            .unwrap();
+        decoder
+            .push_json(br#"{"type":"response.content_part.added","sequence_number":2,"item_id":"msg_1","output_index":0,"content_index":0,"part":{"type":"output_text","text":""}}"#)
+            .unwrap();
+
+        // Explicit null sequence_number must still be rejected as non-u64.
+        let err = decoder
+            .push_json(br#"{"type":"response.output_text.delta","sequence_number":null,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"hi"}"#)
+            .unwrap_err();
+        assert!(
+            err.error
+                .to_string()
+                .contains("sequence is not an unsigned integer"),
+            "unexpected error: {}",
+            err.error
+        );
+
+        // Mismatched SSE event header must still be rejected on the fast delta path.
+        let mut decoder2 = ResponsesSseDecoder::new("gpt-5", "sess-1");
+        let err = decoder2
+            .push(b"event: wrong.event\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"hi\"}\n\n")
+            .unwrap_err();
+        assert!(
+            err.error.to_string().contains("event name/type mismatch"),
+            "unexpected error: {}",
+            err.error
+        );
+    }
+
+    #[test]
+    fn fast_delta_borrows_strings_rejects_arrays_and_validates_skipped_fields() {
+        let plain: FastDeltaEvent<'_> = serde_json::from_slice(
+            br#"{"type":"response.output_text.delta","item_id":"msg","delta":"hi"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            plain.item_id.unwrap().0,
+            std::borrow::Cow::Borrowed("msg")
+        ));
+        assert!(matches!(
+            plain.delta.unwrap().0,
+            std::borrow::Cow::Borrowed("hi")
+        ));
+        let escaped: FastDeltaEvent<'_> = serde_json::from_slice(
+            br#"{"type":"response.output_text.delta","item_id":"m\u0073g","delta":"h\u0069"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            escaped.item_id.unwrap().0,
+            std::borrow::Cow::Owned(ref s) if s == "msg"
+        ));
+
+        let mut decoder = ResponsesSseDecoder::new("gpt-5", "sess-1");
+        decoder
+            .push_json(br#"{"type":"response.created","sequence_number":0,"response":{"id":"resp_1","model":"gpt-5","status":"in_progress","output":[]}}"#)
+            .unwrap();
+        decoder
+            .push_json(br#"{"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"type":"message","id":"msg_1","status":"in_progress","role":"assistant","content":[]}}"#)
+            .unwrap();
+        decoder
+            .push_json(br#"{"type":"response.content_part.added","sequence_number":2,"item_id":"msg_1","output_index":0,"content_index":0,"part":{"type":"output_text","text":""}}"#)
+            .unwrap();
+
+        // Positional array must be rejected instead of accepted as FastDeltaEvent.
+        assert!(
+            decoder
+                .push_json(br#"["response.output_text.delta",3,"msg_1",0,0,null,"hello"]"#)
+                .is_err()
+        );
+
+        // Out-of-range skipped number must fail frame validation.
+        assert!(
+            decoder
+                .push_json(br#"{"type":"response.output_text.delta","sequence_number":3,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"hello","extra":1e400}"#)
+                .is_err()
+        );
     }
 }
