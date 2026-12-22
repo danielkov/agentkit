@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::sync::OnceLock;
 
 use agentkit_core::{Item, ItemKind, Modality, Part, PartKind};
 use agentkit_loop::{
@@ -44,11 +45,21 @@ impl From<BuildError> for LoopError {
 /// Max `cache_control` breakpoints Anthropic accepts per request.
 const MAX_CACHE_BREAKPOINTS: usize = 4;
 
-#[derive(Clone, Copy, Serialize)]
+/// Returns `true` when `serde_json::Map` preserves insertion order
+/// (`serde_json/preserve_order` feature active) rather than sorting keys.
+fn map_preserves_insertion_order() -> bool {
+    static PRESERVES: OnceLock<bool> = OnceLock::new();
+    *PRESERVES.get_or_init(|| {
+        let mut map = Map::new();
+        map.insert("b".into(), Value::Null);
+        map.insert("a".into(), Value::Null);
+        map.keys().next().map(String::as_str) == Some("b")
+    })
+}
+
+#[derive(Clone, Copy)]
 struct CacheControl {
-    #[serde(skip_serializing_if = "Option::is_none")]
     ttl: Option<&'static str>,
-    #[serde(rename = "type")]
     kind: &'static str,
 }
 
@@ -61,6 +72,26 @@ impl CacheControl {
     }
 }
 
+impl Serialize for CacheControl {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let len = 1 + usize::from(self.ttl.is_some());
+        let mut map = serializer.serialize_map(Some(len))?;
+        if map_preserves_insertion_order() {
+            map.serialize_entry("type", self.kind)?;
+            if let Some(ttl) = self.ttl {
+                map.serialize_entry("ttl", ttl)?;
+            }
+        } else {
+            if let Some(ttl) = self.ttl {
+                map.serialize_entry("ttl", ttl)?;
+            }
+            map.serialize_entry("type", self.kind)?;
+        }
+        map.end()
+    }
+}
+
 #[derive(Serialize)]
 #[serde(untagged)]
 enum ToolResultContent<'a> {
@@ -68,57 +99,181 @@ enum ToolResultContent<'a> {
     Blocks(Vec<AnthropicBlock<'a>>),
 }
 
-// Field order matches serde_json's sorted-map key order so prompt-cache prefix
-// hashes stay identical to the legacy serde_json::Value encoder.
-#[derive(Serialize)]
-#[serde(untagged)]
+// Serialized field order mirrors the active serde_json::Map ordering (sorted
+// BTreeMap vs preserve_order IndexMap) so prompt-cache prefix hashes stay
+// byte-for-byte identical to the legacy serde_json::Value encoder.
 enum AnthropicBlock<'a> {
     Text {
-        #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
         text: Cow<'a, str>,
-        #[serde(rename = "type")]
         kind: &'static str,
     },
     Thinking {
-        #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
         signature: &'a str,
         thinking: &'a str,
-        #[serde(rename = "type")]
         kind: &'static str,
     },
     RedactedThinking {
-        #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
         data: &'a str,
-        #[serde(rename = "type")]
         kind: &'static str,
     },
     ToolUse {
-        #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
         id: &'a str,
         input: &'a Value,
         name: &'a str,
-        #[serde(rename = "type")]
         kind: &'static str,
     },
     ToolResult {
-        #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
         content: ToolResultContent<'a>,
-        #[serde(skip_serializing_if = "is_false")]
         is_error: bool,
         tool_use_id: &'a str,
-        #[serde(rename = "type")]
         kind: &'static str,
     },
     Raw(Value),
 }
 
-fn is_false(value: &bool) -> bool {
-    !*value
+impl Serialize for AnthropicBlock<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let preserve = map_preserves_insertion_order();
+        match self {
+            Self::Text {
+                cache_control,
+                text,
+                kind,
+            } => {
+                let mut map =
+                    serializer.serialize_map(Some(2 + usize::from(cache_control.is_some())))?;
+                if preserve {
+                    map.serialize_entry("type", kind)?;
+                    map.serialize_entry("text", text)?;
+                    if let Some(cc) = cache_control {
+                        map.serialize_entry("cache_control", cc)?;
+                    }
+                } else {
+                    if let Some(cc) = cache_control {
+                        map.serialize_entry("cache_control", cc)?;
+                    }
+                    map.serialize_entry("text", text)?;
+                    map.serialize_entry("type", kind)?;
+                }
+                map.end()
+            }
+            Self::Thinking {
+                cache_control,
+                signature,
+                thinking,
+                kind,
+            } => {
+                let mut map =
+                    serializer.serialize_map(Some(3 + usize::from(cache_control.is_some())))?;
+                if preserve {
+                    map.serialize_entry("type", kind)?;
+                    map.serialize_entry("thinking", thinking)?;
+                    map.serialize_entry("signature", signature)?;
+                    if let Some(cc) = cache_control {
+                        map.serialize_entry("cache_control", cc)?;
+                    }
+                } else {
+                    if let Some(cc) = cache_control {
+                        map.serialize_entry("cache_control", cc)?;
+                    }
+                    map.serialize_entry("signature", signature)?;
+                    map.serialize_entry("thinking", thinking)?;
+                    map.serialize_entry("type", kind)?;
+                }
+                map.end()
+            }
+            Self::RedactedThinking {
+                cache_control,
+                data,
+                kind,
+            } => {
+                let mut map =
+                    serializer.serialize_map(Some(2 + usize::from(cache_control.is_some())))?;
+                if preserve {
+                    map.serialize_entry("type", kind)?;
+                    map.serialize_entry("data", data)?;
+                    if let Some(cc) = cache_control {
+                        map.serialize_entry("cache_control", cc)?;
+                    }
+                } else {
+                    if let Some(cc) = cache_control {
+                        map.serialize_entry("cache_control", cc)?;
+                    }
+                    map.serialize_entry("data", data)?;
+                    map.serialize_entry("type", kind)?;
+                }
+                map.end()
+            }
+            Self::ToolUse {
+                cache_control,
+                id,
+                input,
+                name,
+                kind,
+            } => {
+                let mut map =
+                    serializer.serialize_map(Some(4 + usize::from(cache_control.is_some())))?;
+                if preserve {
+                    map.serialize_entry("type", kind)?;
+                    map.serialize_entry("id", id)?;
+                    map.serialize_entry("name", name)?;
+                    map.serialize_entry("input", input)?;
+                    if let Some(cc) = cache_control {
+                        map.serialize_entry("cache_control", cc)?;
+                    }
+                } else {
+                    if let Some(cc) = cache_control {
+                        map.serialize_entry("cache_control", cc)?;
+                    }
+                    map.serialize_entry("id", id)?;
+                    map.serialize_entry("input", input)?;
+                    map.serialize_entry("name", name)?;
+                    map.serialize_entry("type", kind)?;
+                }
+                map.end()
+            }
+            Self::ToolResult {
+                cache_control,
+                content,
+                is_error,
+                tool_use_id,
+                kind,
+            } => {
+                let mut map = serializer.serialize_map(Some(
+                    3 + usize::from(*is_error) + usize::from(cache_control.is_some()),
+                ))?;
+                if preserve {
+                    map.serialize_entry("type", kind)?;
+                    map.serialize_entry("tool_use_id", tool_use_id)?;
+                    map.serialize_entry("content", content)?;
+                    if *is_error {
+                        map.serialize_entry("is_error", is_error)?;
+                    }
+                    if let Some(cc) = cache_control {
+                        map.serialize_entry("cache_control", cc)?;
+                    }
+                } else {
+                    if let Some(cc) = cache_control {
+                        map.serialize_entry("cache_control", cc)?;
+                    }
+                    map.serialize_entry("content", content)?;
+                    if *is_error {
+                        map.serialize_entry("is_error", is_error)?;
+                    }
+                    map.serialize_entry("tool_use_id", tool_use_id)?;
+                    map.serialize_entry("type", kind)?;
+                }
+                map.end()
+            }
+            Self::Raw(value) => value.serialize(serializer),
+        }
+    }
 }
 
 impl<'a> AnthropicBlock<'a> {
@@ -143,17 +298,48 @@ impl<'a> AnthropicBlock<'a> {
     }
 }
 
-#[derive(Serialize)]
-#[serde(untagged)]
 enum AnthropicTool<'a> {
     Function {
-        #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
         description: &'a str,
         input_schema: &'a Value,
         name: &'a str,
     },
     Server(Value),
+}
+
+impl Serialize for AnthropicTool<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        match self {
+            Self::Function {
+                cache_control,
+                description,
+                input_schema,
+                name,
+            } => {
+                let mut map =
+                    serializer.serialize_map(Some(3 + usize::from(cache_control.is_some())))?;
+                if map_preserves_insertion_order() {
+                    map.serialize_entry("name", name)?;
+                    map.serialize_entry("description", description)?;
+                    map.serialize_entry("input_schema", input_schema)?;
+                    if let Some(cc) = cache_control {
+                        map.serialize_entry("cache_control", cc)?;
+                    }
+                } else {
+                    if let Some(cc) = cache_control {
+                        map.serialize_entry("cache_control", cc)?;
+                    }
+                    map.serialize_entry("description", description)?;
+                    map.serialize_entry("input_schema", input_schema)?;
+                    map.serialize_entry("name", name)?;
+                }
+                map.end()
+            }
+            Self::Server(value) => value.serialize(serializer),
+        }
+    }
 }
 
 impl AnthropicTool<'_> {
@@ -171,12 +357,33 @@ struct RequestMetadata<'a> {
     user_id: &'a str,
 }
 
-#[derive(Serialize)]
 struct OutputConfigWire {
-    #[serde(skip_serializing_if = "Option::is_none")]
     effort: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     format: Option<Value>,
+}
+
+impl Serialize for OutputConfigWire {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let len = usize::from(self.effort.is_some()) + usize::from(self.format.is_some());
+        let mut map = serializer.serialize_map(Some(len))?;
+        if map_preserves_insertion_order() {
+            if let Some(format) = &self.format {
+                map.serialize_entry("format", format)?;
+            }
+            if let Some(effort) = self.effort {
+                map.serialize_entry("effort", effort)?;
+            }
+        } else {
+            if let Some(effort) = self.effort {
+                map.serialize_entry("effort", effort)?;
+            }
+            if let Some(format) = &self.format {
+                map.serialize_entry("format", format)?;
+            }
+        }
+        map.end()
+    }
 }
 
 struct McpServersSlice<'a>(&'a [AnthropicMcpServer]);
@@ -192,38 +399,121 @@ impl Serialize for McpServersSlice<'_> {
     }
 }
 
-#[derive(Serialize)]
 struct AnthropicWireRequest<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
     container: Option<&'a str>,
     max_tokens: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
     mcp_servers: Option<McpServersSlice<'a>>,
     messages: Vec<Message<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     metadata: Option<RequestMetadata<'a>>,
     model: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
     output_config: Option<OutputConfigWire>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     service_tier: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     stop_sequences: Option<&'a [String]>,
     stream: bool,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     system: Vec<AnthropicBlock<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     thinking: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<Value>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     tools: Vec<AnthropicTool<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     top_k: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     top_p: Option<Value>,
+}
+
+impl Serialize for AnthropicWireRequest<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        if map_preserves_insertion_order() {
+            map.serialize_entry("model", self.model)?;
+            map.serialize_entry("max_tokens", &self.max_tokens)?;
+            if !self.system.is_empty() {
+                map.serialize_entry("system", &self.system)?;
+            }
+            map.serialize_entry("messages", &self.messages)?;
+            if !self.tools.is_empty() {
+                map.serialize_entry("tools", &self.tools)?;
+            }
+            if let Some(tool_choice) = &self.tool_choice {
+                map.serialize_entry("tool_choice", tool_choice)?;
+            }
+            if let Some(temperature) = &self.temperature {
+                map.serialize_entry("temperature", temperature)?;
+            }
+            if let Some(top_p) = &self.top_p {
+                map.serialize_entry("top_p", top_p)?;
+            }
+            if let Some(top_k) = self.top_k {
+                map.serialize_entry("top_k", &top_k)?;
+            }
+            if let Some(stop_sequences) = self.stop_sequences {
+                map.serialize_entry("stop_sequences", stop_sequences)?;
+            }
+            if let Some(thinking) = &self.thinking {
+                map.serialize_entry("thinking", thinking)?;
+            }
+            if let Some(service_tier) = self.service_tier {
+                map.serialize_entry("service_tier", service_tier)?;
+            }
+            if let Some(metadata) = &self.metadata {
+                map.serialize_entry("metadata", metadata)?;
+            }
+            if let Some(container) = self.container {
+                map.serialize_entry("container", container)?;
+            }
+            if let Some(output_config) = &self.output_config {
+                map.serialize_entry("output_config", output_config)?;
+            }
+            if let Some(mcp_servers) = &self.mcp_servers {
+                map.serialize_entry("mcp_servers", mcp_servers)?;
+            }
+            map.serialize_entry("stream", &self.stream)?;
+        } else {
+            if let Some(container) = self.container {
+                map.serialize_entry("container", container)?;
+            }
+            map.serialize_entry("max_tokens", &self.max_tokens)?;
+            if let Some(mcp_servers) = &self.mcp_servers {
+                map.serialize_entry("mcp_servers", mcp_servers)?;
+            }
+            map.serialize_entry("messages", &self.messages)?;
+            if let Some(metadata) = &self.metadata {
+                map.serialize_entry("metadata", metadata)?;
+            }
+            map.serialize_entry("model", self.model)?;
+            if let Some(output_config) = &self.output_config {
+                map.serialize_entry("output_config", output_config)?;
+            }
+            if let Some(service_tier) = self.service_tier {
+                map.serialize_entry("service_tier", service_tier)?;
+            }
+            if let Some(stop_sequences) = self.stop_sequences {
+                map.serialize_entry("stop_sequences", stop_sequences)?;
+            }
+            map.serialize_entry("stream", &self.stream)?;
+            if !self.system.is_empty() {
+                map.serialize_entry("system", &self.system)?;
+            }
+            if let Some(temperature) = &self.temperature {
+                map.serialize_entry("temperature", temperature)?;
+            }
+            if let Some(thinking) = &self.thinking {
+                map.serialize_entry("thinking", thinking)?;
+            }
+            if let Some(tool_choice) = &self.tool_choice {
+                map.serialize_entry("tool_choice", tool_choice)?;
+            }
+            if !self.tools.is_empty() {
+                map.serialize_entry("tools", &self.tools)?;
+            }
+            if let Some(top_k) = self.top_k {
+                map.serialize_entry("top_k", &top_k)?;
+            }
+            if let Some(top_p) = &self.top_p {
+                map.serialize_entry("top_p", top_p)?;
+            }
+        }
+        map.end()
+    }
 }
 
 fn build_wire_request<'a>(
@@ -645,8 +935,13 @@ impl Serialize for Message<'_> {
             Self::Assistant { content } => ("assistant", content),
         };
         let mut map = serializer.serialize_map(Some(2))?;
-        map.serialize_entry("content", content)?;
-        map.serialize_entry("role", role)?;
+        if map_preserves_insertion_order() {
+            map.serialize_entry("role", role)?;
+            map.serialize_entry("content", content)?;
+        } else {
+            map.serialize_entry("content", content)?;
+            map.serialize_entry("role", role)?;
+        }
         map.end()
     }
 }
