@@ -443,11 +443,11 @@ fn serialize_request(
 }
 
 #[derive(PartialEq, Eq)]
-struct ProxyEnvSnapshot([Option<std::ffi::OsString>; 8]);
+struct ProxyEnvSnapshot([Option<std::ffi::OsString>; 9]);
 
 impl ProxyEnvSnapshot {
     fn current() -> Self {
-        const KEYS: [&str; 8] = [
+        const KEYS: [&str; 9] = [
             "HTTP_PROXY",
             "http_proxy",
             "HTTPS_PROXY",
@@ -456,6 +456,7 @@ impl ProxyEnvSnapshot {
             "all_proxy",
             "NO_PROXY",
             "no_proxy",
+            "REQUEST_METHOD",
         ];
         Self(KEYS.map(std::env::var_os))
     }
