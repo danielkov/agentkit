@@ -1567,10 +1567,10 @@ async fn continuation_raw_output_is_bounded_and_overflow_uses_full_request() {
                 assert!(connection.checkpoint.is_none());
             } else {
                 let checkpoint = connection.checkpoint.as_ref().unwrap();
-                assert_eq!(checkpoint.raw_output.len(), 3);
+                assert!(checkpoint.raw_output.is_empty());
+                assert_eq!(checkpoint.raw_output_bytes, 0);
+                assert_eq!(checkpoint.replay_output.len(), 3);
                 assert!(checkpoint.bytes <= 4096);
-                let raw = &checkpoint.raw_output[&0].0;
-                assert_eq!(raw["provider_padding"], "x".repeat(16));
             }
         }
         append_tool_result(&mut request);
@@ -1680,6 +1680,7 @@ fn continuation_checkpoint_requires_identical_model_and_reasoning_settings() {
         raw_output: BTreeMap::new(),
         replay_output: BTreeMap::from([(0, ZeroizingValue(json!([output])))]),
         bytes: 0,
+        raw_output_bytes: 0,
         completed: true,
     };
     let mut current = previous.clone();
@@ -2775,4 +2776,77 @@ fn upgrade_client_does_not_pool_rejected_keep_alive_connection_across_runtimes()
     assert!(ok);
     drop(first_rt);
     peer.join().unwrap();
+}
+
+#[tokio::test]
+async fn continuation_checkpoint_bounds_annotation_heavy_value_heap() {
+    let (endpoint, peer) = server(move |listener| {
+        let mut ws = socket(&listener);
+        receive(&mut ws);
+        success(&mut ws);
+        // Continuation must be disabled so the next turn sends the full request.
+        let wire = receive(&mut ws);
+        assert!(wire.get("previous_response_id").is_none());
+        assert_eq!(wire["input"].as_array().unwrap().len(), 5);
+        success_id(&mut ws, "resp-2");
+    });
+
+    let mut cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket);
+    cfg.limits.max_request_bytes = 4096;
+    cfg.limits.max_text_bytes = 4096;
+    let adapter = OpenAIResponsesAdapter::new(cfg).unwrap();
+    let mut session = adapter
+        .start_session(SessionConfig::new("session"))
+        .await
+        .unwrap();
+    let mut request = request();
+    // Compact JSON for 200 empty objects in a tool schema is only ~600 bytes, well
+    // below max_request_bytes, but the decoded Value tree exceeds 4096 bytes.
+    request.available_tools.push(
+        serde_json::from_value(json!({
+            "name": "nested_schema",
+            "description": "desc",
+            "input_schema": {
+                "type": "object",
+                "anyOf": vec![json!({}); 200],
+            },
+            "annotations": {
+                "read_only_hint": false,
+                "destructive_hint": false,
+                "idempotent_hint": false,
+                "needs_approval_hint": false,
+                "supports_streaming_hint": false,
+            },
+            "metadata": {},
+        }))
+        .unwrap(),
+    );
+    let mut turn = session.begin_turn(request.clone(), None).await.unwrap();
+    append_completed(&mut turn, &mut request).await;
+    {
+        let state = session.websocket.lock().unwrap();
+        let connection = state.idle.as_ref().unwrap();
+        assert!(connection.checkpoint.is_none());
+    }
+    append_tool_result(&mut request);
+    let mut next = session.begin_turn(request, None).await.unwrap();
+    finished(&drain(&mut next).await.unwrap());
+    peer.join().unwrap();
+}
+
+#[test]
+fn zeroizing_value_scrubs_full_payload_tree() {
+    let mut value = json!({
+        "type": "response.create",
+        "input": [
+            {"role": "user", "content": "secret prompt"},
+            {"type": "function_call", "arguments": "{\"token\":\"abc\"}"},
+            {"type": "reasoning", "encrypted_content": "opaque"}
+        ],
+        "nested": [[1, true, "deep"]]
+    });
+    assert!(retained_value_bytes_within(&value, 1024 * 1024).is_some());
+    assert!(retained_value_bytes_within(&value, 32).is_none());
+    zeroize_value(&mut value);
+    assert!(value.is_null());
 }

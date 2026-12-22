@@ -115,9 +115,32 @@ pub(super) struct Connection {
 
 struct ZeroizingValue(Value);
 
+fn zeroize_value(root: &mut Value) {
+    let mut stack = vec![std::mem::take(root)];
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::String(mut text) => text.zeroize(),
+            Value::Array(mut items) => {
+                for item in items.iter_mut() {
+                    stack.push(std::mem::take(item));
+                }
+            }
+            Value::Object(mut map) => {
+                for (_, val) in map.iter_mut() {
+                    stack.push(std::mem::take(val));
+                }
+                for (mut key, _) in map {
+                    key.zeroize();
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        }
+    }
+}
+
 impl Drop for ZeroizingValue {
     fn drop(&mut self) {
-        zeroize_encrypted_content(&mut self.0);
+        zeroize_value(&mut self.0);
     }
 }
 
@@ -127,14 +150,60 @@ fn serialized_len_within(value: &Value, limit: usize) -> Option<usize> {
     Some(counter.bytes)
 }
 
+fn retained_value_bytes_within(root: &Value, limit: usize) -> Option<usize> {
+    const VALUE_NODE: usize = std::mem::size_of::<Value>();
+    const MAP_ENTRY: usize = std::mem::size_of::<(String, Value)>();
+    let mut total = VALUE_NODE;
+    if total > limit {
+        return None;
+    }
+    let mut stack = vec![root];
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+            Value::String(text) => {
+                total = total.checked_add(text.capacity())?;
+            }
+            Value::Array(items) => {
+                let alloc = items.capacity().checked_mul(VALUE_NODE)?;
+                total = total.checked_add(alloc)?;
+                stack.extend(items.iter());
+            }
+            Value::Object(map) => {
+                let entries = map.len().checked_mul(MAP_ENTRY)?;
+                total = total.checked_add(entries)?;
+                for (key, val) in map {
+                    total = total.checked_add(key.capacity())?;
+                    if total > limit {
+                        return None;
+                    }
+                    stack.push(val);
+                }
+            }
+        }
+        if total > limit {
+            return None;
+        }
+    }
+    Some(total)
+}
+
+fn checkpoint_value_cost_within(value: &Value, limit: usize) -> Option<usize> {
+    let retained = retained_value_bytes_within(value, limit)?;
+    let serialized = serialized_len_within(value, limit)?;
+    Some(retained.max(serialized))
+}
+
 // All fields are private to the leased connection: no new lock or persistent
-// state. ZeroizingValue scrubs encrypted reasoning on every drop/unwind path.
+// state. ZeroizingValue scrubs all retained strings and keys on every drop path,
+// and raw_output holds compact zeroized JSON bytes only until terminal validation.
 struct Checkpoint {
     request: ZeroizingValue,
     response_id: String,
-    raw_output: BTreeMap<u64, ZeroizingValue>,
+    raw_output: BTreeMap<u64, Zeroizing<Vec<u8>>>,
     replay_output: BTreeMap<u64, ZeroizingValue>,
     bytes: usize,
+    raw_output_bytes: usize,
     completed: bool,
 }
 
@@ -217,12 +286,23 @@ impl Connection {
                         if !output.is_empty() && output.len() != checkpoint.raw_output.len() {
                             return None;
                         }
+                        let mut scratch = BoundedZeroizingWriter {
+                            buf: Zeroizing::new(Vec::new()),
+                            limit: context.config.limits.max_request_bytes,
+                            exceeded: false,
+                        };
                         for (item, observed) in output.iter().zip(checkpoint.raw_output.values()) {
-                            if *item != observed.0 {
+                            scratch.buf.clear();
+                            scratch.exceeded = false;
+                            serde_json::to_writer(&mut scratch, item).ok()?;
+                            if scratch.buf.as_slice() != observed.as_slice() {
                                 return None;
                             }
                         }
                     }
+                    checkpoint.raw_output.clear();
+                    checkpoint.bytes = checkpoint.bytes.saturating_sub(checkpoint.raw_output_bytes);
+                    checkpoint.raw_output_bytes = 0;
                     checkpoint.completed = true;
                 }
                 "response.output_item.done" => {
@@ -252,15 +332,21 @@ impl Connection {
                         .limits
                         .max_request_bytes
                         .checked_sub(checkpoint.bytes)?;
-                    let replay_len = serialized_len_within(&replay.0, remaining)?;
-                    let raw_len = serialized_len_within(raw_item, remaining - replay_len)?;
+                    let replay_cost = checkpoint_value_cost_within(&replay.0, remaining)?;
+                    let mut raw_writer = BoundedZeroizingWriter {
+                        buf: Zeroizing::new(Vec::new()),
+                        limit: remaining - replay_cost,
+                        exceeded: false,
+                    };
+                    serde_json::to_writer(&mut raw_writer, raw_item).ok()?;
+                    let raw_cost = raw_writer.buf.len();
                     checkpoint.bytes = checkpoint
                         .bytes
-                        .checked_add(raw_len)?
-                        .checked_add(replay_len)?;
-                    checkpoint
-                        .raw_output
-                        .insert(index, ZeroizingValue(raw_item.clone()));
+                        .checked_add(replay_cost)?
+                        .checked_add(raw_cost)?;
+                    checkpoint.raw_output_bytes =
+                        checkpoint.raw_output_bytes.checked_add(raw_cost)?;
+                    checkpoint.raw_output.insert(index, raw_writer.buf);
                     checkpoint.replay_output.insert(index, replay);
                 }
                 _ => {}
@@ -389,14 +475,19 @@ pub(super) async fn send(
         suffix_offset,
         connection.previous_response_id.as_deref(),
     )?;
-    connection.checkpoint = Some(Checkpoint {
-        request: value,
-        response_id: String::new(),
-        raw_output: BTreeMap::new(),
-        replay_output: BTreeMap::new(),
-        bytes: 0,
-        completed: false,
-    });
+    let max_request_bytes = context.config.limits.max_request_bytes;
+    connection.checkpoint = retained_value_bytes_within(&value.0, max_request_bytes)
+        .map(|retained| retained.max(context.body.len()))
+        .filter(|&bytes| bytes <= max_request_bytes)
+        .map(|bytes| Checkpoint {
+            request: value,
+            response_id: String::new(),
+            raw_output: BTreeMap::new(),
+            replay_output: BTreeMap::new(),
+            bytes,
+            raw_output_bytes: 0,
+            completed: false,
+        });
     let request_text = std::str::from_utf8(&request)
         .map_err(|_| protocol_failure("could not serialize WebSocket request"))?;
     // Once send is polled, delivery is ambiguous. The caller checks replay policy.
