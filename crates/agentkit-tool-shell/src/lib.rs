@@ -182,12 +182,12 @@ impl Tool for ShellExecTool {
         &self,
         request: &ToolRequest,
     ) -> Result<Vec<Box<dyn PermissionRequest>>, ToolError> {
-        let input: ShellExecInput = parse_input(request)?;
+        let input: ShellExecInput = parse_input(&request.input)?;
         Ok(vec![Box::new(ShellPermissionRequest {
             executable: input.executable,
             argv: input.argv,
             cwd: input.cwd,
-            env_keys: input.env.keys().cloned().collect(),
+            env_keys: input.env.into_keys().collect(),
             metadata: request.metadata.clone(),
         })])
     }
@@ -221,7 +221,7 @@ impl Tool for ShellExecTool {
         request: ToolRequest,
         ctx: &mut ToolContext<'_>,
     ) -> Result<ToolResult, ToolError> {
-        let input: ShellExecInput = parse_input(&request)?;
+        let input: ShellExecInput = parse_input_owned(request.input)?;
         let mut command = Command::new(&input.executable);
         command.args(&input.argv);
         command.kill_on_drop(true);
@@ -272,8 +272,10 @@ impl Tool for ShellExecTool {
             })?
         };
 
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        let stdout = String::from_utf8(output.stdout)
+            .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
+        let stderr = String::from_utf8(output.stderr)
+            .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
         let status = output.status.code();
         let success = output.status.success();
 
@@ -295,8 +297,13 @@ impl Tool for ShellExecTool {
     }
 }
 
-fn parse_input(request: &ToolRequest) -> Result<ShellExecInput, ToolError> {
-    serde_json::from_value(request.input.clone())
+fn parse_input(value: &serde_json::Value) -> Result<ShellExecInput, ToolError> {
+    ShellExecInput::deserialize(value)
+        .map_err(|error| ToolError::InvalidInput(format!("invalid tool input: {error}")))
+}
+
+fn parse_input_owned(value: serde_json::Value) -> Result<ShellExecInput, ToolError> {
+    serde_json::from_value(value)
         .map_err(|error| ToolError::InvalidInput(format!("invalid tool input: {error}")))
 }
 

@@ -224,7 +224,7 @@ impl ToolOutputLimit {
     fn from_metadata(metadata: &MetadataMap) -> Option<Self> {
         metadata
             .get(TOOL_OUTPUT_LIMIT_METADATA_KEY)
-            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .and_then(|value| Self::deserialize(value).ok())
     }
 }
 
@@ -746,16 +746,11 @@ impl ToolOutputArtifactStore for InMemoryToolOutputArtifactStore {
         offset: usize,
         max_bytes: usize,
     ) -> Result<ToolOutputArtifactSlice, ToolError> {
-        let artifact = self
-            .artifacts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(id)
-            .cloned()
-            .ok_or_else(|| {
-                ToolError::InvalidInput(format!("unknown tool result artifact: {id}"))
-            })?;
-        let body = artifact.body;
+        let artifacts = self.artifacts.lock().unwrap_or_else(|e| e.into_inner());
+        let artifact = artifacts.get(id).ok_or_else(|| {
+            ToolError::InvalidInput(format!("unknown tool result artifact: {id}"))
+        })?;
+        let body = &artifact.body;
         if offset > body.len() || !body.is_char_boundary(offset) {
             return Err(ToolError::InvalidInput(format!(
                 "offset {offset} is not a UTF-8 boundary in tool result artifact {id}"
@@ -891,13 +886,36 @@ impl ToolOutputTruncationStrategy for ConfigurableToolOutputTruncationStrategy {
     }
 }
 
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialized_json_bytes<T: Serialize + ?Sized>(value: &T) -> usize {
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, value)
+        .map(|()| counter.0)
+        .unwrap_or(usize::MAX)
+}
+
 fn tool_output_model_bytes(output: &ToolOutput) -> usize {
     match output {
         ToolOutput::Text(s) => s.len(),
-        other => serde_json::to_string(other)
-            .map(|s| s.len())
-            .unwrap_or(usize::MAX),
+        other => serialized_json_bytes(other),
     }
+}
+
+#[derive(Serialize)]
+enum BorrowedToolOutput<'a> {
+    Structured(&'a Value),
 }
 
 fn tool_output_readback_body(output: &ToolOutput) -> String {
@@ -947,9 +965,9 @@ fn clip_string_with_marker(s: &str, max_bytes: usize, original_bytes: usize) -> 
 
 fn fit_structured_tool_output(mut value: Value, max_bytes: usize) -> ToolOutput {
     loop {
-        let output = ToolOutput::Structured(value.clone());
-        if tool_output_model_bytes(&output) <= max_bytes {
-            return output;
+        let model_bytes = serialized_json_bytes(&BorrowedToolOutput::Structured(&value));
+        if model_bytes <= max_bytes {
+            return ToolOutput::Structured(value);
         }
 
         let Some(Value::String(content)) = value.get_mut("content") else {
@@ -966,7 +984,7 @@ fn fit_structured_tool_output(mut value: Value, max_bytes: usize) -> ToolOutput 
         }
 
         let current_len = content.len();
-        let shrink_by = tool_output_model_bytes(&output)
+        let shrink_by = model_bytes
             .saturating_sub(max_bytes)
             .saturating_add(32)
             .min(current_len);
@@ -1039,7 +1057,7 @@ impl Tool for ToolResultReadTool {
         request: ToolRequest,
         _ctx: &mut ToolContext<'_>,
     ) -> Result<ToolResult, ToolError> {
-        let input: ToolResultReadInput = serde_json::from_value(request.input.clone())
+        let input: ToolResultReadInput = serde_json::from_value(request.input)
             .map_err(|error| ToolError::InvalidInput(format!("invalid tool input: {error}")))?;
         if input.limit == 0 {
             return Err(ToolError::InvalidInput(
@@ -1860,21 +1878,6 @@ impl PermissionPolicy for PathPolicy {
             return PolicyMatch::NoOpinion;
         };
 
-        let raw_paths: Vec<&Path> = match fs {
-            FileSystemPermissionRequest::Move { from, to, .. } => {
-                vec![from.as_path(), to.as_path()]
-            }
-            FileSystemPermissionRequest::Read { path, .. }
-            | FileSystemPermissionRequest::Write { path, .. }
-            | FileSystemPermissionRequest::Edit { path, .. }
-            | FileSystemPermissionRequest::Delete { path, .. }
-            | FileSystemPermissionRequest::List { path, .. }
-            | FileSystemPermissionRequest::CreateDir { path, .. } => vec![path.as_path()],
-        };
-
-        let candidate_paths: Vec<PathBuf> =
-            raw_paths.iter().map(|p| resolve_canonical(p)).collect();
-
         let mutates = matches!(
             fs,
             FileSystemPermissionRequest::Write { .. }
@@ -1883,6 +1886,36 @@ impl PermissionPolicy for PathPolicy {
                 | FileSystemPermissionRequest::Move { .. }
                 | FileSystemPermissionRequest::CreateDir { .. }
         );
+
+        if self.protected_roots.is_empty()
+            && (!mutates || self.read_only_roots.is_empty())
+            && self.allowed_roots.is_empty()
+        {
+            return PolicyMatch::NoOpinion;
+        }
+
+        let (first_path, second_path) = match fs {
+            FileSystemPermissionRequest::Move { from, to, .. } => (
+                resolve_canonical(from.as_path()),
+                Some(resolve_canonical(to.as_path())),
+            ),
+            FileSystemPermissionRequest::Read { path, .. }
+            | FileSystemPermissionRequest::Write { path, .. }
+            | FileSystemPermissionRequest::Edit { path, .. }
+            | FileSystemPermissionRequest::Delete { path, .. }
+            | FileSystemPermissionRequest::List { path, .. }
+            | FileSystemPermissionRequest::CreateDir { path, .. } => {
+                (resolve_canonical(path.as_path()), None)
+            }
+        };
+        let candidates = [&first_path];
+        let mut both_candidates = [first_path.as_path(), first_path.as_path()];
+        let candidate_paths: &[&Path] = if let Some(second) = second_path.as_deref() {
+            both_candidates[1] = second;
+            &both_candidates
+        } else {
+            &[candidates[0].as_path()]
+        };
 
         if candidate_paths.iter().any(|path| {
             self.protected_roots
@@ -3477,20 +3510,42 @@ impl BasicToolExecutor {
     /// Returns the [`ToolSpec`] for every tool across all sources, deduped
     /// by [`CollisionPolicy`].
     pub fn specs(&self) -> Vec<ToolSpec> {
-        let mut seen = BTreeSet::new();
-        let mut out = Vec::new();
-        let iter: Box<dyn Iterator<Item = &Arc<dyn ToolSource>>> = match self.collision {
-            CollisionPolicy::FirstWins => Box::new(self.sources.iter()),
-            CollisionPolicy::LastWins => Box::new(self.sources.iter().rev()),
-        };
-        for source in iter {
-            for spec in source.specs() {
-                if seen.insert(spec.name.clone()) {
-                    out.push(spec);
+        match self.sources.as_slice() {
+            [] => Vec::new(),
+            [only] => {
+                let mut specs = only.specs();
+                if specs.len() > 1 {
+                    let mut seen = std::collections::HashSet::with_capacity(specs.len());
+                    specs.retain(|spec| seen.insert(spec.name.clone()));
                 }
+                specs
+            }
+            sources => {
+                let mut seen = BTreeSet::new();
+                let mut out = Vec::new();
+                match self.collision {
+                    CollisionPolicy::FirstWins => {
+                        for source in sources {
+                            for spec in source.specs() {
+                                if seen.insert(spec.name.clone()) {
+                                    out.push(spec);
+                                }
+                            }
+                        }
+                    }
+                    CollisionPolicy::LastWins => {
+                        for source in sources.iter().rev() {
+                            for spec in source.specs() {
+                                if seen.insert(spec.name.clone()) {
+                                    out.push(spec);
+                                }
+                            }
+                        }
+                    }
+                }
+                out
             }
         }
-        out
     }
 
     fn lookup(&self, name: &ToolName) -> Option<Arc<dyn Tool>> {
@@ -3536,10 +3591,15 @@ impl BasicToolExecutor {
             Err(error) => return ToolExecutionOutcome::FailedBeforeInvocation(error),
         }
 
-        let truncation_ctx = ToolOutputTruncationContext::from((&request, tool.spec().clone()));
+        let truncation_ctx = self
+            .output_truncation
+            .is_some()
+            .then(|| ToolOutputTruncationContext::from((&request, tool.spec().clone())));
         match tool.invoke_outcome(request, ctx).await {
             ToolExecutionOutcome::Completed(mut result) => {
-                if let Some(strategy) = &self.output_truncation {
+                if let (Some(strategy), Some(truncation_ctx)) =
+                    (&self.output_truncation, truncation_ctx)
+                {
                     match strategy.apply(truncation_ctx, result.result.output).await {
                         Ok(output) => {
                             result.result.output = output;
@@ -4703,5 +4763,35 @@ mod tests {
         let mut names: Vec<_> = source.specs().into_iter().map(|s| s.name.0).collect();
         names.sort();
         assert_eq!(names, vec!["fs_read_file", "fs_write_file"]);
+    }
+
+    #[test]
+    fn borrowed_tool_output_matches_tool_output_model_bytes() {
+        let value = json!({
+            "truncated": true,
+            "original_bytes": 1234,
+            "content": "hello \"world\"\nline 2"
+        });
+        let owned = ToolOutput::Structured(value.clone());
+        assert_eq!(
+            serialized_json_bytes(&BorrowedToolOutput::Structured(&value)),
+            tool_output_model_bytes(&owned)
+        );
+        assert_eq!(
+            tool_output_model_bytes(&owned),
+            serde_json::to_string(&owned).unwrap().len()
+        );
+    }
+
+    #[test]
+    fn single_source_executor_deduplicates_duplicate_tool_names() {
+        let source = registry_with(&["legacy_name", "modern_name"])
+            .renamed([(ToolName::new("legacy_name"), ToolName::new("modern_name"))]);
+        let executor = BasicToolExecutor::new(vec![Arc::new(source) as Arc<dyn ToolSource>]);
+        let specs = executor.specs();
+        assert_eq!(
+            specs.iter().filter(|s| s.name.0 == "modern_name").count(),
+            1
+        );
     }
 }

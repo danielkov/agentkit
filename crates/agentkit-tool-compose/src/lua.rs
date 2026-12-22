@@ -77,12 +77,11 @@ impl ComposeBackend for LuaBackend {
             )
             .map_err(lua_error_to_outcome)?;
 
-        let specs_value = serde_json::to_value(&run.visible_specs)
-            .map_err(|error| ComposeOutcome::Failed(ToolError::Internal(error.to_string())))?;
+        let visible_specs = run.visible_specs;
         globals
             .set(
                 "tools",
-                lua.create_function(move |lua, ()| lua.to_value(&specs_value))
+                lua.create_function(move |lua, ()| lua.to_value(&visible_specs))
                     .map_err(lua_error_to_outcome)?,
             )
             .map_err(lua_error_to_outcome)?;
