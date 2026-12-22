@@ -330,7 +330,7 @@ impl ChunkPollKey {
 
 struct IdlePollState {
     timeout: Duration,
-    target: Instant,
+    target: Option<Instant>,
     overflow: Duration,
     error_operation: &'static str,
     error_timeout: Duration,
@@ -365,11 +365,9 @@ impl IdlePollState {
         };
         let seg = timeout.min(MAX_SEGMENT);
         let overflow = timeout.saturating_sub(seg);
-        let now = Instant::now();
-        let target = now.checked_add(seg).unwrap_or(now);
         Ok(Some(Self {
             timeout,
-            target,
+            target: None,
             overflow,
             error_operation,
             error_timeout,
@@ -526,19 +524,25 @@ impl StreamIdleTimer {
         forward.set(cx.waker());
         let mut proxy_cx = std::task::Context::from_waker(proxy_waker);
 
+        let mut target = *state.target.get_or_insert_with(|| {
+            let seg = state.timeout.min(MAX_SEGMENT);
+            let now = Instant::now();
+            now.checked_add(seg).unwrap_or(now)
+        });
+
         loop {
             match &mut self.delay {
                 Some((existing_target, delay)) => {
-                    if state.target < *existing_target {
+                    if target < *existing_target {
                         let now = Instant::now();
-                        delay.reset(state.target.saturating_duration_since(now));
-                        *existing_target = state.target;
+                        delay.reset(target.saturating_duration_since(now));
+                        *existing_target = target;
                     }
                 }
                 None => {
                     let now = Instant::now();
-                    let wait = state.target.saturating_duration_since(now);
-                    self.delay = Some((state.target, Delay::new(wait)));
+                    let wait = target.saturating_duration_since(now);
+                    self.delay = Some((target, Delay::new(wait)));
                 }
             }
 
@@ -547,21 +551,22 @@ impl StreamIdleTimer {
                 std::task::Poll::Pending => return false,
                 std::task::Poll::Ready(()) => {
                     let now = Instant::now();
-                    if now >= state.target {
+                    if now >= target {
                         if state.overflow > Duration::ZERO {
                             let next_seg = state.overflow.min(MAX_SEGMENT);
                             state.overflow = state.overflow.saturating_sub(next_seg);
-                            state.target = now.checked_add(next_seg).unwrap_or(now);
+                            target = now.checked_add(next_seg).unwrap_or(now);
+                            state.target = Some(target);
                             delay.reset(next_seg);
-                            *existing_target = state.target;
+                            *existing_target = target;
                             continue;
                         }
                         self.delay = None;
                         return true;
                     }
-                    let rem = state.target.saturating_duration_since(now);
+                    let rem = target.saturating_duration_since(now);
                     delay.reset(rem);
-                    *existing_target = state.target;
+                    *existing_target = target;
                 }
             }
         }
@@ -1135,5 +1140,51 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stream_idle_timer_starts_idle_window_after_first_pending_poll() {
+        struct SlowFirstPollThenChunkStream {
+            first_poll_delay: Duration,
+            chunk_delay: Option<Delay>,
+            polled: bool,
+        }
+
+        impl Stream for SlowFirstPollThenChunkStream {
+            type Item = Result<Bytes, HttpError>;
+
+            fn poll_next(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Self::Item>> {
+                if !self.polled {
+                    self.polled = true;
+                    std::thread::sleep(self.first_poll_delay);
+                    self.chunk_delay = Some(Delay::new(Duration::from_millis(70)));
+                }
+                if let Some(delay) = self.chunk_delay.as_mut() {
+                    match std::pin::Pin::new(delay).poll(cx) {
+                        std::task::Poll::Pending => return std::task::Poll::Pending,
+                        std::task::Poll::Ready(()) => {
+                            self.chunk_delay = None;
+                            return std::task::Poll::Ready(Some(Ok(Bytes::from_static(b"ok"))));
+                        }
+                    }
+                }
+                std::task::Poll::Ready(None)
+            }
+        }
+
+        let mut timer = StreamIdleTimer::new();
+        let mut body: BodyStream = Box::pin(SlowFirstPollThenChunkStream {
+            first_poll_delay: Duration::from_millis(60),
+            chunk_delay: None,
+            polled: false,
+        });
+        let chunk = timer
+            .next_chunk(&mut body, Some(Duration::from_millis(120)), None)
+            .await
+            .expect("chunk arriving 70ms after first pending poll must not idle-timeout");
+        assert_eq!(chunk, Some(Bytes::from_static(b"ok")));
     }
 }
