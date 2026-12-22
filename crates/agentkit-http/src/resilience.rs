@@ -247,6 +247,65 @@ pub async fn sleep(duration: Duration) {
     Delay::new(remaining).await;
 }
 
+#[derive(Default)]
+struct ForwardWaker {
+    target: std::sync::Mutex<Option<std::task::Waker>>,
+}
+
+impl ForwardWaker {
+    fn set(&self, waker: &std::task::Waker) {
+        {
+            let guard = self.target.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .as_ref()
+                .is_some_and(|existing| existing.will_wake(waker))
+            {
+                return;
+            }
+        }
+        let cloned = waker.clone();
+        let old = {
+            let mut guard = self.target.lock().unwrap_or_else(|e| e.into_inner());
+            guard.replace(cloned)
+        };
+        drop(old);
+    }
+
+    fn clear(&self) {
+        let old = {
+            let mut guard = self.target.lock().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        drop(old);
+    }
+}
+
+impl std::task::Wake for ForwardWaker {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &std::sync::Arc<Self>) {
+        let waker = {
+            let mut guard = self.target.lock().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+struct DetachWakerOnDrop(Option<std::sync::Arc<ForwardWaker>>);
+
+impl Drop for DetachWakerOnDrop {
+    fn drop(&mut self) {
+        if let Some(forward) = self.0.take() {
+            forward.clear();
+        }
+    }
+}
+
 /// Reusable idle-timeout timer for streaming reads.
 ///
 /// Avoids allocating, registering, and dropping a fresh timer wheel entry on
@@ -256,6 +315,7 @@ pub async fn sleep(duration: Duration) {
 #[derive(Default)]
 pub struct StreamIdleTimer {
     delay: Option<(Instant, Delay)>,
+    waker: Option<(std::sync::Arc<ForwardWaker>, std::task::Waker)>,
 }
 
 impl std::fmt::Debug for StreamIdleTimer {
@@ -269,7 +329,10 @@ impl std::fmt::Debug for StreamIdleTimer {
 impl StreamIdleTimer {
     /// Creates an unarmed idle timer ready for reuse across stream chunks.
     pub fn new() -> Self {
-        Self { delay: None }
+        Self {
+            delay: None,
+            waker: None,
+        }
     }
 
     /// Reads the next chunk from `body`, enforcing `idle_timeout` and
@@ -291,12 +354,46 @@ impl StreamIdleTimer {
 
     /// Awaits `operation`, enforcing `idle_timeout` and `deadline` while
     /// reusing the underlying timer registration across calls.
+    ///
+    /// When both `operation` and the timeout are ready on the same poll,
+    /// `operation` takes precedence.
     pub async fn run_bounded<T, F>(
         &mut self,
         operation: F,
         idle_timeout: Option<Duration>,
         deadline: Option<&LogicalDeadline>,
         timeout_operation: &'static str,
+    ) -> Result<T, HttpError>
+    where
+        F: Future<Output = Result<T, HttpError>>,
+    {
+        self.run_bounded_inner(operation, idle_timeout, deadline, timeout_operation, false)
+            .await
+    }
+
+    /// Like [`run_bounded`](Self::run_bounded), but gives the timeout
+    /// precedence if both the timer and `operation` are ready on the same poll.
+    pub async fn run_bounded_timer_first<T, F>(
+        &mut self,
+        operation: F,
+        idle_timeout: Option<Duration>,
+        deadline: Option<&LogicalDeadline>,
+        timeout_operation: &'static str,
+    ) -> Result<T, HttpError>
+    where
+        F: Future<Output = Result<T, HttpError>>,
+    {
+        self.run_bounded_inner(operation, idle_timeout, deadline, timeout_operation, true)
+            .await
+    }
+
+    async fn run_bounded_inner<T, F>(
+        &mut self,
+        operation: F,
+        idle_timeout: Option<Duration>,
+        deadline: Option<&LogicalDeadline>,
+        timeout_operation: &'static str,
+        timer_first: bool,
     ) -> Result<T, HttpError>
     where
         F: Future<Output = Result<T, HttpError>>,
@@ -316,25 +413,30 @@ impl StreamIdleTimer {
         let budget_limited =
             remaining.is_some_and(|remaining| idle_timeout.is_none_or(|idle| remaining <= idle));
 
+        let timeout_err = || {
+            if budget_limited {
+                Err(deadline
+                    .expect("budget-limited timeout has deadline")
+                    .timeout_error())
+            } else {
+                Err(HttpError::Timeout {
+                    operation: timeout_operation,
+                    timeout,
+                })
+            }
+        };
+
         futures_util::pin_mut!(operation);
         let mut call_target: Option<(Instant, Duration)> = None;
+        let mut detach_guard = DetachWakerOnDrop(None);
 
         futures_util::future::poll_fn(|cx| {
-            if let std::task::Poll::Ready(result) = operation.as_mut().poll(cx) {
+            if !timer_first && let std::task::Poll::Ready(result) = operation.as_mut().poll(cx) {
                 return std::task::Poll::Ready(result);
             }
 
             if timeout.is_zero() {
-                return std::task::Poll::Ready(if budget_limited {
-                    Err(deadline
-                        .expect("budget-limited timeout has deadline")
-                        .timeout_error())
-                } else {
-                    Err(HttpError::Timeout {
-                        operation: timeout_operation,
-                        timeout,
-                    })
-                });
+                return std::task::Poll::Ready(timeout_err());
             }
 
             let (target, overflow) = call_target.get_or_insert_with(|| {
@@ -344,6 +446,17 @@ impl StreamIdleTimer {
                 let target = now.checked_add(seg).unwrap_or(now);
                 (target, overflow)
             });
+
+            let (forward, proxy_waker) = self.waker.get_or_insert_with(|| {
+                let forward = std::sync::Arc::new(ForwardWaker::default());
+                let proxy = std::task::Waker::from(std::sync::Arc::clone(&forward));
+                (forward, proxy)
+            });
+            if detach_guard.0.is_none() {
+                detach_guard.0 = Some(std::sync::Arc::clone(forward));
+            }
+            forward.set(cx.waker());
+            let mut proxy_cx = std::task::Context::from_waker(proxy_waker);
 
             loop {
                 match &mut self.delay {
@@ -362,8 +475,8 @@ impl StreamIdleTimer {
                 }
 
                 let (existing_target, delay) = self.delay.as_mut().expect("delay armed above");
-                match std::pin::Pin::new(&mut *delay).poll(cx) {
-                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                match std::pin::Pin::new(&mut *delay).poll(&mut proxy_cx) {
+                    std::task::Poll::Pending => break,
                     std::task::Poll::Ready(()) => {
                         let now = Instant::now();
                         if now >= *target {
@@ -376,16 +489,7 @@ impl StreamIdleTimer {
                                 continue;
                             }
                             self.delay = None;
-                            return std::task::Poll::Ready(if budget_limited {
-                                Err(deadline
-                                    .expect("budget-limited timeout has deadline")
-                                    .timeout_error())
-                            } else {
-                                Err(HttpError::Timeout {
-                                    operation: timeout_operation,
-                                    timeout,
-                                })
-                            });
+                            return std::task::Poll::Ready(timeout_err());
                         }
                         let rem = target.saturating_duration_since(now);
                         delay.reset(rem);
@@ -393,6 +497,12 @@ impl StreamIdleTimer {
                     }
                 }
             }
+
+            if timer_first && let std::task::Poll::Ready(result) = operation.as_mut().poll(cx) {
+                return std::task::Poll::Ready(result);
+            }
+
+            std::task::Poll::Pending
         })
         .await
     }
@@ -591,6 +701,98 @@ mod tests {
                 operation: "idle",
                 ..
             }
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stream_idle_timer_detaches_waker_on_completion_and_drop() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct CountingWaker(AtomicUsize);
+        impl Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        for complete in [true, false] {
+            let mut timer = StreamIdleTimer::new();
+            let ready = Arc::new(AtomicBool::new(false));
+            let ready_clone = Arc::clone(&ready);
+            let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+            let waker = Waker::from(Arc::clone(&counter));
+            let mut cx = Context::from_waker(&waker);
+
+            {
+                let mut fut = Box::pin(timer.run_bounded(
+                    futures_util::future::poll_fn(move |_| {
+                        if ready_clone.load(Ordering::SeqCst) {
+                            Poll::Ready(Ok::<_, HttpError>(7usize))
+                        } else {
+                            Poll::Pending
+                        }
+                    }),
+                    Some(Duration::from_millis(30)),
+                    None,
+                    "idle",
+                ));
+                assert!(fut.as_mut().poll(&mut cx).is_pending());
+                if complete {
+                    ready.store(true, Ordering::SeqCst);
+                    assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(7))));
+                }
+            }
+
+            Delay::new(Duration::from_millis(60)).await;
+            assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stream_idle_timer_timer_first_prefers_timeout_over_late_ready_value() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct NoopWaker;
+        impl Wake for NoopWaker {
+            fn wake(self: Arc<Self>) {}
+        }
+
+        let mut timer = StreamIdleTimer::new();
+        let ready = Arc::new(AtomicBool::new(false));
+        let ready_clone = Arc::clone(&ready);
+        let waker = Waker::from(Arc::new(NoopWaker));
+        let mut cx = Context::from_waker(&waker);
+
+        let mut fut = Box::pin(timer.run_bounded_timer_first(
+            futures_util::future::poll_fn(move |_| {
+                if ready_clone.load(Ordering::SeqCst) {
+                    Poll::Ready(Ok::<_, HttpError>(99usize))
+                } else {
+                    Poll::Pending
+                }
+            }),
+            Some(Duration::from_millis(20)),
+            None,
+            "ws idle",
+        ));
+
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        Delay::new(Duration::from_millis(45)).await;
+        ready.store(true, Ordering::SeqCst);
+        let result = fut.await;
+        assert!(matches!(
+            result,
+            Err(HttpError::Timeout {
+                operation: "ws idle",
+                ..
+            })
         ));
     }
 }

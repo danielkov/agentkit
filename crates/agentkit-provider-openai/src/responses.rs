@@ -1945,7 +1945,12 @@ impl LiveBody {
             Self::Http(body) => idle_timer.next_chunk(body, timeout, None).await,
             Self::WebSocket(connection) => {
                 idle_timer
-                    .run_bounded(connection.recv(), timeout, None, "response stream idle")
+                    .run_bounded_timer_first(
+                        connection.recv(),
+                        timeout,
+                        None,
+                        "response stream idle",
+                    )
                     .await
             }
         }

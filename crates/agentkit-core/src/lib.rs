@@ -181,10 +181,54 @@ id_newtype!(
 pub type MetadataMap = BTreeMap<String, Value>;
 
 #[derive(Default)]
+struct WaiterSlab {
+    entries: Vec<Option<WaiterEntry>>,
+    free: Vec<usize>,
+    active_count: usize,
+}
+
+struct WaiterEntry {
+    generation: u64,
+    waker: Waker,
+}
+
+impl WaiterSlab {
+    fn insert(&mut self, generation: u64, waker: Waker) -> usize {
+        self.active_count += 1;
+        if let Some(slot) = self.free.pop() {
+            self.entries[slot] = Some(WaiterEntry { generation, waker });
+            slot
+        } else {
+            let slot = self.entries.len();
+            self.entries.push(Some(WaiterEntry { generation, waker }));
+            slot
+        }
+    }
+
+    fn remove(&mut self, slot: usize, expected_generation: u64) -> Option<Waker> {
+        if let Some(entry_slot) = self.entries.get_mut(slot)
+            && entry_slot
+                .as_ref()
+                .is_some_and(|entry| entry.generation == expected_generation)
+        {
+            let entry = entry_slot.take();
+            self.free.push(slot);
+            self.active_count -= 1;
+            return entry.map(|entry| entry.waker);
+        }
+        None
+    }
+
+    #[cfg(test)]
+    fn active_len(&self) -> usize {
+        self.active_count
+    }
+}
+
+#[derive(Default)]
 struct CancellationState {
     generation: AtomicU64,
-    next_waiter_id: AtomicU64,
-    waiters: Mutex<Vec<(u64, Waker)>>,
+    waiters: Mutex<WaiterSlab>,
 }
 
 /// Owner-side handle for broadcasting cancellation to running turns.
@@ -271,13 +315,25 @@ impl CancellationController {
     /// Returns the new generation value. All [`TurnCancellation`] checkpoints
     /// created before this call will report themselves as cancelled.
     pub fn interrupt(&self) -> u64 {
-        let next = self.state.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let waiters = {
+        let (next, waiters) = {
             let mut guard = self.state.waiters.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *guard)
+            let next = self.state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+            let entries = std::mem::take(&mut guard.entries);
+            guard.free.clear();
+            guard.active_count = 0;
+            (next, entries)
         };
-        for (_, waker) in waiters {
-            waker.wake();
+        let mut first_panic: Option<Box<dyn std::any::Any + Send>> = None;
+        for entry in waiters.into_iter().flatten() {
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| entry.waker.wake()))
+                && first_panic.is_none()
+            {
+                first_panic = Some(payload);
+            }
+        }
+        if let Some(payload) = first_panic {
+            std::panic::resume_unwind(payload);
         }
         next
     }
@@ -319,7 +375,7 @@ impl CancellationHandle {
         CancelledSince {
             state: Arc::clone(&self.state),
             generation,
-            waiter_id: 0,
+            slot: None,
         }
         .await
     }
@@ -328,7 +384,7 @@ impl CancellationHandle {
 struct CancelledSince {
     state: Arc<CancellationState>,
     generation: u64,
-    waiter_id: u64,
+    slot: Option<usize>,
 }
 
 impl Future for CancelledSince {
@@ -341,42 +397,73 @@ impl Future for CancelledSince {
             return Poll::Ready(());
         }
 
-        let mut waiters = this.state.waiters.lock().unwrap_or_else(|e| e.into_inner());
-        // Re-check under the lock so an interrupt cannot slip between the check
-        // and waker registration.
-        if this.state.generation.load(Ordering::SeqCst) != this.generation {
-            if this.waiter_id != 0
-                && let Some(pos) = waiters.iter().position(|(id, _)| *id == this.waiter_id)
-            {
-                waiters.swap_remove(pos);
+        // Fast path: if already registered with an equivalent waker, avoid
+        // cloning or dropping any waker.
+        if let Some(slot) = this.slot {
+            let removed = {
+                let mut slab = this.state.waiters.lock().unwrap_or_else(|e| e.into_inner());
+                if this.state.generation.load(Ordering::SeqCst) != this.generation {
+                    this.slot = None;
+                    Some(slab.remove(slot, this.generation))
+                } else if slab
+                    .entries
+                    .get(slot)
+                    .and_then(|entry| entry.as_ref())
+                    .is_some_and(|entry| {
+                        entry.generation == this.generation && entry.waker.will_wake(cx.waker())
+                    })
+                {
+                    return Poll::Pending;
+                } else {
+                    None
+                }
+            };
+            if let Some(waker) = removed {
+                drop(waker);
+                return Poll::Ready(());
             }
-            this.waiter_id = 0;
-            return Poll::Ready(());
         }
 
-        if this.waiter_id == 0 {
-            let id = this.state.next_waiter_id.fetch_add(1, Ordering::Relaxed) + 1;
-            this.waiter_id = id;
-            waiters.push((id, cx.waker().clone()));
-        } else if let Some((_, existing)) = waiters.iter_mut().find(|(id, _)| *id == this.waiter_id)
-        {
-            existing.clone_from(cx.waker());
+        // Clone the candidate waker outside the cancellation mutex so custom
+        // RawWaker vtable code never executes while holding the lock.
+        let new_waker = cx.waker().clone();
+        let (cancelled, old_waker) = {
+            let mut slab = this.state.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            if this.state.generation.load(Ordering::SeqCst) != this.generation {
+                let removed = this
+                    .slot
+                    .take()
+                    .and_then(|slot| slab.remove(slot, this.generation));
+                (true, removed)
+            } else if let Some(slot) = this.slot
+                && let Some(Some(entry)) = slab.entries.get_mut(slot)
+                && entry.generation == this.generation
+            {
+                let old = std::mem::replace(&mut entry.waker, new_waker);
+                (false, Some(old))
+            } else {
+                let slot = slab.insert(this.generation, new_waker);
+                this.slot = Some(slot);
+                (false, None)
+            }
+        };
+        drop(old_waker);
+        if cancelled {
+            Poll::Ready(())
         } else {
-            waiters.push((this.waiter_id, cx.waker().clone()));
+            Poll::Pending
         }
-
-        Poll::Pending
     }
 }
 
 impl CancelledSince {
     fn unregister(&mut self) {
-        if self.waiter_id != 0 {
-            let mut waiters = self.state.waiters.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pos) = waiters.iter().position(|(id, _)| *id == self.waiter_id) {
-                waiters.swap_remove(pos);
-            }
-            self.waiter_id = 0;
+        if let Some(slot) = self.slot.take() {
+            let removed = {
+                let mut slab = self.state.waiters.lock().unwrap_or_else(|e| e.into_inner());
+                slab.remove(slot, self.generation)
+            };
+            drop(removed);
         }
     }
 }
@@ -1407,10 +1494,10 @@ mod cancellation_tests {
             let mut cx = Context::from_waker(&waker);
             let mut fut = fut;
             assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
-            assert_eq!(controller.state.waiters.lock().unwrap().len(), 1);
+            assert_eq!(controller.state.waiters.lock().unwrap().active_len(), 1);
             assert_eq!(counter.wakes.load(Ordering::SeqCst), 0);
         }
-        assert!(controller.state.waiters.lock().unwrap().is_empty());
+        assert_eq!(controller.state.waiters.lock().unwrap().active_len(), 0);
 
         // Interrupting wakes all waiting checkpoints immediately.
         let fut1 = pin!(checkpoint.cancelled());
@@ -1426,18 +1513,94 @@ mod cancellation_tests {
         let mut fut2 = fut2;
         assert!(matches!(fut1.as_mut().poll(&mut cx), Poll::Pending));
         assert!(matches!(fut2.as_mut().poll(&mut cx), Poll::Pending));
-        assert_eq!(controller.state.waiters.lock().unwrap().len(), 2);
+        assert_eq!(controller.state.waiters.lock().unwrap().active_len(), 2);
 
         controller.interrupt();
         assert_eq!(counter.wakes.load(Ordering::SeqCst), 2);
         assert!(matches!(fut1.as_mut().poll(&mut cx), Poll::Ready(())));
         assert!(matches!(fut2.as_mut().poll(&mut cx), Poll::Ready(())));
-        assert!(controller.state.waiters.lock().unwrap().is_empty());
+        assert_eq!(controller.state.waiters.lock().unwrap().active_len(), 0);
 
         // Already-cancelled checkpoint resolves immediately without registering.
         let fut3 = pin!(checkpoint.cancelled());
         let mut fut3 = fut3;
         assert!(matches!(fut3.as_mut().poll(&mut cx), Poll::Ready(())));
-        assert!(controller.state.waiters.lock().unwrap().is_empty());
+        assert_eq!(controller.state.waiters.lock().unwrap().active_len(), 0);
+    }
+
+    #[test]
+    fn dropping_waiter_releases_waker_outside_cancellation_mutex() {
+        struct ReentrantDropWaker {
+            controller: CancellationController,
+            unlocked_on_drop: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Wake for ReentrantDropWaker {
+            fn wake(self: Arc<Self>) {}
+        }
+        impl Drop for ReentrantDropWaker {
+            fn drop(&mut self) {
+                let unlocked = self.controller.state.waiters.try_lock().is_ok();
+                self.unlocked_on_drop.store(unlocked, Ordering::SeqCst);
+            }
+        }
+
+        let controller = CancellationController::new();
+        let checkpoint = controller.handle().checkpoint();
+        let unlocked_on_drop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let mut waiter = Box::pin(checkpoint.cancelled());
+        let waker = Waker::from(Arc::new(ReentrantDropWaker {
+            controller: controller.clone(),
+            unlocked_on_drop: Arc::clone(&unlocked_on_drop),
+        }));
+        assert!(
+            waiter
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        drop(waker);
+        drop(waiter);
+        assert!(unlocked_on_drop.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn interrupt_wakes_remaining_waiters_when_one_waker_panics() {
+        struct PanickingWaker;
+        impl Wake for PanickingWaker {
+            fn wake(self: Arc<Self>) {
+                panic!("boom in waker");
+            }
+        }
+
+        let controller = CancellationController::new();
+        let cp1 = controller.handle().checkpoint();
+        let cp2 = controller.handle().checkpoint();
+        let mut fut1 = Box::pin(cp1.cancelled());
+        let mut fut2 = Box::pin(cp2.cancelled());
+
+        let panic_waker = Waker::from(Arc::new(PanickingWaker));
+        assert!(
+            fut1.as_mut()
+                .poll(&mut Context::from_waker(&panic_waker))
+                .is_pending()
+        );
+
+        let counter = Arc::new(CountingWaker {
+            wakes: AtomicUsize::new(0),
+            thread: thread::current(),
+        });
+        let counting_waker = Waker::from(Arc::clone(&counter));
+        assert!(
+            fut2.as_mut()
+                .poll(&mut Context::from_waker(&counting_waker))
+                .is_pending()
+        );
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            controller.interrupt();
+        }));
+        assert!(res.is_err());
+        assert_eq!(counter.wakes.load(Ordering::SeqCst), 1);
     }
 }
