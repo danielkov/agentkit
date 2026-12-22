@@ -18,7 +18,7 @@ pub(crate) fn build_turn_from_response<P: CompletionsProvider>(
     let raw: Value =
         serde_json::from_str(body).map_err(|e| CompletionsError::Protocol(format!("{e}")))?;
 
-    let response: ChatCompletionResponse = serde_json::from_value(raw.clone())
+    let response = ChatCompletionResponse::deserialize(&raw)
         .map_err(|e| CompletionsError::Protocol(format!("{e}")))?;
 
     let choice = response
@@ -40,7 +40,7 @@ pub(crate) fn build_turn_from_response<P: CompletionsProvider>(
     }
 
     let message = choice.message;
-    let mut parts = message_to_parts(&message)?;
+    let mut parts = message_to_parts(message)?;
     let finish_reason = map_finish_reason(choice.finish_reason.as_deref());
     let mut turn_metadata = response_metadata.clone();
     if let Some(reason) = choice.finish_reason.as_deref() {
@@ -163,19 +163,19 @@ mod tests {
     }
 }
 
-fn message_to_parts(message: &ResponseMessage) -> Result<Vec<Part>, CompletionsError> {
+fn message_to_parts(message: ResponseMessage) -> Result<Vec<Part>, CompletionsError> {
     let mut parts = Vec::new();
 
-    if let Some(reasoning) = &message.reasoning {
+    if let Some(reasoning) = message.reasoning {
         parts.push(Part::Reasoning(ReasoningPart {
-            summary: Some(reasoning.clone()),
+            summary: Some(reasoning),
             data: None,
             redacted: false,
             metadata: MetadataMap::new(),
         }));
     }
 
-    if let Some(reasoning_details) = &message.reasoning_details
+    if let Some(reasoning_details) = message.reasoning_details
         && !reasoning_details.is_null()
     {
         parts.push(Part::Reasoning(ReasoningPart {
@@ -184,28 +184,28 @@ fn message_to_parts(message: &ResponseMessage) -> Result<Vec<Part>, CompletionsE
             redacted: false,
             metadata: MetadataMap::from([(
                 "completions.reasoning_details".into(),
-                reasoning_details.clone(),
+                reasoning_details,
             )]),
         }));
     }
 
-    if let Some(content) = &message.content {
+    if let Some(content) = message.content {
         parts.extend(content_to_parts(content)?);
     }
 
-    for image in &message.images {
+    for image in message.images {
         parts.push(Part::Media(MediaPart {
             modality: Modality::Image,
             mime_type: "image/*".into(),
-            data: DataRef::Uri(image.image_url.url.clone()),
+            data: DataRef::Uri(image.image_url.url),
             metadata: MetadataMap::new(),
         }));
     }
 
-    for tool_call in &message.tool_calls {
+    for tool_call in message.tool_calls {
         parts.push(Part::ToolCall(ToolCallPart {
-            id: tool_call.id.clone().into(),
-            name: tool_call.function.name.clone(),
+            id: tool_call.id.into(),
+            name: tool_call.function.name,
             input: parse_tool_arguments(&tool_call.function.arguments)?,
             metadata: MetadataMap::new(),
         }));
@@ -214,20 +214,20 @@ fn message_to_parts(message: &ResponseMessage) -> Result<Vec<Part>, CompletionsE
     Ok(parts)
 }
 
-fn content_to_parts(content: &ResponseContent) -> Result<Vec<Part>, CompletionsError> {
+fn content_to_parts(content: ResponseContent) -> Result<Vec<Part>, CompletionsError> {
     match content {
         ResponseContent::Text(text) => Ok(vec![Part::Text(TextPart {
-            text: text.clone(),
+            text,
             metadata: MetadataMap::new(),
         })]),
         ResponseContent::Parts(parts) => {
-            let mut normalized = Vec::new();
+            let mut normalized = Vec::with_capacity(parts.len());
             for part in parts {
                 match part.kind.as_str() {
                     "text" => {
-                        if let Some(text) = &part.text {
+                        if let Some(text) = part.text {
                             normalized.push(Part::Text(TextPart {
-                                text: text.clone(),
+                                text,
                                 metadata: MetadataMap::new(),
                             }));
                         }

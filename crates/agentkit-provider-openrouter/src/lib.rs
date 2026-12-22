@@ -594,8 +594,9 @@ impl CompletionsProvider for OpenRouterProvider {
 }
 
 fn model_supports_openrouter_explicit_cache(model: &str) -> bool {
-    let model = model.to_ascii_lowercase();
-    model.starts_with("anthropic/") || model.contains("claude")
+    let bytes = model.as_bytes();
+    (bytes.len() >= 10 && bytes[..10].eq_ignore_ascii_case(b"anthropic/"))
+        || bytes.windows(6).any(|w| w.eq_ignore_ascii_case(b"claude"))
 }
 
 fn openrouter_cache_control(retention: Option<PromptCacheRetention>) -> Value {
@@ -820,76 +821,61 @@ fn apply_cache_control_to_message(
     let Some(Value::Object(message)) = messages.get_mut(message_index) else {
         return false;
     };
-
-    let original_content = match message.get("content").cloned() {
-        Some(content) => content,
-        None => return false,
-    };
-
     let Some(item) = transcript.get(transcript_item_index) else {
         return false;
     };
 
-    let (mut blocks, part_mapping) = match message_content_to_blocks(item, original_content.clone())
-    {
-        Some(value) => value,
-        None => return false,
-    };
-
-    let target_block_index = match content_part_index {
-        Some(part_index) => part_mapping.iter().position(|mapped| *mapped == part_index),
-        None => blocks.len().checked_sub(1),
-    };
-
-    let Some(block_index) = target_block_index else {
-        message.insert("content".into(), original_content);
-        return false;
-    };
-
-    let Some(Value::Object(block)) = blocks.get_mut(block_index) else {
-        message.insert("content".into(), original_content);
-        return false;
-    };
-    block.insert("cache_control".into(), cache_control);
-    message.insert("content".into(), Value::Array(blocks));
-    true
-}
-
-fn message_content_to_blocks(item: &Item, content: Value) -> Option<(Vec<Value>, Vec<usize>)> {
-    match content {
-        Value::Array(blocks) => {
-            let mapping = if item.kind == ItemKind::Tool {
-                vec![0; blocks.len()]
-            } else {
-                cacheable_content_part_indices(item)
+    match message.get_mut("content") {
+        Some(Value::Array(blocks)) => {
+            let target_block_index = match content_part_index {
+                Some(part_index) => {
+                    let mapping = if item.kind == ItemKind::Tool {
+                        vec![0; blocks.len()]
+                    } else {
+                        cacheable_content_part_indices(item)
+                    };
+                    mapping.iter().position(|mapped| *mapped == part_index)
+                }
+                None => blocks.len().checked_sub(1),
             };
-            Some((blocks, mapping))
+            let Some(block_index) = target_block_index else {
+                return false;
+            };
+            let Some(Value::Object(block)) = blocks.get_mut(block_index) else {
+                return false;
+            };
+            block.insert("cache_control".into(), cache_control);
+            true
         }
-        Value::String(text) => {
-            if item.kind == ItemKind::Tool {
-                return Some((
-                    vec![serde_json::json!({
-                        "type": "text",
-                        "text": text,
-                    })],
-                    vec![0],
-                ));
+        Some(Value::String(_)) => {
+            if item.kind != ItemKind::Tool && item.parts.len() != 1 {
+                return false;
             }
-
-            if item.parts.len() != 1 {
-                return None;
+            if content_part_index.is_some_and(|part_index| part_index != 0) {
+                return false;
             }
-
-            Some((
-                vec![serde_json::json!({
-                    "type": "text",
-                    "text": text,
-                })],
-                vec![0],
-            ))
+            let Some(Value::String(text)) = message.remove("content") else {
+                unreachable!("matched string content above");
+            };
+            let mut block = serde_json::Map::with_capacity(3);
+            block.insert("type".into(), Value::String("text".into()));
+            block.insert("text".into(), Value::String(text));
+            block.insert("cache_control".into(), cache_control);
+            message.insert("content".into(), Value::Array(vec![Value::Object(block)]));
+            true
         }
-        Value::Null => None,
-        other => Some((vec![other], vec![0])),
+        Some(Value::Object(_)) => {
+            if content_part_index.is_some_and(|part_index| part_index != 0) {
+                return false;
+            }
+            let Some(Value::Object(mut block)) = message.remove("content") else {
+                unreachable!("matched object content above");
+            };
+            block.insert("cache_control".into(), cache_control);
+            message.insert("content".into(), Value::Array(vec![Value::Object(block)]));
+            true
+        }
+        Some(Value::Null) | Some(_) | None => false,
     }
 }
 
@@ -1247,5 +1233,18 @@ mod tests {
                 ]
             })]))
         );
+    }
+
+    #[test]
+    fn openrouter_explicit_cache_model_matching_is_ascii_case_insensitive() {
+        assert!(model_supports_openrouter_explicit_cache(
+            "anthropic/claude-sonnet-4"
+        ));
+        assert!(model_supports_openrouter_explicit_cache("ANTHROPIC/foo"));
+        assert!(model_supports_openrouter_explicit_cache(
+            "custom/My-ClAuDe-Model"
+        ));
+        assert!(!model_supports_openrouter_explicit_cache("openai/gpt-5"));
+        assert!(!model_supports_openrouter_explicit_cache("short"));
     }
 }

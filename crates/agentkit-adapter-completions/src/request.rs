@@ -304,7 +304,10 @@ fn build_assistant_message(item: &Item) -> Result<Option<ChatMessage>, Completio
 }
 
 fn build_user_content(parts: &[Part]) -> Result<UserContent, CompletionsError> {
-    let mut content = Vec::new();
+    if let [Part::Text(text)] = parts {
+        return Ok(UserContent::Text(text.text.clone()));
+    }
+    let mut content = Vec::with_capacity(parts.len());
 
     for part in parts {
         match part {
