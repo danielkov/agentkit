@@ -350,7 +350,21 @@ fn build_user_content<'a>(parts: &'a [Part]) -> Result<UserContent<'a>, Completi
                 }
             }
             Part::Media(media) => content.push(UserPart::Raw(media_to_content(media)?)),
-            Part::File(file) => content.push(UserPart::Raw(file_to_content(file)?)),
+            Part::File(file) => match file_to_content(file)? {
+                Value::Object(mut obj)
+                    if obj.get("type").and_then(Value::as_str) == Some("text")
+                        && matches!(obj.get("text"), Some(Value::String(_))) =>
+                {
+                    let Some(Value::String(text)) = obj.remove("text") else {
+                        unreachable!();
+                    };
+                    content.push(UserPart::Text {
+                        kind: "text",
+                        text: Cow::Owned(text),
+                    });
+                }
+                other => content.push(UserPart::Raw(other)),
+            },
             Part::ToolCall(_) | Part::ToolResult(_) | Part::Custom(_) => {
                 return Err(CompletionsError::UnsupportedPart {
                     role: ItemKind::User,
@@ -878,5 +892,20 @@ mod tests {
         assert_eq!(messages[2]["role"], "tool");
         assert_eq!(messages[2]["tool_call_id"], "call-1");
         assert_eq!(messages[2]["content"], "hit");
+    }
+
+    #[test]
+    fn standalone_file_placeholder_collapses_to_string_content() {
+        let file = agentkit_core::FilePart::named(
+            "report.pdf",
+            agentkit_core::DataRef::Uri("https://example.test/report.pdf".into()),
+        )
+        .with_mime_type("application/pdf");
+        let parts = [Part::File(file)];
+        let content = build_user_content(&parts).unwrap();
+        assert_eq!(
+            serde_json::to_value(content).unwrap(),
+            json!("Attached file: report.pdf (application/pdf)")
+        );
     }
 }

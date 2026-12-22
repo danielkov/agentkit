@@ -46,17 +46,17 @@ const MAX_CACHE_BREAKPOINTS: usize = 4;
 
 #[derive(Clone, Copy, Serialize)]
 struct CacheControl {
-    #[serde(rename = "type")]
-    kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     ttl: Option<&'static str>,
+    #[serde(rename = "type")]
+    kind: &'static str,
 }
 
 impl CacheControl {
     fn ephemeral(ttl: Option<&'static str>) -> Self {
         Self {
-            kind: "ephemeral",
             ttl,
+            kind: "ephemeral",
         }
     }
 }
@@ -68,49 +68,51 @@ enum ToolResultContent<'a> {
     Blocks(Vec<AnthropicBlock<'a>>),
 }
 
+// Field order matches serde_json's sorted-map key order so prompt-cache prefix
+// hashes stay identical to the legacy serde_json::Value encoder.
 #[derive(Serialize)]
 #[serde(untagged)]
 enum AnthropicBlock<'a> {
     Text {
-        #[serde(rename = "type")]
-        kind: &'static str,
-        text: Cow<'a, str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
+        text: Cow<'a, str>,
+        #[serde(rename = "type")]
+        kind: &'static str,
     },
     Thinking {
-        #[serde(rename = "type")]
-        kind: &'static str,
-        thinking: &'a str,
-        signature: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
+        signature: &'a str,
+        thinking: &'a str,
+        #[serde(rename = "type")]
+        kind: &'static str,
     },
     RedactedThinking {
-        #[serde(rename = "type")]
-        kind: &'static str,
-        data: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
+        data: &'a str,
+        #[serde(rename = "type")]
+        kind: &'static str,
     },
     ToolUse {
-        #[serde(rename = "type")]
-        kind: &'static str,
-        id: &'a str,
-        name: &'a str,
-        input: &'a Value,
         #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
-    },
-    ToolResult {
+        id: &'a str,
+        input: &'a Value,
+        name: &'a str,
         #[serde(rename = "type")]
         kind: &'static str,
-        tool_use_id: &'a str,
+    },
+    ToolResult {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
         content: ToolResultContent<'a>,
         #[serde(skip_serializing_if = "is_false")]
         is_error: bool,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        cache_control: Option<CacheControl>,
+        tool_use_id: &'a str,
+        #[serde(rename = "type")]
+        kind: &'static str,
     },
     Raw(Value),
 }
@@ -145,11 +147,11 @@ impl<'a> AnthropicBlock<'a> {
 #[serde(untagged)]
 enum AnthropicTool<'a> {
     Function {
-        name: &'a str,
-        description: &'a str,
-        input_schema: &'a Value,
         #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
+        description: &'a str,
+        input_schema: &'a Value,
+        name: &'a str,
     },
     Server(Value),
 }
@@ -172,9 +174,9 @@ struct RequestMetadata<'a> {
 #[derive(Serialize)]
 struct OutputConfigWire {
     #[serde(skip_serializing_if = "Option::is_none")]
-    format: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     effort: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<Value>,
 }
 
 struct McpServersSlice<'a>(&'a [AnthropicMcpServer]);
@@ -192,36 +194,36 @@ impl Serialize for McpServersSlice<'_> {
 
 #[derive(Serialize)]
 struct AnthropicWireRequest<'a> {
-    model: &'a str,
-    max_tokens: u32,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    system: Vec<AnthropicBlock<'a>>,
-    messages: Vec<Message<'a>>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    tools: Vec<AnthropicTool<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tool_choice: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    temperature: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    top_p: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    top_k: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    stop_sequences: Option<&'a [String]>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    thinking: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    service_tier: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    metadata: Option<RequestMetadata<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     container: Option<&'a str>,
+    max_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mcp_servers: Option<McpServersSlice<'a>>,
+    messages: Vec<Message<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metadata: Option<RequestMetadata<'a>>,
+    model: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     output_config: Option<OutputConfigWire>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    mcp_servers: Option<McpServersSlice<'a>>,
+    service_tier: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stop_sequences: Option<&'a [String]>,
     stream: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    system: Vec<AnthropicBlock<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tools: Vec<AnthropicTool<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_k: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<Value>,
 }
 
 fn build_wire_request<'a>(
@@ -630,11 +632,23 @@ fn validate_tool_name(name: &str) -> Result<(), BuildError> {
 
 // --- Role alternation helpers ---
 
-#[derive(Serialize)]
-#[serde(tag = "role", rename_all = "lowercase")]
 enum Message<'a> {
     User { content: Vec<AnthropicBlock<'a>> },
     Assistant { content: Vec<AnthropicBlock<'a>> },
+}
+
+impl Serialize for Message<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let (role, content) = match self {
+            Self::User { content } => ("user", content),
+            Self::Assistant { content } => ("assistant", content),
+        };
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry("content", content)?;
+        map.serialize_entry("role", role)?;
+        map.end()
+    }
 }
 
 /// Append user content to the last message if it's already a user message,
@@ -1140,5 +1154,13 @@ mod tests {
         let bytes = encode_request_bytes(&config, &req).unwrap();
         let decoded: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(decoded, expected);
+        // Preserve sorted-map key order byte-for-byte so warm Anthropic prompt caches stay hot.
+        assert_eq!(bytes, serde_json::to_vec(&expected).unwrap());
+        let legacy_tool_use = json!({"type": "tool_use", "id": "call_1", "name": "get_weather", "input": {"city": "NYC"}});
+        assert!(
+            String::from_utf8(bytes)
+                .unwrap()
+                .contains(&legacy_tool_use.to_string())
+        );
     }
 }
