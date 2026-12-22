@@ -47,31 +47,41 @@ impl SseDecoder {
         if chunk.is_empty() {
             return Ok(Vec::new());
         }
+        let saved_tail = self.utf8_tail;
+        let saved_tail_len = self.utf8_tail_len as usize;
         let mut remaining = chunk;
-        if self.utf8_tail_len > 0 {
-            let tail_len = self.utf8_tail_len as usize;
-            let take = (4 - tail_len).min(chunk.len());
-            self.utf8_tail[tail_len..tail_len + take].copy_from_slice(&chunk[..take]);
-            let total = tail_len + take;
+        if saved_tail_len > 0 {
+            let take = (4 - saved_tail_len).min(chunk.len());
+            self.utf8_tail[saved_tail_len..saved_tail_len + take].copy_from_slice(&chunk[..take]);
+            let total = saved_tail_len + take;
             match std::str::from_utf8(&self.utf8_tail[..total]) {
-                Ok(text) => {
-                    self.buffer.push_str(text);
+                Ok(_) => {
+                    let mut completed = [0u8; 4];
+                    completed[..total].copy_from_slice(&self.utf8_tail[..total]);
                     self.utf8_tail_len = 0;
+                    self.push_str(
+                        std::str::from_utf8(&completed[..total]).expect("validated UTF-8"),
+                    );
                     remaining = &chunk[take..];
                 }
                 Err(error) => {
                     let valid_up_to = error.valid_up_to();
                     if valid_up_to > 0 {
-                        let valid = std::str::from_utf8(&self.utf8_tail[..valid_up_to])?;
-                        self.buffer.push_str(valid);
+                        let mut completed = [0u8; 4];
+                        completed[..valid_up_to].copy_from_slice(&self.utf8_tail[..valid_up_to]);
                         self.utf8_tail_len = 0;
-                        remaining = &chunk[valid_up_to - tail_len..];
+                        self.push_str(std::str::from_utf8(&completed[..valid_up_to])?);
+                        remaining = &chunk[valid_up_to - saved_tail_len..];
                     } else if error.error_len().is_none() {
                         self.utf8_tail_len = total as u8;
                         return Ok(Vec::new());
                     } else {
                         self.utf8_tail_len = 0;
-                        return Err(error);
+                        return Err(utf8_error_with_tail(
+                            &saved_tail[..saved_tail_len],
+                            chunk,
+                            error,
+                        ));
                     }
                 }
             }
@@ -82,7 +92,7 @@ impl SseDecoder {
                 let valid_up_to = error.valid_up_to();
                 if valid_up_to > 0 {
                     let valid = std::str::from_utf8(&remaining[..valid_up_to])?;
-                    self.buffer.push_str(valid);
+                    self.push_str(valid);
                 }
                 let events = self.drain_records();
                 if error.error_len().is_none() {
@@ -95,7 +105,11 @@ impl SseDecoder {
                 {
                     // Only ignore malformed bytes after a complete terminal frame.
                     // Replacement characters could silently change tool arguments.
-                    return Err(error);
+                    return Err(utf8_error_with_tail(
+                        &saved_tail[..saved_tail_len],
+                        chunk,
+                        error,
+                    ));
                 }
                 Ok(events)
             }
@@ -109,8 +123,24 @@ impl SseDecoder {
     /// Pushes `chunk` onto the decoder's buffer and extracts any records that
     /// have become complete.
     pub(crate) fn feed(&mut self, chunk: &str) -> Vec<SseEvent> {
-        self.buffer.push_str(chunk);
+        self.push_str(chunk);
         self.drain_records()
+    }
+
+    fn push_str(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if self.read_pos > 0
+            && self.buffer.len().saturating_add(text.len()) > self.buffer.capacity()
+            && (self.buffer.len() - self.read_pos).saturating_add(text.len())
+                <= self.buffer.capacity()
+        {
+            self.buffer.drain(..self.read_pos);
+            self.scan_pos -= self.read_pos;
+            self.read_pos = 0;
+        }
+        self.buffer.push_str(text);
     }
 
     fn drain_records(&mut self) -> Vec<SseEvent> {
@@ -165,10 +195,24 @@ fn find_record_boundary(buf: &str, start: usize, scan_pos: usize) -> Option<(usi
     None
 }
 
+fn utf8_error_with_tail(
+    tail: &[u8],
+    chunk: &[u8],
+    error: std::str::Utf8Error,
+) -> std::str::Utf8Error {
+    if tail.is_empty() {
+        return error;
+    }
+    let mut combined = Vec::with_capacity(tail.len() + chunk.len());
+    combined.extend_from_slice(tail);
+    combined.extend_from_slice(chunk);
+    std::str::from_utf8(&combined).unwrap_err()
+}
+
 fn parse_record(record: &str) -> Option<SseEvent> {
     let mut event_name: Option<&str> = None;
     let mut first_data: Option<&str> = None;
-    let mut extra_data: Option<String> = None;
+    let mut extra_data: Vec<&str> = Vec::new();
     for raw_line in record.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if line.is_empty() || line.starts_with(':') {
@@ -180,17 +224,10 @@ fn parse_record(record: &str) -> Option<SseEvent> {
             event_name = Some(rest.trim_start());
         } else if let Some(rest) = line.strip_prefix("data:") {
             let value = rest.strip_prefix(' ').unwrap_or(rest);
-            if let Some(buf) = extra_data.as_mut() {
-                buf.push('\n');
-                buf.push_str(value);
-            } else if let Some(first) = first_data {
-                let mut buf = String::with_capacity(first.len() + 1 + value.len());
-                buf.push_str(first);
-                buf.push('\n');
-                buf.push_str(value);
-                extra_data = Some(buf);
-            } else {
+            if first_data.is_none() {
                 first_data = Some(value);
+            } else {
+                extra_data.push(value);
             }
         }
         // Ignore other fields (id:, retry:, etc.); Anthropic doesn't use them.
@@ -198,9 +235,20 @@ fn parse_record(record: &str) -> Option<SseEvent> {
     if event_name.is_none() && first_data.is_none() {
         return None;
     }
-    let data = match extra_data {
-        Some(buf) => buf,
-        None => first_data.map(str::to_owned).unwrap_or_default(),
+    let data = match first_data {
+        Some(first) if extra_data.is_empty() => first.to_owned(),
+        Some(first) => {
+            let total_len =
+                first.len() + extra_data.iter().map(|line| 1 + line.len()).sum::<usize>();
+            let mut buf = String::with_capacity(total_len);
+            buf.push_str(first);
+            for line in extra_data {
+                buf.push('\n');
+                buf.push_str(line);
+            }
+            buf
+        }
+        None => String::new(),
     };
     Some(SseEvent {
         name: event_name.unwrap_or("message").to_owned(),
@@ -287,5 +335,13 @@ mod tests {
         assert_eq!(events[0].name, "content_block_delta");
         assert_eq!(events[0].data, "こんにちは🚀");
         assert_eq!(events[1].name, "ping");
+    }
+
+    #[test]
+    fn preserves_utf8_error_offset_after_completing_saved_tail() {
+        let mut decoder = SseDecoder::new();
+        assert!(decoder.feed_bytes(b"data: \xc3").unwrap().is_empty());
+        let error = decoder.feed_bytes(b"\xa9AB\xff").unwrap_err();
+        assert_eq!(error.valid_up_to(), 4);
     }
 }

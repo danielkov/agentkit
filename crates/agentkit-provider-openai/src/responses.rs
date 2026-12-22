@@ -2545,6 +2545,9 @@ impl ResponsesSseDecoder {
             self.scan_pos = 0;
         } else if self.buffer_start != 0
             && ((self.buffer_start >= 4096 && self.buffer_start >= self.buffer.len() / 2)
+                || (self.buffer.len().saturating_add(bytes.len()) > self.buffer.capacity()
+                    && (self.buffer.len() - self.buffer_start).saturating_add(bytes.len())
+                        <= self.buffer.capacity())
                 || self.buffer.len().saturating_add(bytes.len()) > self.max_attempt_bytes)
         {
             let len = self.buffer.len();
@@ -2664,7 +2667,7 @@ fn consume_frame_slice(
         .map_err(|_| protocol_failure("Responses SSE event is not UTF-8"))?;
     let mut event = None;
     let mut first_data: Option<&str> = None;
-    let mut extra_data: Option<Zeroizing<String>> = None;
+    let mut extra_lines: Vec<&str> = Vec::new();
     for raw in text.lines() {
         let line = raw.trim_end_matches('\r');
         if line.starts_with(':') || line.is_empty() {
@@ -2675,18 +2678,10 @@ fn consume_frame_slice(
         match field {
             "event" => event = Some(value),
             "data" => {
-                if let Some(buf) = extra_data.as_mut() {
-                    buf.push('\n');
-                    buf.push_str(value);
-                } else if let Some(first) = first_data {
-                    let mut buf =
-                        Zeroizing::new(String::with_capacity(first.len() + 1 + value.len()));
-                    buf.push_str(first);
-                    buf.push('\n');
-                    buf.push_str(value);
-                    extra_data = Some(buf);
-                } else {
+                if first_data.is_none() {
                     first_data = Some(value);
+                } else {
+                    extra_lines.push(value);
                 }
             }
             "id" | "retry" => {}
@@ -2696,7 +2691,19 @@ fn consume_frame_slice(
     let Some(first) = first_data else {
         return Ok(());
     };
-    let payload: &[u8] = match extra_data.as_ref() {
+    let joined: Option<Zeroizing<String>> = if extra_lines.is_empty() {
+        None
+    } else {
+        let total_len = first.len() + extra_lines.iter().map(|line| 1 + line.len()).sum::<usize>();
+        let mut buf = Zeroizing::new(String::with_capacity(total_len));
+        buf.push_str(first);
+        for line in extra_lines {
+            buf.push('\n');
+            buf.push_str(line);
+        }
+        Some(buf)
+    };
+    let payload: &[u8] = match joined.as_ref() {
         Some(buf) => {
             if buf.as_str() == "[DONE]" {
                 return Err(protocol_failure(
@@ -6114,5 +6121,35 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
             }
         }
         assert_eq!(events.len(), 81);
+    }
+
+    #[test]
+    fn responses_sse_decoder_handles_multiline_payload_and_reclaims_prefix() {
+        let mut decoder = ResponsesSseDecoder::new("gpt-test", "session");
+        decoder.buffer = Zeroizing::new(Vec::with_capacity(64 * 1024));
+        let capacity = decoder.buffer.capacity();
+        let multiline = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\n",
+            "data: \"response\":{\"id\":\"resp_1\",\n",
+            "data: \"status\":\"in_progress\",\"output\":[]}}\n\n",
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+            "event: response.content_part.added\n",
+            "data: {\"type\":\"response.content_part.added\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\"}}\n\n",
+        );
+        decoder.push(multiline.as_bytes()).unwrap();
+        let mut burst = String::with_capacity(64 * 1024);
+        burst.push_str("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"");
+        burst.push_str(&"a".repeat(20 * 1024));
+        burst.push_str("\"}\n\n");
+        burst.push_str("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"");
+        burst.push_str(&"b".repeat(40 * 1024));
+        decoder.push(burst.as_bytes()).unwrap();
+        assert!(decoder.pop_event().is_some());
+        assert!(decoder.pop_event().is_some());
+        decoder.process_pending().unwrap();
+        decoder.push(&vec![b'c'; 8 * 1024]).unwrap();
+        assert_eq!(decoder.buffer.capacity(), capacity);
     }
 }
