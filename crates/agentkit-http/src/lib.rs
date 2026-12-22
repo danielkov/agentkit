@@ -19,7 +19,7 @@ mod reqwest_impl;
 mod reqwest_middleware_impl;
 
 pub use authentication::{Authentication, AuthenticationAttempt, AuthenticationProvider};
-pub use client::{Http, HttpClient};
+pub use client::{Http, HttpClient, HttpRetryPolicy};
 pub use error::{BoxError, HttpError};
 pub use request::{HttpRequest, HttpRequestBuilder};
 pub use resilience::{
@@ -291,9 +291,17 @@ mod tests {
             body: Bytes::from_static(b"nope"),
             expected_body: None,
         };
-        let http = Http::from_arc(Arc::new(stub));
+        let stub = Arc::new(stub);
+        let http = Http::from_arc(stub.clone());
+        let inference = http
+            .clone()
+            .with_retry_policy(HttpRetryPolicy::AllRejections);
+        assert!(!http.retries_all_rejections());
+        assert!(inference.retries_all_rejections());
 
-        let resp = http.get("https://example.test").send().await.unwrap();
+        // A raw request never replays, even on an opt-in handle.
+        let resp = inference.get("https://example.test").send().await.unwrap();
         assert!(resp.error_for_status().is_err());
+        assert_eq!(stub.calls.load(Ordering::SeqCst), 1);
     }
 }

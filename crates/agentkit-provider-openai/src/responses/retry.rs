@@ -1,5 +1,85 @@
 use super::*;
 
+/// The private endpoint sends independent reset windows, sometimes as
+/// compound durations. Normalize before dropping the HTTP or upgrade headers.
+pub(super) fn rejection_headers(
+    context: &ResponsesRequestContext,
+    status: StatusCode,
+    headers: &HeaderMap,
+) -> Option<HeaderMap> {
+    if context.config.profile != OpenAIResponsesProfile::ChatGptPrivate
+        || !context.client.retries_all_rejections()
+    {
+        return retry_headers(headers);
+    }
+    let reset = if status == StatusCode::TOO_MANY_REQUESTS {
+        headers
+            .iter()
+            .filter(|(name, _)| name.as_str().starts_with("x-ratelimit-reset"))
+            .filter_map(|(_, value)| parse_chatgpt_reset(value.to_str().ok()?))
+            .max()
+    } else {
+        None
+    };
+    let delay = match reset {
+        Some(window) if headers.contains_key("retry-after") => {
+            window.max(agentkit_http::retry_hint(headers).unwrap_or_default())
+        }
+        Some(window) => window,
+        None => agentkit_http::retry_hint(headers)?,
+    }
+    .min(Duration::from_secs(10 * 60));
+    let mut normalized = HeaderMap::new();
+    normalized.insert(
+        "retry-after",
+        HeaderValue::from_str(&delay.as_secs_f64().to_string()).ok()?,
+    );
+    Some(normalized)
+}
+
+fn parse_chatgpt_reset(value: &str) -> Option<Duration> {
+    let value = value.trim();
+    if let Ok(number) = value.parse::<f64>() {
+        if !number.is_finite() || number < 0.0 {
+            return None;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs_f64();
+        let seconds = if number >= 1e12 {
+            number / 1000.0 - now
+        } else if number >= 1e9 {
+            number - now
+        } else {
+            number
+        };
+        return Duration::try_from_secs_f64(seconds.max(0.0)).ok();
+    }
+    let mut total = Duration::ZERO;
+    let mut rest = value;
+    while !rest.is_empty() {
+        let number_len = rest
+            .find(|character: char| !character.is_ascii_digit() && character != '.')
+            .filter(|length| *length > 0)?;
+        let number = rest[..number_len].parse::<f64>().ok()?;
+        rest = &rest[number_len..];
+        let unit_len = rest
+            .find(|character: char| character.is_ascii_digit() || character == '.')
+            .unwrap_or(rest.len());
+        let seconds = match &rest[..unit_len] {
+            "h" => 3600.0,
+            "m" => 60.0,
+            "s" => 1.0,
+            "ms" => 0.001,
+            _ => return None,
+        };
+        total = total.saturating_add(Duration::try_from_secs_f64(number * seconds).ok()?);
+        rest = &rest[unit_len..];
+    }
+    (!value.is_empty()).then_some(total)
+}
+
 /// One accumulator per logical request; no event queue or background task.
 pub(super) struct RetryTracker {
     pub(super) started_at: Instant,

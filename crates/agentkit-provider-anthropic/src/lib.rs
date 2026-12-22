@@ -416,14 +416,28 @@ impl ReplayRequest {
                         self.authenticate(Some(&authentication)).await?;
                         continue;
                     }
+                    let status = response.status();
+                    let all_rejections = self.client.retries_all_rejections()
+                        && self.resilience.is_some()
+                        && !status.is_success();
                     // Anthropic uses 529 for temporary overload.
-                    if (is_retryable_status(response.status()) || response.status().as_u16() == 529)
-                        && let Some(retry_number) = self.reserve_retry()
-                    {
-                        let delay = self.retry_delay(retry_number, Some(response.headers()));
-                        drop(response);
-                        self.wait_for_retry_delay(delay).await?;
-                        continue;
+                    if all_rejections || is_retryable_status(status) || status.as_u16() == 529 {
+                        if let Some(retry_number) = self.reserve_retry() {
+                            let delay = self.retry_delay(retry_number, Some(response.headers()));
+                            if status == StatusCode::BAD_REQUEST {
+                                let error = self.rejection_error(response).await;
+                                if error.is_context_length_exceeded() {
+                                    return Err(error);
+                                }
+                            } else {
+                                drop(response);
+                            }
+                            self.wait_for_retry_delay(delay).await?;
+                            continue;
+                        }
+                        if all_rejections {
+                            return Err(self.rejection_error(response).await);
+                        }
                     }
                     return Ok(response);
                 }
@@ -897,6 +911,66 @@ mod tests {
             .await
             .unwrap();
         session.begin_turn(test_request(), None).await.unwrap()
+    }
+
+    struct StatusSequence(AtomicUsize);
+
+    #[async_trait]
+    impl HttpClient for StatusSequence {
+        async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+            let (status, body): (u16, &[u8]) = match self.0.fetch_add(1, Ordering::SeqCst) {
+                0 => (530, b"SECRET"),
+                1 => (400, br#"{"error":{"message":"SECRET"}}"#),
+                2 => (429, br#"{"error":{"code":"insufficient_quota"}}"#),
+                3 => (400, br#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: SECRET"}}"#),
+                _ => panic!("context overflow must not be retried"),
+            };
+            Ok(HttpResponse::new(
+                StatusCode::from_u16(status).unwrap(),
+                HeaderMap::new(),
+                request.url,
+                Box::pin(stream::iter([Ok(Bytes::from_static(body))])),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn all_rejections_respects_limits_and_stops_for_context_compaction() {
+        for (opt_in, limit, sends) in [
+            (false, Some(4), 1),
+            (true, None, 1),
+            (true, Some(1), 2),
+            (true, Some(4), 4),
+        ] {
+            let client = Arc::new(StatusSequence(AtomicUsize::new(0)));
+            let mut http = Http::from_arc(client.clone());
+            if opt_in {
+                http = http.with_retry_policy(agentkit_http::HttpRetryPolicy::AllRejections);
+            }
+            let config = AnthropicConfig::new("key", "model", 1024).unwrap();
+            let mut adapter = AnthropicAdapter::with_client(config, http);
+            if let Some(max_retries) = limit {
+                adapter = adapter.with_resilience(ResilienceConfig {
+                    max_retries,
+                    initial_backoff: Duration::ZERO,
+                    ..ResilienceConfig::unbounded()
+                });
+            }
+            let mut session = adapter
+                .start_session(SessionConfig::new("session"))
+                .await
+                .unwrap();
+            let error = session
+                .begin_turn(test_request(), None)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(client.0.load(Ordering::SeqCst), sends);
+            assert_eq!(error.is_context_length_exceeded(), sends == 4);
+            if opt_in && limit.is_some() {
+                assert!(!format!("{error:?}").contains("SECRET"));
+            }
+        }
     }
 
     fn test_request() -> TurnRequest {

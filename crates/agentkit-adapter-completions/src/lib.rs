@@ -369,7 +369,7 @@ fn transport_failure() -> LoopError {
     )
 }
 
-fn classify_rate_limit(value: &Value) -> ProviderClassification {
+fn classify_rejection(value: &Value, status: StatusCode) -> ProviderClassification {
     let error = value.get("error").unwrap_or(value);
     let kind = |field: &str| match error.get(field) {
         Some(value) if value == "invalid_key" => UpstreamErrorKind::InvalidApiKey,
@@ -379,23 +379,23 @@ fn classify_rate_limit(value: &Value) -> ProviderClassification {
     ProviderClassification {
         code: kind("code"),
         error_type: kind("type"),
-        http_status: Some(429),
+        http_status: Some(status.as_u16()),
     }
 }
 
-// Only explicitly transient rejections may be retried indefinitely. OpenRouter
-// wraps the actual provider error inside metadata.raw, often as encoded JSON.
-async fn check_rate_limit(
+// OpenRouter wraps the provider error in metadata.raw, often as encoded JSON.
+// Read only a bounded prefix and never retain the body in a terminal error.
+async fn rejection_kinds(
     response: HttpResponse,
     config: &ResilienceConfig,
-    unknown_throttles: &AtomicUsize,
-) -> Result<(), LoopError> {
-    use UpstreamErrorKind as Kind;
+    deadline: Option<&LogicalDeadline>,
+) -> Option<(ProviderClassification, Option<ProviderClassification>)> {
+    let status = response.status();
     let read = async move {
         let mut body = response.bytes_stream();
         let mut bytes = Vec::new();
         while let Some(chunk) =
-            next_body_chunk_bounded(&mut body, config.stream_idle_timeout, None).await?
+            next_body_chunk_bounded(&mut body, config.stream_idle_timeout, deadline).await?
         {
             if bytes.len().saturating_add(chunk.len()) > 64 * 1024 {
                 return Ok(None);
@@ -406,6 +406,29 @@ async fn check_rate_limit(
     };
     let limit = Duration::from_secs(2);
     let timeout = config.attempt_timeout.unwrap_or(limit).min(limit);
+    let value = run_bounded(read, Some(timeout), deadline, "rejection body")
+        .await
+        .ok()??;
+    let raw = value.pointer("/error/metadata/raw");
+    let nested = match raw {
+        Some(Value::String(json)) => serde_json::from_str::<Value>(json).ok(),
+        _ => None,
+    };
+    let outer = classify_rejection(&value, status);
+    let inner = nested
+        .as_ref()
+        .or(raw)
+        .map(|v| classify_rejection(v, status));
+    Some((outer, inner))
+}
+
+// In the default policy, retry only explicitly transient rejections indefinitely.
+async fn check_rate_limit(
+    response: HttpResponse,
+    config: &ResilienceConfig,
+    unknown_throttles: &AtomicUsize,
+) -> Result<(), LoopError> {
+    use UpstreamErrorKind as Kind;
     // Plain-text and empty 429s are common at gateways. Give them a few
     // retries without assuming an unknown billing refusal will ever clear.
     let unknown = || {
@@ -417,16 +440,9 @@ async fn check_rate_limit(
             ))
         }
     };
-    let Ok(Some(value)) = run_bounded(read, Some(timeout), None, "rejection body").await else {
+    let Some((outer, inner)) = rejection_kinds(response, config, None).await else {
         return unknown();
     };
-    let raw = value.pointer("/error/metadata/raw");
-    let nested = match raw {
-        Some(Value::String(json)) => serde_json::from_str::<Value>(json).ok(),
-        _ => None,
-    };
-    let outer = classify_rate_limit(&value);
-    let inner = nested.as_ref().or(raw).map(classify_rate_limit);
     for upstream in [Some(outer), inner].into_iter().flatten() {
         for kind in [upstream.code, upstream.error_type] {
             match kind {
@@ -472,8 +488,11 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
         self.acquire_credentials(None).await.map(Some)
     }
 
-    async fn reauthenticate(&self, previous: AuthenticationAttempt) -> Result<(), LoopError> {
-        self.acquire_credentials(Some(&previous)).await.map(|_| ())
+    async fn reauthenticate(
+        &self,
+        previous: AuthenticationAttempt,
+    ) -> Result<AuthenticationAttempt, LoopError> {
+        self.acquire_credentials(Some(&previous)).await
     }
 
     async fn acquire_credentials(
@@ -499,9 +518,17 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
             .await
             {
                 Ok(attempt) => {
-                    *self.authentication_attempt.lock().map_err(|_| {
-                        LoopError::Provider("authentication state lock poisoned".into())
-                    })? = Some(attempt.clone());
+                    // A proactive provider supplies a fresh attempt on every send.
+                    if !authentication.refresh_before_retry() {
+                        let prior = self
+                            .authentication_attempt
+                            .lock()
+                            .map_err(|_| {
+                                LoopError::Provider("authentication state lock poisoned".into())
+                            })?
+                            .replace(attempt.clone());
+                        drop(prior);
+                    }
                     return Ok(attempt);
                 }
                 Err(error) => {
@@ -602,10 +629,50 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
         .await
     }
 
+    // An explicitly classified overflow requires a different request, not a retry.
+    // Even at the send cap, return a structured error without the provider body.
+    async fn retry_rejection(
+        &self,
+        response: HttpResponse,
+        config: &ResilienceConfig,
+    ) -> Result<(), LoopError> {
+        let status = response.status();
+        let headers = response.headers().clone();
+        if let Some((outer, inner)) =
+            rejection_kinds(response, config, self.deadline.as_ref()).await
+        {
+            for mut upstream in [Some(outer), inner].into_iter().flatten() {
+                if [upstream.code, upstream.error_type]
+                    .contains(&UpstreamErrorKind::ContextLengthExceeded)
+                {
+                    upstream.code = UpstreamErrorKind::ContextLengthExceeded;
+                    return Err(provider_failure(
+                        ProviderFailureReason::HttpStatus,
+                        upstream,
+                    ));
+                }
+            }
+        }
+        let retry = self.reserve_retry().ok_or_else(|| {
+            provider_failure(
+                ProviderFailureReason::HttpStatus,
+                ProviderClassification {
+                    http_status: Some(status.as_u16()),
+                    ..Default::default()
+                },
+            )
+        })?;
+        self.wait_before_retry(retry, Some(&headers)).await
+    }
+
     async fn open_response(&self) -> Result<HttpResponse, LoopError> {
         let provider_name = self.provider.provider_name().to_owned();
+        let mut refreshed = None;
         loop {
-            let authentication = self.authentication_attempt().await?;
+            let authentication = match refreshed.take() {
+                Some(attempt) => Some(attempt),
+                None => self.authentication_attempt().await?,
+            };
             let mut builder = self
                 .client
                 .post(self.provider.endpoint_url())
@@ -623,15 +690,21 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
 
             match self.execute_attempt(request).await {
                 Ok(response) => {
-                    if response.status() == StatusCode::UNAUTHORIZED
-                        && let Some(authentication) = authentication.as_ref()
-                        && !self.reauthenticated.swap(true, Ordering::SeqCst)
-                    {
-                        drop(response);
-                        self.reauthenticate(authentication.clone()).await?;
-                        continue;
+                    let status = response.status();
+                    if status.is_success() {
+                        return Ok(response);
                     }
-                    if is_retryable_status(response.status())
+                    let refresh = authentication.filter(|_| {
+                        status == StatusCode::UNAUTHORIZED
+                            && !self.reauthenticated.swap(true, Ordering::SeqCst)
+                    });
+                    if self.client.retries_all_rejections()
+                        && let Some(config) = &self.resilience
+                    {
+                        self.retry_rejection(response, config).await?;
+                    } else if refresh.is_some() {
+                        drop(response);
+                    } else if is_retryable_status(response.status())
                         && let Some(retry_number) = self.reserve_retry()
                     {
                         let delay = self.retry_delay(retry_number, Some(response.headers()));
@@ -644,9 +717,12 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
                             drop(response);
                         }
                         self.wait_for_retry_delay(delay).await?;
-                        continue;
+                    } else {
+                        return Ok(response);
                     }
-                    return Ok(response);
+                    if let Some(previous) = refresh {
+                        refreshed = Some(self.reauthenticate(previous).await?);
+                    }
                 }
                 Err(error) if error.is_retryable_transport() => {
                     if let Some(retry_number) = self.reserve_retry() {

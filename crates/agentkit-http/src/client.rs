@@ -19,21 +19,48 @@ pub trait HttpClient: Send + Sync + 'static {
     async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError>;
 }
 
+/// Which rejected HTTP responses a resilient inference adapter may retry.
+/// This does not enable retries on raw HTTP requests or change stream replay safety.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HttpRetryPolicy {
+    /// Use the adapter's normal transient status and quota classifications.
+    #[default]
+    Transient,
+    /// Retry any rejected inference status within the configured limits.
+    /// Recognized context overflows and credential acquisition errors still surface.
+    AllRejections,
+}
+
 /// Clone-cheap handle over an [`HttpClient`]. Methods mirror `reqwest::Client`.
 #[derive(Clone)]
 pub struct Http {
     inner: Arc<dyn HttpClient>,
+    retry_policy: HttpRetryPolicy,
 }
 
 impl Http {
     pub fn new<C: HttpClient>(client: C) -> Self {
-        Self {
-            inner: Arc::new(client),
-        }
+        Self::from_arc(Arc::new(client))
     }
 
     pub fn from_arc(inner: Arc<dyn HttpClient>) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            retry_policy: HttpRetryPolicy::default(),
+        }
+    }
+
+    /// Select the status policy for adapters using this handle. Configure a
+    /// [`crate::ResilienceConfig`] on the adapter to enable retries.
+    pub fn with_retry_policy(mut self, policy: HttpRetryPolicy) -> Self {
+        self.retry_policy = policy;
+        self
+    }
+
+    /// Whether the adapter should broaden status classification beyond transient failures.
+    pub fn retries_all_rejections(&self) -> bool {
+        self.retry_policy == HttpRetryPolicy::AllRejections
     }
 
     pub fn as_arc(&self) -> &Arc<dyn HttpClient> {

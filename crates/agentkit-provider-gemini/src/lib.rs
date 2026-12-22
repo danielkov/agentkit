@@ -483,7 +483,9 @@ impl ReplayRequest {
                         }
                         continue;
                     }
-                    if is_retryable_status(status) {
+                    let all_rejections =
+                        self.resilience.is_some() && self.client.retries_all_rejections();
+                    if is_retryable_status(status) || (all_rejections && !status.is_success()) {
                         let headers = response.headers().clone();
                         let body =
                             match self.read_bounded_body(response, MAX_ERROR_BODY_BYTES).await {
@@ -507,17 +509,26 @@ impl ReplayRequest {
                             status.as_u16(),
                             bounded,
                         );
+                        // Retrying the same oversized prompt would prevent compaction.
+                        if classification.code == UpstreamErrorKind::ContextLengthExceeded {
+                            return Err(provider_error(
+                                ProviderFailureReason::InvalidRequest,
+                                classification,
+                            ));
+                        }
                         let attempt_err =
                             provider_error(ProviderFailureReason::HttpStatus, classification);
                         let hint =
                             retry_hint(&headers).max(body.as_deref().and_then(gemini_retry_hint));
-                        if matches!(
-                            classification.code,
-                            UpstreamErrorKind::InsufficientQuota
-                                | UpstreamErrorKind::InvalidRequestError
-                                | UpstreamErrorKind::PermissionDenied
-                                | UpstreamErrorKind::Unauthorized
-                        ) {
+                        if !all_rejections
+                            && matches!(
+                                classification.code,
+                                UpstreamErrorKind::InsufficientQuota
+                                    | UpstreamErrorKind::InvalidRequestError
+                                    | UpstreamErrorKind::PermissionDenied
+                                    | UpstreamErrorKind::Unauthorized
+                            )
+                        {
                             return Err(attempt_err);
                         }
                         if let Some(retry_number) = self.reserve_retry() {
@@ -1064,7 +1075,7 @@ async fn next_streaming_event(
 mod tests {
     use super::*;
     use agentkit_core::{CancellationController, FinishReason, Item, ItemKind, SessionId, TurnId};
-    use agentkit_http::{HeaderMap, HeaderValue, HttpClient, HttpRequest};
+    use agentkit_http::{HeaderMap, HeaderValue, HttpClient, HttpRequest, HttpRetryPolicy};
     use agentkit_loop::{ProviderRetryEvent, ProviderRoute};
     use futures_util::stream;
     use serde_json::json;
@@ -1667,6 +1678,114 @@ mod tests {
                 .unwrap();
             assert_eq!(client.calls.load(Ordering::SeqCst), 2);
         }
+    }
+
+    async fn all_rejections_session(
+        client: Arc<SequenceClient>,
+        config: GeminiConfig,
+    ) -> GeminiSession {
+        let http = Http::from_arc(client).with_retry_policy(HttpRetryPolicy::AllRejections);
+        GeminiAdapter::with_client(config, http)
+            .start_session(SessionConfig::new("s1"))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn all_rejections_retries_quota_and_arbitrary_status_with_native_hint() {
+        let quota = br#"{"error":{"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaValue":"0"}]},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"0.025s"}]}}"#;
+        let client = Arc::new(SequenceClient::new(vec![
+            status_response(StatusCode::TOO_MANY_REQUESTS, quota),
+            status_response(StatusCode::from_u16(530).unwrap(), b"gateway"),
+            status_response(
+                StatusCode::BAD_REQUEST,
+                br#"{"error":{"status":"INVALID_ARGUMENT"}}"#,
+            ),
+            ok_response(COMPLETE),
+        ]));
+        let config = GeminiConfig::new("k", "gemini-2.5-flash")
+            .unwrap()
+            .with_resilience(fast_resilience(3));
+        let mut session = all_rejections_session(client.clone(), config).await;
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let capture = events.clone();
+        session.set_retry_observer(Some(Arc::new(move |event| {
+            capture.lock().unwrap().push(event)
+        })));
+        let mut turn = session
+            .begin_turn(sample_turn_request(), None)
+            .await
+            .unwrap();
+        while turn.next_event(None).await.unwrap().is_some() {}
+        let events = events.lock().unwrap();
+        assert!(
+            matches!(events.first(), Some(ProviderRetryEvent::Scheduled(progress))
+            if progress.next_delay == Duration::from_millis(25)
+            && progress.upstream.code == UpstreamErrorKind::InsufficientQuota)
+        );
+        assert!(
+            matches!(events.last(), Some(ProviderRetryEvent::Succeeded { accounting, .. }) if accounting.attempts == 4)
+        );
+    }
+
+    #[tokio::test]
+    async fn all_rejections_requires_resilience_and_obeys_retry_limit() {
+        for retries in [None, Some(1)] {
+            let mut config = GeminiConfig::new("k", "gemini-2.5-flash").unwrap();
+            if let Some(max) = retries {
+                config = config.with_resilience(fast_resilience(max));
+            }
+            let denied = br#"{"error":{"status":"PERMISSION_DENIED"}}"#;
+            let client = Arc::new(SequenceClient::new(vec![
+                status_response(StatusCode::FORBIDDEN, denied),
+                status_response(StatusCode::FORBIDDEN, denied),
+                ok_response(COMPLETE),
+            ]));
+            let mut session = all_rejections_session(client.clone(), config).await;
+            let Err(error) = session.begin_turn(sample_turn_request(), None).await else {
+                panic!("expected rejection");
+            };
+            let failure = error.provider_failure().unwrap();
+            assert_eq!(failure.upstream.http_status, Some(403));
+            assert_eq!(
+                failure.reason,
+                if retries.is_some() {
+                    ProviderFailureReason::RetryExhausted
+                } else {
+                    ProviderFailureReason::Authentication
+                }
+            );
+            assert_eq!(
+                client.calls.load(Ordering::SeqCst),
+                1 + retries.unwrap_or_default()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn all_rejections_preserves_context_compaction_on_reopen() {
+        let overflow = br#"{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"The input token count (2000000) exceeds the maximum number of tokens allowed (1048576). SECRET-PROMPT"}}"#;
+        let client = Arc::new(SequenceClient::new(vec![
+            ok_response(b""),
+            status_response(StatusCode::from_u16(530).unwrap(), b"gateway"),
+            status_response(StatusCode::BAD_REQUEST, overflow),
+            ok_response(COMPLETE),
+        ]));
+        let config = GeminiConfig::new("k", "gemini-2.5-flash")
+            .unwrap()
+            .with_resilience(fast_resilience(3));
+        let mut session = all_rejections_session(client.clone(), config).await;
+        let mut turn = session
+            .begin_turn(sample_turn_request(), None)
+            .await
+            .unwrap();
+        let error = turn.next_event(None).await.unwrap_err();
+        assert_eq!(
+            error.provider_failure().unwrap().upstream.code,
+            UpstreamErrorKind::ContextLengthExceeded
+        );
+        assert!(!format!("{error:?}").contains("SECRET-PROMPT"));
+        assert_eq!(client.calls.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]

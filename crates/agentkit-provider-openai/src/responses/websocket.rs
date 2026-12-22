@@ -507,7 +507,7 @@ async fn connect(
         return Ok(None);
     }
     if status != StatusCode::SWITCHING_PROTOCOLS {
-        let headers = retry_headers(response.headers());
+        let headers = retry::rejection_headers(context, status, response.headers());
         let body = response
             .bytes_stream()
             .map(|chunk| chunk.map_err(HttpError::body));

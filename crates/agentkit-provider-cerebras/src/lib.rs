@@ -573,6 +573,81 @@ fn transient_failure(reason: ProviderFailureReason, http_status: Option<u16>) ->
 
 impl InferenceRequest {
     async fn open_response(&self) -> Result<HttpResponse, LoopError> {
+        // File and batch requests share RequestExecutor. Only broaden status
+        // retries here, at the inference boundary, using that same budget.
+        loop {
+            let response = self.send().await?;
+            let status = response.status();
+            if status.is_success()
+                || self.executor.resilience.is_none()
+                || !self.executor.client.retries_all_rejections()
+            {
+                return Ok(response);
+            }
+            let delay = self
+                .executor
+                .reserve_retry()
+                .map(|retry| self.executor.retry_delay(retry, Some(response.headers())));
+            if status == StatusCode::BAD_REQUEST {
+                self.check_context(response).await?;
+            } else {
+                drop(response);
+            }
+            let Some(delay) = delay else {
+                return Err(LoopError::Provider(format!(
+                    "Cerebras request failed with status {status}"
+                )));
+            };
+            self.executor
+                .wait_for_retry_delay(delay)
+                .await
+                .map_err(|error| LoopError::Provider(format!("retry backoff failed: {error}")))?;
+        }
+    }
+
+    // Only a complete, bounded error envelope can trigger context compaction.
+    async fn check_context(&self, response: HttpResponse) -> Result<(), LoopError> {
+        let deadline = self.executor.deadline.as_ref();
+        let timeout = Duration::from_secs(2);
+        let inspect = async {
+            let mut body = response.bytes_stream();
+            let mut bytes = Vec::new();
+            while let Some(chunk) = next_body_chunk_bounded(&mut body, None, deadline).await? {
+                if bytes.len().saturating_add(chunk.len()) > 64 * 1024 {
+                    return Ok(false);
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(
+                serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|value| {
+                    value["error"]["code"] == "context_length_exceeded"
+                        || value["error"]["type"] == "context_length_exceeded"
+                }),
+            )
+        };
+        let timeout = self
+            .executor
+            .attempt_timeout()
+            .unwrap_or(timeout)
+            .min(timeout);
+        if let Ok(true) = run_bounded(inspect, Some(timeout), deadline, "HTTP rejection body").await
+        {
+            return Err(LoopError::ProviderFailure(Box::new(ProviderFailure {
+                route: Default::default(),
+                reason: ProviderFailureReason::InvalidRequest,
+                last_attempt_reason: Some(ProviderFailureReason::HttpStatus),
+                upstream: ProviderClassification {
+                    http_status: Some(400),
+                    code: agentkit_loop::UpstreamErrorKind::ContextLengthExceeded,
+                    ..Default::default()
+                },
+                accounting: Default::default(),
+            })));
+        }
+        Ok(())
+    }
+
+    async fn send(&self) -> Result<HttpResponse, LoopError> {
         let url = format!("{}/chat/completions", self.config.base_url);
         let response = self
             .executor
@@ -1314,6 +1389,69 @@ mod tests {
             .await
             .unwrap();
         session.begin_turn(test_request(), None).await.unwrap()
+    }
+
+    struct StatusSequence(AtomicUsize);
+
+    #[async_trait]
+    impl HttpClient for StatusSequence {
+        async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+            let (status, body): (u16, &[u8]) = match self.0.fetch_add(1, Ordering::SeqCst) {
+                0 => (530, b"SECRET"),
+                1 => (400, br#"{"error":{"message":"SECRET"}}"#),
+                2 => (429, br#"{"error":{"code":"insufficient_quota"}}"#),
+                3 => (
+                    400,
+                    br#"{"error":{"code":"context_length_exceeded","message":"SECRET"}}"#,
+                ),
+                _ => panic!("context overflow must not be retried"),
+            };
+            Ok(HttpResponse::new(
+                StatusCode::from_u16(status).unwrap(),
+                HeaderMap::new(),
+                request.url,
+                Box::pin(stream::iter([Ok(Bytes::from_static(body))])),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn all_rejections_respects_limits_and_stops_for_context_compaction() {
+        for (opt_in, limit, sends) in [
+            (false, Some(4), 1),
+            (true, None, 1),
+            (true, Some(1), 2),
+            (true, Some(4), 4),
+        ] {
+            let client = Arc::new(StatusSequence(AtomicUsize::new(0)));
+            let mut http = Http::from_arc(client.clone());
+            if opt_in {
+                http = http.with_retry_policy(agentkit_http::HttpRetryPolicy::AllRejections);
+            }
+            let config = CerebrasConfig::new("key", "model").unwrap();
+            let mut adapter = CerebrasAdapter::with_client(config, http).unwrap();
+            if let Some(max_retries) = limit {
+                adapter = adapter.with_resilience(ResilienceConfig {
+                    max_retries,
+                    initial_backoff: Duration::ZERO,
+                    ..ResilienceConfig::unbounded()
+                });
+            }
+            let mut session = adapter
+                .start_session(SessionConfig::new("session"))
+                .await
+                .unwrap();
+            let error = session
+                .begin_turn(test_request(), None)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(client.0.load(Ordering::SeqCst), sends);
+            assert_eq!(error.is_context_length_exceeded(), sends == 4);
+            if opt_in && limit.is_some() {
+                assert!(!format!("{error:?}").contains("SECRET"));
+            }
+        }
     }
 
     fn test_request() -> TurnRequest {

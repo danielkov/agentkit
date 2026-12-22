@@ -395,6 +395,11 @@ impl OpenAIResponsesAdapter {
     }
 
     /// Creates an adapter over an arbitrary AgentKit HTTP transport.
+    ///
+    /// The [retry policy](agentkit_http::HttpRetryPolicy) applies to HTTP
+    /// rejections and WebSocket upgrade failures, not in-stream error frames.
+    /// With all rejections enabled, the private ChatGPT profile honors compound
+    /// reset windows and caps server-directed waits at ten minutes.
     pub fn with_client(config: OpenAIResponsesConfig, client: Http) -> Self {
         Self {
             client,
@@ -2257,7 +2262,7 @@ async fn send_live_attempt(
 
     let status = response.status();
     if !status.is_success() {
-        let headers = retry_headers(response.headers());
+        let headers = retry::rejection_headers(context, status, response.headers());
         return Err(OpenFailure::Rejected {
             status,
             headers,
@@ -2312,9 +2317,11 @@ async fn status_failure(
         http_status: Some(status.as_u16()),
         ..ProviderClassification::default()
     };
+    let retry_all = config.resilience.is_some() && context.client.retries_all_rejections();
     let mut retryable = retryable_response_status(status, config.profile);
     // Inspect only bounded structured rejections. A 429 can signal permanent
-    // quota exhaustion; private 404 retries require a finite budget.
+    // quota exhaustion under the default policy, and a 400 can signal
+    // context overflow regardless of policy.
     if config.unbounded() && status == StatusCode::NOT_FOUND {
         retryable = false;
     }
@@ -2352,6 +2359,11 @@ async fn status_failure(
             Err(failure) => return failure,
         }
         retryable &= transient_upstream(upstream);
+    }
+    // Only rejected opens qualify. A status inside an established stream
+    // may be stale or follow an accepted request, and must use its own rules.
+    if retry_all {
+        retryable = upstream.code != UpstreamErrorKind::ContextLengthExceeded;
     }
     AttemptFailure {
         error: Box::new(provider_error(ProviderFailureReason::HttpStatus, upstream)),

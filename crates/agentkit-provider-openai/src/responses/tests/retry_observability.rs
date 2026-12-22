@@ -1155,3 +1155,102 @@ async fn rejection_chunks_count_toward_attempt_and_wire_limits_even_above_inspec
         assert_eq!(client.requests.lock().unwrap().len(), sends);
     }
 }
+
+#[tokio::test]
+async fn opt_in_retries_rejected_opens_after_refresh_and_on_stream_reopen() {
+    let (mut session, events, client) = observed(
+        OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(ResilienceConfig {
+            retry_budget: Duration::MAX,
+            ..policy(6)
+        }),
+        vec![
+            wire(StatusCode::UNAUTHORIZED, ""),
+            wire(StatusCode::UNAUTHORIZED, ""),
+            wire(StatusCode::FORBIDDEN, ""),
+            wire(
+                StatusCode::BAD_REQUEST,
+                r#"{"error":{"code":"invalid_request_error","message":"private-input"}}"#,
+            ),
+            wire(StatusCode::OK, ""),
+            wire(StatusCode::from_u16(530).unwrap(), ""),
+            wire(StatusCode::NOT_FOUND, ""),
+            wire(StatusCode::OK, SUCCESS),
+        ],
+    )
+    .await;
+    session.client = session
+        .client
+        .with_retry_policy(agentkit_http::HttpRetryPolicy::AllRejections);
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    assert_eq!(finish(&mut turn).await.unwrap(), 1);
+    assert_eq!(client.requests.lock().unwrap().len(), 8);
+    let events = events.lock().unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, ProviderRetryEvent::Stopped(_)))
+    );
+    assert!(
+        matches!(events.last(), Some(ProviderRetryEvent::Succeeded { accounting, .. }) if accounting.attempts == 8)
+    );
+    assert!(!format!("{events:?}").contains("private-input"));
+}
+
+#[tokio::test]
+async fn opt_in_does_not_replay_context_errors_or_wrapped_stream_statuses() {
+    for (status, body) in [
+        (
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":"context_length_exceeded","message":"private-input"}}"#,
+        ),
+        (
+            StatusCode::OK,
+            "data: {\"type\":\"error\",\"status\":530,\"error\":{\"message\":\"private-input\"}}\n\n",
+        ),
+    ] {
+        let (mut session, _, client) = observed(
+            OpenAIResponsesConfig::chatgpt_private("gpt-test", "secret")
+                .with_resilience(ResilienceConfig::unbounded()),
+            vec![wire(status, body)],
+        )
+        .await;
+        session.client = session
+            .client
+            .with_retry_policy(agentkit_http::HttpRetryPolicy::AllRejections);
+        let error = match session.begin_turn(request(), None).await {
+            Ok(mut turn) => finish(&mut turn).await.unwrap_err(),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.is_context_length_exceeded(),
+            status == StatusCode::BAD_REQUEST
+        );
+        assert!(!format!("{error:?}").contains("private-input"));
+        assert_eq!(client.requests.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn opt_in_respects_disabled_and_exhausted_retries() {
+    for (resilience, sends) in [(None, 1), (Some(policy(1)), 2)] {
+        let mut config = OpenAIResponsesConfig::new("secret", "gpt-test");
+        config.resilience = resilience;
+        let (mut session, _, client) = observed(
+            config,
+            (0..sends)
+                .map(|_| wire(StatusCode::NOT_FOUND, "private-input"))
+                .collect(),
+        )
+        .await;
+        session.client = session
+            .client
+            .with_retry_policy(agentkit_http::HttpRetryPolicy::AllRejections);
+        let error = session.begin_turn(request(), None).await.err().unwrap();
+        assert_eq!(client.requests.lock().unwrap().len(), sends);
+        assert_eq!(
+            error.provider_failure().unwrap().upstream.http_status,
+            Some(404)
+        );
+        assert!(!format!("{error:?}").contains("private-input"));
+    }
+}

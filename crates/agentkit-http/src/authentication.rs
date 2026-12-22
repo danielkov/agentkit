@@ -81,6 +81,14 @@ impl fmt::Debug for AuthenticationAttempt {
 /// Asynchronously supplies authentication headers and optional refresh state.
 #[async_trait]
 pub trait AuthenticationProvider: Send + Sync + 'static {
+    /// Ask the Completions adapter to consult this provider again before
+    /// each retry, including stream reopens. Use this for expiring grants.
+    /// A proactive check passes `None`; a reactive 401 refresh gets the
+    /// rejected attempt. The default reuses the original credentials.
+    fn refresh_before_retry(&self) -> bool {
+        false
+    }
+
     /// Authenticates a request. `previous` is `None` initially and contains the
     /// exact opaque prior attempt when called reactively after a 401 response.
     async fn authenticate(
@@ -108,6 +116,11 @@ impl Authentication {
 
     pub fn from_arc(provider: Arc<dyn AuthenticationProvider>) -> Self {
         Self { inner: provider }
+    }
+
+    /// See [`AuthenticationProvider::refresh_before_retry`].
+    pub fn refresh_before_retry(&self) -> bool {
+        self.inner.refresh_before_retry()
     }
 
     pub async fn authenticate(

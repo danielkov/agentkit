@@ -2581,3 +2581,73 @@ async fn rejecting_close_is_terminal_even_with_store_false() {
     assert_eq!(failure.accounting.attempts, 1);
     peer.join().unwrap();
 }
+
+#[tokio::test]
+async fn opt_in_rejections_honor_private_delays_on_both_transports() {
+    use agentkit_core::CancellationController;
+    use agentkit_http::HttpRetryPolicy;
+    for transport in [
+        OpenAIResponsesTransport::Http,
+        OpenAIResponsesTransport::Auto,
+    ] {
+        for (response, status, expected) in [
+            ("429 Throttled\r\nRetry-After: 3600", 429, 600),
+            (
+                "429 Throttled\r\nRetry-After: 90\r\nx-ratelimit-reset-tokens: 30s",
+                429,
+                90,
+            ),
+            ("530 Origin Error\r\nRetry-After: 120", 530, 120),
+            (
+                "429 Throttled\r\nx-ratelimit-reset-requests: 10s\r\nx-ratelimit-reset-tokens: 1m30s",
+                429,
+                90,
+            ),
+            ("429 Throttled\r\nx-ratelimit-reset-tokens: 1h", 429, 600),
+        ] {
+            let (endpoint, peer) = server(move |listener| {
+                let (headers, _) = http(
+                    &listener,
+                    response,
+                    r#"{"error":{"code":"insufficient_quota", "message":"private-message"}}"#,
+                );
+                let method = if transport == OpenAIResponsesTransport::Http {
+                    "POST "
+                } else {
+                    "GET "
+                };
+                assert!(headers.starts_with(method));
+            });
+            let config = private_config(&endpoint)
+                .with_transport(transport)
+                .with_websocket_no_proxy(true)
+                .with_resilience(ResilienceConfig::unbounded());
+            let client = Http::new(reqwest::Client::builder().no_proxy().build().unwrap())
+                .with_retry_policy(HttpRetryPolicy::AllRejections);
+            let mut session = OpenAIResponsesAdapter::with_client(config, client)
+                .start_session(SessionConfig::new("session"))
+                .await
+                .unwrap();
+            let controller = CancellationController::new();
+            let cancellation = controller.handle().checkpoint();
+            let (tx, events) = std::sync::mpsc::channel();
+            session.set_retry_observer(Some(Arc::new(move |event| {
+                if let ProviderRetryEvent::Scheduled(progress) = event {
+                    tx.send(progress).unwrap();
+                    controller.interrupt();
+                }
+            })));
+            let result =
+                tokio::time::timeout(WAIT, session.begin_turn(request(), Some(cancellation)))
+                    .await
+                    .unwrap();
+            assert!(matches!(result, Err(LoopError::Cancelled)));
+            let progress = events.try_recv().unwrap();
+            assert_eq!(progress.upstream.http_status, Some(status));
+            assert_eq!(progress.next_delay, Duration::from_secs(expected));
+            assert_eq!(progress.accounting.attempts, 1);
+            assert!(!format!("{progress:?}").contains("private-message"));
+            peer.join().unwrap();
+        }
+    }
+}

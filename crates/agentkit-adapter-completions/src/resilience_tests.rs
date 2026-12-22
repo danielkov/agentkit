@@ -892,3 +892,175 @@ fn dropping_a_poll_resumes_the_same_replacement() {
         ));
     });
 }
+
+#[derive(Default)]
+struct ExpiringCredentials(AtomicUsize);
+
+#[async_trait]
+impl AuthenticationProvider for ExpiringCredentials {
+    fn refresh_before_retry(&self) -> bool {
+        true
+    }
+
+    async fn authenticate(
+        &self,
+        previous: Option<&AuthenticationAttempt>,
+    ) -> Result<AuthenticationAttempt, HttpError> {
+        let generation = self.0.fetch_add(1, Ordering::SeqCst);
+        // The second send was refused with a 401. Only that refresh should
+        // receive the rejected grant. Every other check is proactive.
+        assert_eq!(
+            previous.and_then(|p| p.state::<usize>()).copied(),
+            (generation == 2).then_some(1)
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {generation}")).unwrap(),
+        );
+        Ok(AuthenticationAttempt::new(headers, generation))
+    }
+}
+
+struct Rejections {
+    attempts: AtomicUsize,
+    replies: Vec<(u16, &'static str)>,
+}
+
+#[async_trait]
+impl HttpClient for Rejections {
+    async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(
+            request.headers[header::AUTHORIZATION],
+            format!("Bearer {attempt}")
+        );
+        let (status, body) = self.replies[attempt];
+        Ok(HttpResponse::new(
+            StatusCode::from_u16(status).unwrap(),
+            HeaderMap::new(),
+            request.url,
+            Box::pin(stream::iter([Ok(Bytes::from_static(body.as_bytes()))])),
+        ))
+    }
+}
+
+async fn all_rejections(
+    replies: Vec<(u16, &'static str)>,
+    retries: usize,
+) -> Result<CompletionsTurn, LoopError> {
+    let client = Http::new(Rejections {
+        attempts: AtomicUsize::new(0),
+        replies,
+    })
+    .with_retry_policy(agentkit_http::HttpRetryPolicy::AllRejections);
+    let mut session = CompletionsAdapter::with_client(STREAMING, client)
+        .with_authentication(Authentication::new(ExpiringCredentials::default()))
+        .with_resilience(ResilienceConfig {
+            initial_backoff: Duration::ZERO,
+            max_retries: retries,
+            ..ResilienceConfig::unbounded()
+        })
+        .start_session(SessionConfig::new("session"))
+        .await
+        .unwrap();
+    session.begin_turn(turn_request(), None).await
+}
+
+#[test]
+fn retries_rejections_before_and_during_stream_reopen_with_current_credentials() {
+    block_on(async {
+        let replies = vec![
+            (403, "policy"),
+            (401, "expired"),
+            (429, r#"{"error":{"code":"insufficient_quota"}}"#),
+            (200, ""),
+            (530, "gateway"),
+            (400, r#"{"error":{"message":"context_length_exceeded"}}"#),
+            (
+                200,
+                "data: {\"id\":\"ok\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fresh\"}}]}\n\ndata: [DONE]\n\n",
+            ),
+        ];
+        let mut turn = all_rejections(replies, 6).await.unwrap();
+        while let Some(event) = turn.next_event(None).await.unwrap() {
+            if matches!(event, ModelTurnEvent::Finished(_)) {
+                return;
+            }
+        }
+        panic!("reopened stream did not finish");
+    });
+}
+
+#[test]
+fn all_rejections_preserves_context_recovery_without_leaking_provider_input() {
+    block_on(async {
+        for body in [
+            r#"{"error":{"code":"context_length_exceeded","message":"private"}}"#,
+            r#"{"error":{"metadata":{"raw":{"error":{"type":"context_length_exceeded","message":"private"}}}}}"#,
+            r#"{"error":{"metadata":{"raw":"{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"private\"}}"}}}"#,
+        ] {
+            let error = all_rejections(vec![(400, body)], 2).await.err().unwrap();
+            assert!(error.is_context_length_exceeded());
+            assert_eq!(
+                error.provider_failure().unwrap().upstream.http_status,
+                Some(400)
+            );
+            assert!(!format!("{error:?}").contains("private"));
+        }
+    });
+}
+
+#[test]
+fn all_rejections_respects_send_cap_and_redacts_final_failure() {
+    block_on(async {
+        let error = all_rejections(vec![(530, "private"), (404, "private")], 1)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.provider_failure().unwrap().upstream.http_status,
+            Some(404)
+        );
+        assert!(!format!("{error:?}").contains("private"));
+    });
+}
+
+#[test]
+fn proactive_authentication_failure_does_not_resend_cached_credentials() {
+    struct Revoked(AtomicUsize);
+    #[async_trait]
+    impl AuthenticationProvider for Revoked {
+        fn refresh_before_retry(&self) -> bool {
+            true
+        }
+        async fn authenticate(
+            &self,
+            previous: Option<&AuthenticationAttempt>,
+        ) -> Result<AuthenticationAttempt, HttpError> {
+            assert!(previous.is_none());
+            if self.0.fetch_add(1, Ordering::SeqCst) > 0 {
+                return Err(HttpError::Other("grant revoked".into()));
+            }
+            Authentication::bearer("0").authenticate(None).await
+        }
+    }
+    block_on(async {
+        let mut request = replay_request(
+            Arc::new(Rejections {
+                attempts: AtomicUsize::new(0),
+                replies: vec![(403, "")],
+            }),
+            Some(Authentication::new(Revoked(AtomicUsize::new(0)))),
+            Some(ResilienceConfig {
+                initial_backoff: Duration::ZERO,
+                ..ResilienceConfig::unbounded()
+            }),
+        );
+        request.client = request
+            .client
+            .with_retry_policy(agentkit_http::HttpRetryPolicy::AllRejections);
+        let error = request.open_response().await.unwrap_err();
+        assert!(error.to_string().contains("grant revoked"));
+    });
+}
