@@ -15,7 +15,7 @@ reqwest-middleware-client = ["dep:reqwest", "dep:reqwest-middleware"]
 
 [dependencies]
 async-trait.workspace = true
-bytes = "1"
+bytes = "1.9"
 fastrand = "2.5.0"
 futures-timer.workspace = true
 futures-util.workspace = true
