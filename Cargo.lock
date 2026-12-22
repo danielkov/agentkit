@@ -20,7 +20,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit"
-version = "0.14.1"
+version = "0.15.0"
 dependencies = [
  "agentkit-acp",
  "agentkit-adapter-completions",
@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-acp"
-version = "0.13.2"
+version = "0.14.0"
 dependencies = [
  "agentkit-acp-sdk",
  "agentkit-core",
@@ -106,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-adapter-completions"
-version = "0.11.3"
+version = "0.12.0"
 dependencies = [
  "agentkit-core",
  "agentkit-http",
@@ -123,7 +123,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-capabilities"
-version = "0.10.5"
+version = "0.11.0"
 dependencies = [
  "agentkit-core",
  "async-trait",
@@ -134,7 +134,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-compaction"
-version = "0.11.1"
+version = "0.12.0"
 dependencies = [
  "agentkit-core",
  "agentkit-loop",
@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-context"
-version = "0.10.5"
+version = "0.11.0"
 dependencies = [
  "agentkit-core",
  "async-fs",
@@ -159,7 +159,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-core"
-version = "0.10.6"
+version = "0.11.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -213,7 +213,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-loop"
-version = "0.11.5"
+version = "0.12.0"
 dependencies = [
  "agentkit-core",
  "agentkit-task-manager",
@@ -232,7 +232,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-mcp"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "agentkit-capabilities",
  "agentkit-core",
@@ -266,7 +266,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-provider-anthropic"
-version = "0.11.3"
+version = "0.12.0"
 dependencies = [
  "agentkit-core",
  "agentkit-http",
@@ -285,7 +285,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-provider-baseten"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "agentkit-adapter-completions",
  "agentkit-http",
@@ -297,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-provider-cerebras"
-version = "0.11.3"
+version = "0.12.0"
 dependencies = [
  "agentkit-core",
  "agentkit-http",
@@ -318,7 +318,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-provider-gemini"
-version = "0.11.3"
+version = "0.12.0"
 dependencies = [
  "agentkit-core",
  "agentkit-http",
@@ -337,7 +337,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-provider-groq"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "agentkit-adapter-completions",
  "agentkit-http",
@@ -349,7 +349,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-provider-mistral"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "agentkit-adapter-completions",
  "agentkit-http",
@@ -361,7 +361,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-provider-ollama"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "agentkit-adapter-completions",
  "agentkit-http",
@@ -373,7 +373,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-provider-openai"
-version = "0.11.3"
+version = "0.12.0"
 dependencies = [
  "agentkit-adapter-completions",
  "agentkit-core",
@@ -393,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-provider-openrouter"
-version = "0.11.2"
+version = "0.12.0"
 dependencies = [
  "agentkit-adapter-completions",
  "agentkit-core",
@@ -407,7 +407,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-provider-vllm"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "agentkit-adapter-completions",
  "agentkit-http",
@@ -419,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-reporting"
-version = "0.11.1"
+version = "0.12.0"
 dependencies = [
  "agentkit-core",
  "agentkit-loop",
@@ -431,7 +431,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-task-manager"
-version = "0.10.8"
+version = "0.11.0"
 dependencies = [
  "agentkit-core",
  "agentkit-tools-core",
@@ -443,7 +443,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-tool-compose"
-version = "0.11.1"
+version = "0.12.0"
 dependencies = [
  "agentkit-core",
  "agentkit-tools-core",
@@ -460,7 +460,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-tool-fs"
-version = "0.10.6"
+version = "0.11.0"
 dependencies = [
  "agentkit-capabilities",
  "agentkit-core",
@@ -476,7 +476,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-tool-shell"
-version = "0.10.7"
+version = "0.11.0"
 dependencies = [
  "agentkit-capabilities",
  "agentkit-core",
@@ -489,7 +489,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-tool-skills"
-version = "0.10.9"
+version = "0.11.0"
 dependencies = [
  "agentkit-capabilities",
  "agentkit-core",
@@ -505,7 +505,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-tools-core"
-version = "0.10.6"
+version = "0.11.0"
 dependencies = [
  "agentkit-capabilities",
  "agentkit-core",
@@ -1623,7 +1623,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "how-cli"
-version = "0.10.7"
+version = "0.10.8"
 dependencies = [
  "agentkit-core",
  "agentkit-loop",

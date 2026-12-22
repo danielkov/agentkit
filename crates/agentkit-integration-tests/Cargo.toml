@@ -12,12 +12,12 @@ path = "src/lib.rs"
 doctest = false
 
 [dependencies]
-agentkit-core = { version = "0.10.5", path = "../agentkit-core" }
-agentkit-loop = { version = "0.11.4", path = "../agentkit-loop" }
-agentkit-mcp = { version = "0.13.0", path = "../agentkit-mcp" }
-agentkit-task-manager = { version = "0.10.5", path = "../agentkit-task-manager" }
-agentkit-tool-compose = { version = "0.11.0", path = "../agentkit-tool-compose" }
-agentkit-tools-core = { version = "0.10.5", path = "../agentkit-tools-core", features = ["schemars"] }
+agentkit-core = { version = "0.11.0", path = "../agentkit-core" }
+agentkit-loop = { version = "0.12.0", path = "../agentkit-loop" }
+agentkit-mcp = { version = "0.14.0", path = "../agentkit-mcp" }
+agentkit-task-manager = { version = "0.11.0", path = "../agentkit-task-manager" }
+agentkit-tool-compose = { version = "0.12.0", path = "../agentkit-tool-compose" }
+agentkit-tools-core = { version = "0.11.0", path = "../agentkit-tools-core", features = ["schemars"] }
 agentkit-tools-derive = { version = "0.10.5", path = "../agentkit-tools-derive" }
 async-trait.workspace = true
 schemars = { workspace = true, features = ["derive"] }
@@ -30,7 +30,7 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["sync", "io-util", "net"] }
 
 [dev-dependencies]
-agentkit-adapter-completions = { version = "0.11.1", path = "../agentkit-adapter-completions" }
+agentkit-adapter-completions = { version = "0.12.0", path = "../agentkit-adapter-completions" }
 agentkit-http = { version = "0.10.10", path = "../agentkit-http" }
 futures-util.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "io-util", "time", "net"] }
