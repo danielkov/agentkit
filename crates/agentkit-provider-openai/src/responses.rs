@@ -2481,6 +2481,7 @@ where
 struct ResponsesSseDecoder {
     buffer: Zeroizing<Vec<u8>>,
     buffer_start: usize,
+    scan_pos: usize,
     received: usize,
     request_rejected: bool,
     previous_response_missing: Option<String>,
@@ -2514,6 +2515,7 @@ impl ResponsesSseDecoder {
         Self {
             buffer: Zeroizing::new(Vec::new()),
             buffer_start: 0,
+            scan_pos: 0,
             received: 0,
             request_rejected: false,
             previous_response_missing: None,
@@ -2537,52 +2539,68 @@ impl ResponsesSseDecoder {
                 "Responses SSE attempt exceeds configured byte limit",
             ));
         }
-        if self.buffer_start != 0 {
-            self.buffer[..self.buffer_start].zeroize();
-            self.buffer.drain(..self.buffer_start);
+        if self.buffer_start == self.buffer.len() {
+            self.buffer.clear();
+            self.buffer_start = 0;
+            self.scan_pos = 0;
+        } else if self.buffer_start != 0
+            && ((self.buffer_start >= 4096 && self.buffer_start >= self.buffer.len() / 2)
+                || (self.buffer.len().saturating_add(bytes.len()) > self.buffer.capacity()
+                    && (self.buffer.len() - self.buffer_start).saturating_add(bytes.len())
+                        <= self.buffer.capacity())
+                || self.buffer.len().saturating_add(bytes.len()) > self.max_attempt_bytes)
+        {
+            let len = self.buffer.len();
+            let remaining = len - self.buffer_start;
+            self.buffer.copy_within(self.buffer_start..len, 0);
+            self.buffer[remaining..len].zeroize();
+            self.buffer.truncate(remaining);
+            self.scan_pos = self.scan_pos.saturating_sub(self.buffer_start);
             self.buffer_start = 0;
         }
         zeroizing_extend(&mut self.buffer, bytes, self.max_attempt_bytes)?;
         self.process_pending()
     }
 
-    fn process_pending(&mut self) -> Result<(), AttemptFailure> {
-        while self.state.events.is_empty() {
-            let Some((relative_end, delimiter)) = frame_end(&self.buffer[self.buffer_start..])
-            else {
-                if self.buffer.len().saturating_sub(self.buffer_start) > self.max_attempt_bytes {
-                    return Err(protocol_failure(
-                        "Responses SSE event exceeds configured byte limit",
-                    ));
-                }
-                return Ok(());
-            };
-            let end = self.buffer_start + relative_end;
-            if end - self.buffer_start > self.max_attempt_bytes {
+    fn consume_next_frame(&mut self) -> Result<bool, AttemptFailure> {
+        let Some((end, delimiter)) = find_frame_end(&self.buffer, self.buffer_start, self.scan_pos)
+        else {
+            self.scan_pos = self.buffer.len();
+            if self.buffer.len().saturating_sub(self.buffer_start) > self.max_attempt_bytes {
                 return Err(protocol_failure(
                     "Responses SSE event exceeds configured byte limit",
                 ));
             }
-            let mut frame = Zeroizing::new(self.buffer[self.buffer_start..end].to_vec());
-            self.buffer_start = end + delimiter;
-            self.consume_frame(&mut frame)?;
+            return Ok(false);
+        };
+        let start = self.buffer_start;
+        if end - start > self.max_attempt_bytes {
+            return Err(protocol_failure(
+                "Responses SSE event exceeds configured byte limit",
+            ));
         }
+        let next_start = end + delimiter;
+        self.buffer_start = next_start;
+        self.scan_pos = next_start;
+        let result = consume_frame_slice(
+            &self.buffer[start..end],
+            &mut self.state,
+            &mut self.request_rejected,
+            &mut self.previous_response_missing,
+        );
+        self.buffer[start..next_start].zeroize();
+        result?;
+        Ok(true)
+    }
+
+    fn process_pending(&mut self) -> Result<(), AttemptFailure> {
+        while self.state.events.is_empty() && self.consume_next_frame()? {}
         Ok(())
     }
 
     #[cfg(test)]
     fn process_all_pending(&mut self) -> Result<(), AttemptFailure> {
-        while let Some((relative_end, delimiter)) = frame_end(&self.buffer[self.buffer_start..]) {
-            let end = self.buffer_start + relative_end;
-            if end - self.buffer_start > self.max_attempt_bytes {
-                return Err(protocol_failure(
-                    "Responses SSE event exceeds configured byte limit",
-                ));
-            }
-            let mut frame = Zeroizing::new(self.buffer[self.buffer_start..end].to_vec());
-            self.buffer_start = end + delimiter;
-            self.consume_frame(&mut frame)?;
-        }
+        while self.consume_next_frame()? {}
         Ok(())
     }
 
@@ -2622,37 +2640,6 @@ impl ResponsesSseDecoder {
         self.state.finish()
     }
 
-    fn consume_frame(&mut self, frame: &mut [u8]) -> Result<(), AttemptFailure> {
-        let text = std::str::from_utf8(frame)
-            .map_err(|_| protocol_failure("Responses SSE event is not UTF-8"))?;
-        let mut event = None;
-        let mut data = Vec::new();
-        for raw in text.lines() {
-            let line = raw.trim_end_matches('\r');
-            if line.starts_with(':') || line.is_empty() {
-                continue;
-            }
-            let (field, value) = line.split_once(':').unwrap_or((line, ""));
-            let value = value.strip_prefix(' ').unwrap_or(value);
-            match field {
-                "event" => event = Some(value),
-                "data" => data.push(value),
-                "id" | "retry" => {}
-                _ => {}
-            }
-        }
-        if data.is_empty() {
-            return Ok(());
-        }
-        let data = Zeroizing::new(data.join("\n"));
-        if data.as_str() == "[DONE]" {
-            return Err(protocol_failure(
-                "Responses SSE used an unsupported terminal marker",
-            ));
-        }
-        self.consume_json(data.as_bytes(), event)
-    }
-
     fn push_json(&mut self, bytes: &[u8]) -> Result<(), AttemptFailure> {
         self.received = self.received.saturating_add(bytes.len());
         if self.received > self.max_attempt_bytes {
@@ -2660,95 +2647,179 @@ impl ResponsesSseDecoder {
                 "Responses WebSocket attempt exceeds byte limit",
             ));
         }
-        self.consume_json(bytes, None)
+        consume_json_into(
+            bytes,
+            None,
+            &mut self.state,
+            &mut self.request_rejected,
+            &mut self.previous_response_missing,
+        )
     }
+}
 
-    fn consume_json(&mut self, data: &[u8], event: Option<&str>) -> Result<(), AttemptFailure> {
-        let mut value: Value = serde_json::from_slice(data)
-            .map_err(|_| protocol_failure("Responses SSE data is malformed JSON"))?;
-        let kind = value
-            .get("type")
-            .and_then(Value::as_str)
-            .ok_or_else(|| protocol_failure("Responses SSE event omitted type"))?
-            .to_owned();
-        if event.is_some_and(|name| name != kind) {
-            zeroize_encrypted_content(&mut value);
-            return Err(protocol_failure("Responses SSE event name/type mismatch"));
+fn consume_frame_slice(
+    frame: &[u8],
+    state: &mut ResponsesState,
+    request_rejected: &mut bool,
+    previous_response_missing: &mut Option<String>,
+) -> Result<(), AttemptFailure> {
+    let text = std::str::from_utf8(frame)
+        .map_err(|_| protocol_failure("Responses SSE event is not UTF-8"))?;
+    let mut event = None;
+    let mut first_data: Option<&str> = None;
+    let mut extra_lines: Vec<&str> = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim_end_matches('\r');
+        if line.starts_with(':') || line.is_empty() {
+            continue;
         }
-        self.previous_response_missing = None;
-        let mut result = self.state.consume(&kind, &value);
-        if kind == "error"
-            && let Err(failure) = &mut result
-            && failure
-                .error
-                .provider_failure()
-                .is_some_and(|failure| failure.reason == ProviderFailureReason::ResponseFailed)
-        {
-            // Only a validated rejection may authorize recovery, never a sequence
-            // or lifecycle protocol failure containing an error-shaped payload.
-            let error = value.get("error").unwrap_or(&value);
-            if !self.state.created
-                && value
-                    .get("status")
-                    .or_else(|| value.get("status_code"))
-                    .and_then(Value::as_u64)
-                    == Some(400)
-                && error.get("type").and_then(Value::as_str) == Some("invalid_request_error")
-                && error
-                    .get("param")
-                    .is_none_or(|param| param == "previous_response_id")
-                && error
-                    .get("code")
-                    .or_else(|| value.get("code"))
-                    .and_then(Value::as_str)
-                    == Some("previous_response_not_found")
-            {
-                // https://developers.openai.com/api/docs/guides/websocket-mode#errors-to-handle
-                // The code alone is uncorrelated on a reused socket. Extract only
-                // the bounded ID from the provider's precise rejection message;
-                // never retain or expose arbitrary provider message text.
-                self.previous_response_missing = error
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .and_then(|message| message.strip_prefix("Previous response with id '"))
-                    .and_then(|message| message.strip_suffix("' not found."))
-                    .filter(|id| !id.is_empty() && id.len() <= 512)
-                    .map(str::to_owned);
+        let (field, value) = line.split_once(':').unwrap_or((line, ""));
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        match field {
+            "event" => event = Some(value),
+            "data" => {
+                if first_data.is_none() {
+                    first_data = Some(value);
+                } else {
+                    extra_lines.push(value);
+                }
             }
-            if let Some(status) = value
+            "id" | "retry" => {}
+            _ => {}
+        }
+    }
+    let Some(first) = first_data else {
+        return Ok(());
+    };
+    let joined: Option<Zeroizing<String>> = if extra_lines.is_empty() {
+        None
+    } else {
+        let total_len = first.len() + extra_lines.iter().map(|line| 1 + line.len()).sum::<usize>();
+        let mut buf = Zeroizing::new(String::with_capacity(total_len));
+        buf.push_str(first);
+        for line in extra_lines {
+            buf.push('\n');
+            buf.push_str(line);
+        }
+        Some(buf)
+    };
+    let payload: &[u8] = match joined.as_ref() {
+        Some(buf) => {
+            if buf.as_str() == "[DONE]" {
+                return Err(protocol_failure(
+                    "Responses SSE used an unsupported terminal marker",
+                ));
+            }
+            buf.as_bytes()
+        }
+        None => {
+            if first == "[DONE]" {
+                return Err(protocol_failure(
+                    "Responses SSE used an unsupported terminal marker",
+                ));
+            }
+            first.as_bytes()
+        }
+    };
+    consume_json_into(
+        payload,
+        event,
+        state,
+        request_rejected,
+        previous_response_missing,
+    )
+}
+
+fn consume_json_into(
+    data: &[u8],
+    event: Option<&str>,
+    state: &mut ResponsesState,
+    request_rejected: &mut bool,
+    previous_response_missing: &mut Option<String>,
+) -> Result<(), AttemptFailure> {
+    let mut value: Value = serde_json::from_slice(data)
+        .map_err(|_| protocol_failure("Responses SSE data is malformed JSON"))?;
+    let kind = value
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| protocol_failure("Responses SSE event omitted type"))?
+        .to_owned();
+    if event.is_some_and(|name| name != kind) {
+        zeroize_encrypted_content(&mut value);
+        return Err(protocol_failure("Responses SSE event name/type mismatch"));
+    }
+    *previous_response_missing = None;
+    let mut result = state.consume(&kind, &value);
+    if kind == "error"
+        && let Err(failure) = &mut result
+        && failure
+            .error
+            .provider_failure()
+            .is_some_and(|failure| failure.reason == ProviderFailureReason::ResponseFailed)
+    {
+        // Only a validated rejection may authorize recovery, never a sequence
+        // or lifecycle protocol failure containing an error-shaped payload.
+        let error = value.get("error").unwrap_or(&value);
+        if !state.created
+            && value
                 .get("status")
                 .or_else(|| value.get("status_code"))
                 .and_then(Value::as_u64)
-                .and_then(|s| u16::try_from(s).ok())
-                .and_then(|s| StatusCode::from_u16(s).ok())
-            {
-                // A wrapped HTTP error before response.created is an explicit
-                // request rejection. A failure of an accepted response is not.
-                self.request_rejected = !self.state.created && !status.is_success();
-                let mut classification = stream_classification(&value, &kind);
-                classification.http_status = Some(status.as_u16());
-                *failure.error =
-                    provider_error(ProviderFailureReason::ResponseFailed, classification);
-                failure.retryable = classification.code != UpstreamErrorKind::ContextLengthExceeded
-                    && retryable_response_status(status, self.state.profile);
-            }
-            if let Some(headers) = value.get("headers").and_then(Value::as_object) {
-                let mut parsed = HeaderMap::new();
-                for name in ["retry-after", "retry-after-ms"] {
-                    if let Some(value) = headers
-                        .get(name)
-                        .and_then(Value::as_str)
-                        .and_then(|v| HeaderValue::from_str(v).ok())
-                    {
-                        parsed.insert(name, value);
-                    }
-                }
-                failure.headers = retry_headers(&parsed);
-            }
+                == Some(400)
+            && error.get("type").and_then(Value::as_str) == Some("invalid_request_error")
+            && error
+                .get("param")
+                .is_none_or(|param| param == "previous_response_id")
+            && error
+                .get("code")
+                .or_else(|| value.get("code"))
+                .and_then(Value::as_str)
+                == Some("previous_response_not_found")
+        {
+            // https://developers.openai.com/api/docs/guides/websocket-mode#errors-to-handle
+            // The code alone is uncorrelated on a reused socket. Extract only
+            // the bounded ID from the provider's precise rejection message;
+            // never retain or expose arbitrary provider message text.
+            *previous_response_missing = error
+                .get("message")
+                .and_then(Value::as_str)
+                .and_then(|message| message.strip_prefix("Previous response with id '"))
+                .and_then(|message| message.strip_suffix("' not found."))
+                .filter(|id| !id.is_empty() && id.len() <= 512)
+                .map(str::to_owned);
         }
-        zeroize_encrypted_content(&mut value);
-        result
+        if let Some(status) = value
+            .get("status")
+            .or_else(|| value.get("status_code"))
+            .and_then(Value::as_u64)
+            .and_then(|s| u16::try_from(s).ok())
+            .and_then(|s| StatusCode::from_u16(s).ok())
+        {
+            // A wrapped HTTP error before response.created is an explicit
+            // request rejection. A failure of an accepted response is not.
+            *request_rejected = !state.created && !status.is_success();
+            let mut classification = stream_classification(&value, &kind);
+            classification.http_status = Some(status.as_u16());
+            *failure.error = provider_error(ProviderFailureReason::ResponseFailed, classification);
+            failure.retryable = classification.code != UpstreamErrorKind::ContextLengthExceeded
+                && retryable_response_status(status, state.profile);
+        }
+        if let Some(headers) = value.get("headers").and_then(Value::as_object) {
+            let mut parsed = HeaderMap::new();
+            for name in ["retry-after", "retry-after-ms"] {
+                if let Some(value) = headers
+                    .get(name)
+                    .and_then(Value::as_str)
+                    .and_then(|v| HeaderValue::from_str(v).ok())
+                {
+                    parsed.insert(name, value);
+                }
+            }
+            failure.headers = retry_headers(&parsed);
+        }
     }
+    zeroize_encrypted_content(&mut value);
+    result
 }
 
 struct PartAccumulator {
@@ -3944,24 +4015,37 @@ fn append_bounded(
     Ok(())
 }
 
+fn find_frame_end(buffer: &[u8], start: usize, scan_pos: usize) -> Option<(usize, usize)> {
+    let mut i = scan_pos.max(start);
+    while i < buffer.len() {
+        match buffer[i] {
+            b'\n' => {
+                if i > start && buffer[i - 1] == b'\n' {
+                    return Some((i - 1, 2));
+                }
+                if i >= start + 3
+                    && buffer[i - 3] == b'\r'
+                    && buffer[i - 2] == b'\n'
+                    && buffer[i - 1] == b'\r'
+                {
+                    return Some((i - 3, 4));
+                }
+            }
+            b'\r' => {
+                if i > start && buffer[i - 1] == b'\r' {
+                    return Some((i - 1, 2));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(test)]
 fn frame_end(buffer: &[u8]) -> Option<(usize, usize)> {
-    [
-        buffer
-            .windows(4)
-            .position(|value| value == b"\r\n\r\n")
-            .map(|index| (index, 4)),
-        buffer
-            .windows(2)
-            .position(|value| value == b"\n\n")
-            .map(|index| (index, 2)),
-        buffer
-            .windows(2)
-            .position(|value| value == b"\r\r")
-            .map(|index| (index, 2)),
-    ]
-    .into_iter()
-    .flatten()
-    .min_by_key(|(index, _)| *index)
+    find_frame_end(buffer, 0, 0)
 }
 
 fn stable_idempotency_key(session: &str, turn: &str, body: &[u8]) -> String {
@@ -6008,5 +6092,64 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
             ProviderFailureReason::Protocol
         );
         assert_eq!(client.requests.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn responses_sse_decoder_handles_split_delimiters_and_compaction() {
+        let mut decoder = ResponsesSseDecoder::new("gpt-test", "session");
+        let mut stream = String::new();
+        stream.push_str("event: response.created\r\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\",\"output\":[]}}\r\n\r\n");
+        stream.push_str("event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}\n\n");
+        stream.push_str("data: {\"type\":\"response.content_part.added\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\"}}\r\r");
+        for i in 0..80 {
+            stream.push_str(&format!(
+                "event: response.output_text.delta\r\ndata: {{\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"chunk-{i}-{}\"}}\r\n\r\n",
+                "a".repeat(64)
+            ));
+        }
+        let mut events = Vec::new();
+        for chunk in stream.as_bytes().chunks(3) {
+            decoder.push(chunk).unwrap();
+            loop {
+                while let Some(ev) = decoder.pop_event() {
+                    events.push(ev);
+                }
+                decoder.process_pending().unwrap();
+                if decoder.peek_event().is_none() {
+                    break;
+                }
+            }
+        }
+        assert_eq!(events.len(), 81);
+    }
+
+    #[test]
+    fn responses_sse_decoder_handles_multiline_payload_and_reclaims_prefix() {
+        let mut decoder = ResponsesSseDecoder::new("gpt-test", "session");
+        decoder.buffer = Zeroizing::new(Vec::with_capacity(64 * 1024));
+        let capacity = decoder.buffer.capacity();
+        let multiline = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\n",
+            "data: \"response\":{\"id\":\"resp_1\",\n",
+            "data: \"status\":\"in_progress\",\"output\":[]}}\n\n",
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+            "event: response.content_part.added\n",
+            "data: {\"type\":\"response.content_part.added\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\"}}\n\n",
+        );
+        decoder.push(multiline.as_bytes()).unwrap();
+        let mut burst = String::with_capacity(64 * 1024);
+        burst.push_str("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"");
+        burst.push_str(&"a".repeat(20 * 1024));
+        burst.push_str("\"}\n\n");
+        burst.push_str("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"");
+        burst.push_str(&"b".repeat(40 * 1024));
+        decoder.push(burst.as_bytes()).unwrap();
+        assert!(decoder.pop_event().is_some());
+        assert!(decoder.pop_event().is_some());
+        decoder.process_pending().unwrap();
+        decoder.push(&vec![b'c'; 8 * 1024]).unwrap();
+        assert_eq!(decoder.buffer.capacity(), capacity);
     }
 }
