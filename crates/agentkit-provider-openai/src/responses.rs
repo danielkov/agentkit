@@ -1422,21 +1422,31 @@ fn value_contains_sensitive_key(value: &Value) -> bool {
     }
 }
 
+fn metadata_contains_sensitive_key(metadata: &MetadataMap) -> bool {
+    metadata.iter().any(|(k, v)| {
+        k == "encrypted_content"
+            || k == CONTINUATION_METADATA
+            || k == GENERATED_IMAGE_METADATA
+            || value_contains_sensitive_key(v)
+    })
+}
+
 fn part_is_cacheable(item_kind: ItemKind, part: &Part) -> bool {
     match part {
         Part::Reasoning(reasoning) => reasoning.metadata.is_empty(),
         Part::ToolCall(call) => {
-            !call.metadata.contains_key(CONTINUATION_METADATA)
+            !metadata_contains_sensitive_key(&call.metadata)
                 && !value_contains_sensitive_key(&call.input)
         }
         Part::Media(media) => {
-            item_kind != ItemKind::Assistant
-                && !media.metadata.contains_key(CONTINUATION_METADATA)
-                && !media.metadata.contains_key(GENERATED_IMAGE_METADATA)
+            item_kind != ItemKind::Assistant && !metadata_contains_sensitive_key(&media.metadata)
         }
-        Part::Structured(structured) => !value_contains_sensitive_key(&structured.value),
+        Part::Structured(structured) => {
+            !metadata_contains_sensitive_key(&structured.metadata)
+                && !value_contains_sensitive_key(&structured.value)
+        }
         Part::ToolResult(result) => {
-            if result.metadata.contains_key(CONTINUATION_METADATA) {
+            if metadata_contains_sensitive_key(&result.metadata) {
                 return false;
             }
             match &result.output {
@@ -1444,14 +1454,21 @@ fn part_is_cacheable(item_kind: ItemKind, part: &Part) -> bool {
                     .iter()
                     .all(|nested| part_is_cacheable(ItemKind::Tool, nested)),
                 ToolOutput::Structured(value) => !value_contains_sensitive_key(value),
-                ToolOutput::Text(_) | ToolOutput::Files(_) => true,
+                ToolOutput::Files(files) => files
+                    .iter()
+                    .all(|file| !metadata_contains_sensitive_key(&file.metadata)),
+                ToolOutput::Text(_) => true,
             }
         }
-        Part::Custom(custom) => custom
-            .value
-            .as_ref()
-            .is_none_or(|v| !value_contains_sensitive_key(v)),
-        Part::Text(_) | Part::File(_) => true,
+        Part::Custom(custom) => {
+            !metadata_contains_sensitive_key(&custom.metadata)
+                && custom
+                    .value
+                    .as_ref()
+                    .is_none_or(|v| !value_contains_sensitive_key(v))
+        }
+        Part::Text(text) => !metadata_contains_sensitive_key(&text.metadata),
+        Part::File(file) => !metadata_contains_sensitive_key(&file.metadata),
     }
 }
 
@@ -8145,6 +8162,47 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
         assert_eq!(cache.cached_item_count(), 0);
         assert!(cache.tools.is_empty());
         assert!(cache.toolset.is_none());
+
+        // Sensitive metadata on nested TextPart (ToolOutput::Parts) and FilePart
+        // (ToolOutput::Files) must also be excluded from the non-zeroizing cache.
+        let mut sensitive_text = TextPart::new("result");
+        sensitive_text
+            .metadata
+            .insert("encrypted_content".into(), json!("sensitive"));
+        let mut sensitive_file = agentkit_core::FilePart::new(DataRef::inline_text("hello"));
+        sensitive_file
+            .metadata
+            .insert("encrypted_content".into(), json!("sensitive-file"));
+        let nested_meta_req = TurnRequest {
+            session_id: SessionId::new("session"),
+            turn_id: TurnId::new("t1b"),
+            transcript: vec![
+                Arc::new(Item::new(
+                    ItemKind::Tool,
+                    vec![Part::ToolResult(agentkit_core::ToolResultPart::success(
+                        "call_2",
+                        ToolOutput::Parts(vec![Part::Text(sensitive_text)]),
+                    ))],
+                )),
+                Arc::new(Item::new(
+                    ItemKind::Tool,
+                    vec![Part::ToolResult(agentkit_core::ToolResultPart::success(
+                        "call_3",
+                        ToolOutput::Files(vec![sensitive_file]),
+                    ))],
+                )),
+            ],
+            available_tools: Arc::from([]),
+            cache: None,
+            metadata: MetadataMap::new(),
+        };
+        let mut meta_cache = ResponsesWireCache::default();
+        let cached_meta =
+            encode_request_bound_bytes_cached(&cfg, &nested_meta_req, None, &mut meta_cache)
+                .unwrap();
+        let uncached_meta = encode_request_bound_bytes(&cfg, &nested_meta_req, None).unwrap();
+        assert_eq!(cached_meta.as_slice(), uncached_meta.as_slice());
+        assert_eq!(meta_cache.cached_item_count(), 0);
 
         // Enforce max_request_bytes while staging fragments: first two valid
         // 300-byte items together exceed max_request_bytes (512) and stop

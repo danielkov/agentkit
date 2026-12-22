@@ -468,12 +468,6 @@ struct CachedPlainItem {
     bytes: Arc<[u8]>,
 }
 
-impl CachedPlainItem {
-    fn cost(&self) -> usize {
-        ENTRY_OVERHEAD_BYTES.saturating_add(self.bytes.len())
-    }
-}
-
 #[derive(Clone)]
 struct CachedToolPart {
     resolved_name: Box<str>,
@@ -481,19 +475,10 @@ struct CachedToolPart {
     bytes: Arc<[u8]>,
 }
 
-impl CachedToolPart {
-    fn cost(&self) -> usize {
-        std::mem::size_of::<Self>()
-            .saturating_add(self.resolved_name.len())
-            .saturating_add(self.bytes.len())
-    }
-}
-
 #[derive(Clone)]
 struct CachedToolItem {
     weak: Weak<Item>,
     parts: Vec<CachedToolPart>,
-    total_cost: usize,
 }
 
 #[derive(Clone)]
@@ -535,10 +520,43 @@ impl CachedGeminiItem {
         }
     }
 
-    fn cost(&self) -> usize {
+    /// Computes the incremental memory cost of retaining `self`, deduplicating
+    /// only `Arc<[u8]>` buffers already present in `seen_buffers` while always
+    /// charging per-slot overhead and separately owned metadata.
+    fn incremental_cost(&self, seen_buffers: &HashSet<usize>) -> usize {
+        let mut cost = ENTRY_OVERHEAD_BYTES;
         match self {
-            Self::Plain(p) => p.cost(),
-            Self::Tool(t) => t.total_cost,
+            Self::Plain(p) => {
+                let ptr = Arc::as_ptr(&p.bytes) as *const () as usize;
+                if !seen_buffers.contains(&ptr) {
+                    cost = cost.saturating_add(p.bytes.len());
+                }
+            }
+            Self::Tool(t) => {
+                for part in &t.parts {
+                    cost = cost
+                        .saturating_add(std::mem::size_of::<CachedToolPart>())
+                        .saturating_add(part.resolved_name.len());
+                    let ptr = Arc::as_ptr(&part.bytes) as *const () as usize;
+                    if !seen_buffers.contains(&ptr) {
+                        cost = cost.saturating_add(part.bytes.len());
+                    }
+                }
+            }
+        }
+        cost
+    }
+
+    fn record_buffers(&self, seen_buffers: &mut HashSet<usize>) {
+        match self {
+            Self::Plain(p) => {
+                seen_buffers.insert(Arc::as_ptr(&p.bytes) as *const () as usize);
+            }
+            Self::Tool(t) => {
+                for part in &t.parts {
+                    seen_buffers.insert(Arc::as_ptr(&part.bytes) as *const () as usize);
+                }
+            }
         }
     }
 }
@@ -1123,7 +1141,6 @@ pub(crate) fn encode_request_bytes_cached(
                         append_only = false;
                     }
                     let mut cached_parts = Vec::with_capacity(item.parts.len());
-                    let mut total_cost = ENTRY_OVERHEAD_BYTES;
                     for (part, &(name, has_id, order)) in item.parts.iter().zip(&resolved) {
                         let Part::ToolResult(result) = part else {
                             unreachable!("validated above");
@@ -1152,18 +1169,15 @@ pub(crate) fn encode_request_bytes_cached(
                                 tool_order: order,
                             },
                         );
-                        let cached_part = CachedToolPart {
+                        cached_parts.push(CachedToolPart {
                             resolved_name: name.into(),
                             resolved_has_id: has_id,
                             bytes,
-                        };
-                        total_cost = total_cost.saturating_add(cached_part.cost());
-                        cached_parts.push(cached_part);
+                        });
                     }
                     let entry = CachedToolItem {
                         weak: Arc::downgrade(item),
                         parts: cached_parts,
-                        total_cost,
                     };
                     resolved_items[tx_idx] = Some(CachedGeminiItem::Tool(entry));
                     newly_encoded_by_ptr.entry(key).or_insert(tx_idx);
@@ -1173,11 +1187,15 @@ pub(crate) fn encode_request_bytes_cached(
     }
 
     // Compute exact deduplicated item admission plan BEFORE tool budgeting.
+    // Deduplicate only actual shared `Arc<[u8]>` payload buffers (never
+    // distinct resolved variants that happen to share an `Arc<Item>` pointer).
     let (admitted_positions, admitted_by_ptr, admitted_items_bytes) = if append_only {
         let mut extra_slots: Vec<(Option<usize>, PositionSlot)> = Vec::new();
         let mut bytes = cache.items_bytes;
         let mut count = cache.positions.len();
-        let mut seen_new: HashSet<usize> = HashSet::new();
+        let mut seen_new_keys: HashSet<usize> = HashSet::new();
+        let mut seen_buffers: HashSet<usize> = HashSet::new();
+        let mut seeded_existing_buffers = false;
 
         for (tx_idx, item) in request.transcript.iter().enumerate().skip(prefix_len) {
             if count >= cache.max_items {
@@ -1186,16 +1204,21 @@ pub(crate) fn encode_request_bytes_cached(
             let key = Arc::as_ptr(item) as usize;
             let (insert_key, slot) = if let Some(entry) = resolved_items[tx_idx].clone() {
                 let already_indexed =
-                    cache.items_by_ptr.contains_key(&key) || seen_new.contains(&key);
-                let cost = if already_indexed {
-                    ENTRY_OVERHEAD_BYTES
-                } else {
-                    entry.cost()
-                };
+                    cache.items_by_ptr.contains_key(&key) || seen_new_keys.contains(&key);
+                if already_indexed && !seeded_existing_buffers {
+                    for slot in &cache.positions {
+                        if let PositionSlot::Cached(existing) = slot {
+                            existing.record_buffers(&mut seen_buffers);
+                        }
+                    }
+                    seeded_existing_buffers = true;
+                }
+                let cost = entry.incremental_cost(&seen_buffers);
                 if bytes.saturating_add(cost) <= cache.max_bytes {
                     bytes = bytes.saturating_add(cost);
+                    entry.record_buffers(&mut seen_buffers);
                     if !already_indexed {
-                        seen_new.insert(key);
+                        seen_new_keys.insert(key);
                         (Some(key), PositionSlot::Cached(entry))
                     } else {
                         (None, PositionSlot::Cached(entry))
@@ -1219,6 +1242,7 @@ pub(crate) fn encode_request_bytes_cached(
     } else {
         let mut next_positions = Vec::new();
         let mut next_by_ptr = HashMap::new();
+        let mut seen_buffers: HashSet<usize> = HashSet::new();
         let mut bytes = 0usize;
 
         for (tx_idx, item) in request.transcript.iter().enumerate() {
@@ -1238,14 +1262,11 @@ pub(crate) fn encode_request_bytes_cached(
 
             if let Some(entry) = candidate {
                 let already_indexed = next_by_ptr.contains_key(&key);
-                let cost = if already_indexed {
-                    ENTRY_OVERHEAD_BYTES
-                } else {
-                    entry.cost()
-                };
+                let cost = entry.incremental_cost(&seen_buffers);
                 if bytes.saturating_add(cost) <= cache.max_bytes {
                     let slot_idx = next_positions.len();
                     bytes = bytes.saturating_add(cost);
+                    entry.record_buffers(&mut seen_buffers);
                     next_positions.push(PositionSlot::Cached(entry));
                     if !already_indexed {
                         next_by_ptr.insert(key, slot_idx);
@@ -2735,5 +2756,65 @@ mod tests {
         .ok()
         .unwrap();
         assert!(budget_cache.toolset.is_some());
+
+        // Distinct resolved tool-result variants sharing an Arc<Item> pointer
+        // own separate buffers and must both be charged against cache.max_bytes.
+        let shared_result = Arc::new(Item::new(
+            ItemKind::Tool,
+            vec![Part::ToolResult(ToolResultPart::success(
+                "call_1",
+                ToolOutput::text("z".repeat(1200)),
+            ))],
+        ));
+        let shared_variant_req = TurnRequest {
+            session_id: SessionId::new("s"),
+            turn_id: TurnId::new("t4"),
+            transcript: vec![
+                Arc::new(Item::new(
+                    ItemKind::Assistant,
+                    vec![Part::ToolCall(ToolCallPart::new(
+                        "call_1",
+                        "read",
+                        json!({}),
+                    ))],
+                )),
+                Arc::clone(&shared_result),
+                Arc::new(Item::new(
+                    ItemKind::Assistant,
+                    vec![Part::ToolCall(ToolCallPart::new(
+                        "call_1",
+                        "search",
+                        json!({}),
+                    ))],
+                )),
+                Arc::clone(&shared_result),
+            ],
+            available_tools: Arc::from([]),
+            cache: None,
+            metadata: MetadataMap::new(),
+        };
+        // Budget accommodates the two small assistant calls (~200B each) plus
+        // ONE ~1350B resolved tool-result variant, NOT two (~2700B).
+        let mut variant_cache = WireFragmentCache::with_limits(2400, 32);
+        let gemini_cfg = GeminiConfig::new("k", "gemini-2.5-flash").unwrap();
+        let cached_var = encode_request_bytes_cached(
+            &gemini_cfg,
+            &shared_variant_req,
+            1024 * 1024,
+            &mut variant_cache,
+        )
+        .ok()
+        .unwrap();
+        let uncached_var = encode_request_bytes(&gemini_cfg, &shared_variant_req, 1024 * 1024)
+            .ok()
+            .unwrap();
+        assert_eq!(cached_var, uncached_var);
+        let cached_tool_slots = variant_cache
+            .positions
+            .iter()
+            .filter(|slot| matches!(slot, PositionSlot::Cached(CachedGeminiItem::Tool(_))))
+            .count();
+        assert_eq!(cached_tool_slots, 1);
+        assert!(variant_cache.items_bytes <= variant_cache.max_bytes);
     }
 }
