@@ -2693,3 +2693,86 @@ fn stale_check_borrows_strings_preserves_null_precedence_and_validates_skipped_f
     // Out-of-range skipped number must still be rejected as invalid WebSocket JSON.
     assert!(check_stale_frame(r#"{"response_id":"resp-new","extra":1e400}"#, &completed).is_err());
 }
+
+#[test]
+fn upgrade_client_does_not_pool_rejected_keep_alive_connection_across_runtimes() {
+    let (endpoint, peer) = server(|listener| {
+        // First connection: reject with keep-alive and hold open briefly so a pooled
+        // client would try to reuse it on the second runtime.
+        let mut first_stream = accept(&listener);
+        let mut req = vec![0u8; 4096];
+        let _ = first_stream.read(&mut req);
+        first_stream
+            .write_all(
+                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
+            )
+            .unwrap();
+        first_stream.flush().unwrap();
+
+        // Second connection: accept WebSocket upgrade on a fresh TCP socket and finish a turn.
+        let mut ws = socket(&listener);
+        let _ = ws.read().unwrap();
+        for event in SUCCESS.split("\n\n").filter(|e| !e.trim().is_empty()) {
+            let data = event
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap();
+            ws.send(tungstenite::Message::Text(data.into())).unwrap();
+        }
+        ws.close(None).ok();
+        drop(first_stream);
+    });
+
+    let config = OpenAIResponsesConfig::new("test-key", "gpt-test")
+        .with_endpoint(endpoint)
+        .with_transport(OpenAIResponsesTransport::WebSocket)
+        .with_websocket_no_proxy(true);
+    let client = Http::new(reqwest::Client::builder().no_proxy().build().unwrap());
+    let adapter = OpenAIResponsesAdapter::with_client(config, client);
+
+    // First current-thread runtime receives the keep-alive rejection and stays parked.
+    let first_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let first_err = first_rt.block_on(async {
+        let mut session = adapter
+            .start_session(SessionConfig::new("session-1"))
+            .await
+            .unwrap();
+        tokio::time::timeout(WAIT, session.begin_turn(request(), None))
+            .await
+            .unwrap()
+    });
+    assert!(first_err.is_err());
+
+    // Second current-thread runtime must open a fresh socket rather than hanging on
+    // a pooled connection driven by the parked first runtime.
+    let second_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let ok = second_rt.block_on(async {
+        let mut session = adapter
+            .start_session(SessionConfig::new("session-2"))
+            .await
+            .unwrap();
+        let mut turn = tokio::time::timeout(WAIT, session.begin_turn(request(), None))
+            .await
+            .unwrap()
+            .unwrap();
+        while let Some(ev) = tokio::time::timeout(WAIT, turn.next_event(None))
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            if matches!(ev, ModelTurnEvent::Finished(_)) {
+                return true;
+            }
+        }
+        false
+    });
+    assert!(ok);
+    drop(first_rt);
+    peer.join().unwrap();
+}

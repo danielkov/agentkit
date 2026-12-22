@@ -442,6 +442,71 @@ fn serialize_request(
     Ok(request)
 }
 
+#[derive(PartialEq, Eq)]
+struct ProxyEnvSnapshot([Option<std::ffi::OsString>; 9]);
+
+impl ProxyEnvSnapshot {
+    fn current() -> Self {
+        const KEYS: [&str; 9] = [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "NO_PROXY",
+            "no_proxy",
+            "REQUEST_METHOD",
+        ];
+        Self(KEYS.map(std::env::var_os))
+    }
+}
+
+pub(super) struct CachedUpgradeClient {
+    proxy_env: Option<ProxyEnvSnapshot>,
+    client: reqwest::Client,
+}
+
+fn websocket_upgrade_client(
+    slot: &Mutex<Option<CachedUpgradeClient>>,
+    no_proxy: bool,
+) -> Result<reqwest::Client, AttemptFailure> {
+    let proxy_env = (!no_proxy).then(ProxyEnvSnapshot::current);
+    {
+        let guard = slot
+            .lock()
+            .map_err(|_| protocol_failure("WebSocket client lock poisoned"))?;
+        if let Some(cached) = guard.as_ref()
+            && cached.proxy_env == proxy_env
+        {
+            return Ok(cached.client.clone());
+        }
+    }
+    let builder = reqwest::Client::builder()
+        .http1_only()
+        .pool_max_idle_per_host(0)
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .connect_timeout(HANDSHAKE_TIMEOUT)
+        .timeout(HANDSHAKE_TIMEOUT);
+    let builder = if no_proxy {
+        builder.no_proxy()
+    } else {
+        builder
+    };
+    let client = builder
+        .build()
+        .map_err(|_| protocol_failure("could not build WebSocket upgrade client"))?;
+    let mut guard = slot
+        .lock()
+        .map_err(|_| protocol_failure("WebSocket client lock poisoned"))?;
+    *guard = Some(CachedUpgradeClient {
+        proxy_env,
+        client: client.clone(),
+    });
+    Ok(client)
+}
+
 async fn connect(
     context: &mut ResponsesRequestContext,
     mut headers: HeaderMap,
@@ -461,20 +526,8 @@ async fn connect(
         "sec-websocket-key",
         HeaderValue::from_str(&key).map_err(|_| protocol_failure("invalid WebSocket nonce"))?,
     );
-    let client = reqwest::Client::builder()
-        .http1_only()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .connect_timeout(HANDSHAKE_TIMEOUT)
-        .timeout(HANDSHAKE_TIMEOUT);
-    let client = if context.config.websocket_no_proxy {
-        client.no_proxy()
-    } else {
-        client
-    };
-    let client = client
-        .build()
-        .map_err(|_| protocol_failure("could not build WebSocket upgrade client"))?;
+    let client =
+        websocket_upgrade_client(&context.websocket_client, context.config.websocket_no_proxy)?;
     context.tracker.accounting.attempts = context.tracker.accounting.attempts.saturating_add(1);
     // HTTP/1 upgrade on https uses reqwest's existing rustls trust/proxy stack;
     // it is the same wire operation as connecting to the corresponding wss URL.

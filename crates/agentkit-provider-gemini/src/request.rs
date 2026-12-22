@@ -135,30 +135,35 @@ pub(crate) fn build_request_body(
     // instructions and live function declarations match what the cache owns in
     // both directions before omitting those wire fields.
     if let Some(cached) = active_cached_content {
-        let expected_system: Vec<Value> = config
-            .cached_system_instructions
-            .iter()
-            .map(|text| json!({ "text": text }))
-            .collect();
-        if system_parts != expected_system {
+        let system_matches = system_parts.len() == config.cached_system_instructions.len()
+            && system_parts
+                .iter()
+                .zip(&config.cached_system_instructions)
+                .all(|(part, expected)| {
+                    part.as_object().is_some_and(|obj| {
+                        obj.len() == 1
+                            && obj.get("text").and_then(Value::as_str) == Some(expected.as_str())
+                    })
+                });
+        if !system_matches {
             return Err(BuildError::CacheViolation(
                 "transcript system/developer/context instructions do not match cached_system_instructions; update cached_system_instructions or disable caching for this turn".into(),
             ));
         }
-        let live_tools: BTreeSet<String> = request
+        let live_tools: BTreeSet<&str> = request
             .available_tools
             .iter()
-            .map(|spec| spec.name.to_string())
+            .map(|spec| spec.name.0.as_str())
             .collect();
         let mut uncovered = Vec::new();
         let mut schema_mismatches = Vec::new();
         for spec in &request.available_tools {
-            let name = spec.name.to_string();
-            match config.cached_tools.get(&name) {
+            let name = spec.name.0.as_str();
+            match config.cached_tools.get(name) {
                 None => uncovered.push(name),
                 Some(cached_spec)
-                    if build_function_declaration(spec)
-                        != build_function_declaration(cached_spec) =>
+                    if FunctionDeclaration::from_spec(spec)
+                        != FunctionDeclaration::from_spec(cached_spec) =>
                 {
                     schema_mismatches.push(name);
                 }
@@ -178,19 +183,16 @@ pub(crate) fn build_request_body(
             )));
         }
         if !config.allow_unadvertised_cached_tools {
-            let unavailable: Vec<&String> = config
+            let unavailable: Vec<&str> = config
                 .cached_tools
                 .keys()
-                .filter(|name| !live_tools.contains(*name))
+                .map(String::as_str)
+                .filter(|name| !live_tools.contains(name))
                 .collect();
             if !unavailable.is_empty() {
                 return Err(BuildError::CacheViolation(format!(
                     "cannot attach cachedContent advertising functions unavailable in this turn: {} (set with_unadvertised_cached_tools(true) if backed by dispatch-only tools)",
-                    unavailable
-                        .into_iter()
-                        .map(String::as_str)
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    unavailable.join(", ")
                 )));
             }
         }
@@ -710,19 +712,31 @@ fn tool_output_to_gemini(
     }
 }
 
+#[derive(PartialEq, serde::Serialize)]
+struct FunctionDeclaration<'a> {
+    name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<&'a str>,
+    #[serde(
+        rename = "parametersJsonSchema",
+        skip_serializing_if = "Option::is_none"
+    )]
+    parameters_json_schema: Option<&'a Value>,
+}
+
+impl<'a> FunctionDeclaration<'a> {
+    fn from_spec(spec: &'a ToolSpec) -> Self {
+        Self {
+            name: spec.name.0.as_str(),
+            description: (!spec.description.is_empty()).then_some(spec.description.as_str()),
+            parameters_json_schema: (!spec.input_schema.is_null()).then_some(&spec.input_schema),
+        }
+    }
+}
+
 fn build_function_declaration(spec: &ToolSpec) -> Value {
-    let mut decl = Map::new();
-    decl.insert("name".into(), Value::String(spec.name.to_string()));
-    if !spec.description.is_empty() {
-        decl.insert(
-            "description".into(),
-            Value::String(spec.description.clone()),
-        );
-    }
-    if !spec.input_schema.is_null() {
-        decl.insert("parametersJsonSchema".into(), spec.input_schema.clone());
-    }
-    Value::Object(decl)
+    let decl = FunctionDeclaration::from_spec(spec);
+    serde_json::to_value(&decl).expect("FunctionDeclaration serialization is infallible")
 }
 
 fn part_kind(part: &Part) -> PartKind {

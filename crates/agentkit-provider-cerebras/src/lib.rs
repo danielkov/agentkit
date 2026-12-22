@@ -373,22 +373,39 @@ impl RequestExecutor {
         .await
     }
 
-    async fn read_response_bytes(&self, response: HttpResponse) -> Result<Bytes, HttpError> {
+    async fn read_response_vec(&self, response: HttpResponse) -> Result<Vec<u8>, HttpError> {
+        const MAX_PREALLOC: usize = 16 * 1024 * 1024;
         let timeout = self.attempt_timeout();
         let idle = self
             .resilience
             .as_ref()
             .and_then(|config| config.stream_idle_timeout);
+        let hint = response
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|n| n.min(MAX_PREALLOC))
+            .unwrap_or(0);
         run_bounded(
             async {
                 let mut body = response.bytes_stream();
+                let mut idle_timer = StreamIdleTimer::new();
                 let mut bytes = Vec::new();
-                while let Some(chunk) =
-                    next_body_chunk_bounded(&mut body, idle, self.deadline.as_ref()).await?
+                while let Some(chunk) = idle_timer
+                    .next_chunk(&mut body, idle, self.deadline.as_ref())
+                    .await?
                 {
-                    bytes.extend_from_slice(&chunk);
+                    if !chunk.is_empty() {
+                        let next_len = bytes.len().saturating_add(chunk.len());
+                        if next_len > bytes.capacity() && hint > next_len {
+                            let target = hint.min(next_len.saturating_mul(2));
+                            bytes.reserve(target.saturating_sub(bytes.len()));
+                        }
+                        bytes.extend_from_slice(&chunk);
+                    }
                 }
-                Ok(Bytes::from(bytes))
+                Ok(bytes)
             },
             timeout,
             self.deadline.as_ref(),
@@ -397,13 +414,17 @@ impl RequestExecutor {
         .await
     }
 
+    async fn read_response_bytes(&self, response: HttpResponse) -> Result<Bytes, HttpError> {
+        self.read_response_vec(response).await.map(Bytes::from)
+    }
+
     #[cfg(feature = "batch")]
     pub(crate) async fn read_response_text(
         &self,
         response: HttpResponse,
     ) -> Result<String, HttpError> {
-        let bytes = self.read_response_bytes(response).await?;
-        String::from_utf8(bytes.to_vec()).map_err(HttpError::body)
+        let bytes = self.read_response_vec(response).await?;
+        String::from_utf8(bytes).map_err(HttpError::body)
     }
 
     pub(crate) async fn execute<F>(&self, build: F) -> Result<HttpResponse, HttpError>

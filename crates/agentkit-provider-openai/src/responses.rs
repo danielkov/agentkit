@@ -382,6 +382,7 @@ pub enum OpenAIResponsesError {
 pub struct OpenAIResponsesAdapter {
     client: Http,
     config: Arc<OpenAIResponsesConfig>,
+    websocket_client: Arc<Mutex<Option<websocket::CachedUpgradeClient>>>,
 }
 
 impl OpenAIResponsesAdapter {
@@ -404,6 +405,7 @@ impl OpenAIResponsesAdapter {
         Self {
             client,
             config: Arc::new(config),
+            websocket_client: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -433,6 +435,7 @@ impl ModelAdapter for OpenAIResponsesAdapter {
         Ok(OpenAIResponsesSession {
             client: self.client.clone(),
             config: self.config.clone(),
+            websocket_client: self.websocket_client.clone(),
             session: config,
             retry_observer: None,
             websocket: Arc::new(Mutex::new(websocket::Session::default())),
@@ -450,6 +453,7 @@ impl ModelAdapter for OpenAIResponsesAdapter {
 pub struct OpenAIResponsesSession {
     client: Http,
     config: Arc<OpenAIResponsesConfig>,
+    websocket_client: Arc<Mutex<Option<websocket::CachedUpgradeClient>>>,
     session: SessionConfig,
     retry_observer: Option<Arc<dyn RetryObserver>>,
     websocket: Arc<Mutex<websocket::Session>>,
@@ -513,15 +517,11 @@ impl ModelSession for OpenAIResponsesSession {
                 } => http_loop_error(error),
                 _ => local_error(ProviderFailureReason::Authentication),
             })?;
-            let mut value = encode_request_bound(&self.config, &request, auth.binding())
-                .map_err(|_| local_error(ProviderFailureReason::InvalidRequest))?;
-            // Serialize once. Every status, transport, and stream retry reuses these exact bytes.
-            let body = agentkit_http::Bytes::from_owner(Zeroizing::new(
-                serde_json::to_vec(&value)
-                    .map_err(OpenAIResponsesError::Serialize)
+            // Encode and serialize once. Every status, transport, and stream retry reuses these exact bytes.
+            let body = agentkit_http::Bytes::from_owner(
+                encode_request_bound_bytes(&self.config, &request, auth.binding())
                     .map_err(|_| local_error(ProviderFailureReason::InvalidRequest))?,
-            ));
-            zeroize_encrypted_content(&mut value);
+            );
             let idempotency_key = stable_idempotency_key(
                 &self.session.session_id.to_string(),
                 &request.turn_id.to_string(),
@@ -552,6 +552,7 @@ impl ModelSession for OpenAIResponsesSession {
             ResponsesRequestContext {
                 client: self.client.clone(),
                 config: self.config.clone(),
+                websocket_client: self.websocket_client.clone(),
                 body,
                 idempotency_key,
                 session_id: request.session_id.to_string(),
@@ -1012,7 +1013,44 @@ fn part_has_continuation_metadata(part: &Part) -> bool {
     }
 }
 
-fn encode_request_bound(
+struct BoundedCountingWriter {
+    bytes: usize,
+    limit: usize,
+}
+
+impl std::io::Write for BoundedCountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.bytes = self.bytes.saturating_add(buf.len());
+        if self.bytes > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "byte limit exceeded",
+            ));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn check_serialized_len_within(
+    value: &Value,
+    limit: usize,
+    field: &str,
+) -> Result<(), OpenAIResponsesError> {
+    let mut counter = BoundedCountingWriter { bytes: 0, limit };
+    match serde_json::to_writer(&mut counter, value) {
+        Ok(()) => Ok(()),
+        Err(_) if counter.bytes > limit => Err(invalid_request(format!(
+            "Responses {field} exceeds {limit} bytes"
+        ))),
+        Err(err) => Err(OpenAIResponsesError::Serialize(err)),
+    }
+}
+
+fn build_request_value(
     config: &OpenAIResponsesConfig,
     request: &TurnRequest,
     authentication_binding: Option<&str>,
@@ -1046,9 +1084,11 @@ fn encode_request_bound(
                 config.limits.max_text_bytes,
                 "tool description",
             )?;
-            let schema = serde_json::to_string(&tool.input_schema)
-                .map_err(OpenAIResponsesError::Serialize)?;
-            validate_request_field(&schema, config.limits.max_text_bytes, "tool input schema")?;
+            check_serialized_len_within(
+                &tool.input_schema,
+                config.limits.max_text_bytes,
+                "tool input schema",
+            )?;
             Ok(json!({
                 "type": "function",
                 "name": tool.name.0,
@@ -1087,16 +1127,71 @@ fn encode_request_bound(
         body.insert("max_output_tokens".into(), Value::from(value));
     }
     apply_prompt_cache(&mut body, request, config.profile)?;
-    let value = Value::Object(body);
-    let encoded =
-        Zeroizing::new(serde_json::to_vec(&value).map_err(OpenAIResponsesError::Serialize)?);
-    if encoded.len() > config.limits.max_request_bytes {
-        return Err(invalid_request(format!(
-            "Responses serialized request exceeds {} bytes",
-            config.limits.max_request_bytes
-        )));
+    Ok(Value::Object(body))
+}
+
+fn encode_request_bound(
+    config: &OpenAIResponsesConfig,
+    request: &TurnRequest,
+    authentication_binding: Option<&str>,
+) -> Result<Value, OpenAIResponsesError> {
+    let mut value = build_request_value(config, request, authentication_binding)?;
+    if let Err(err) = check_serialized_len_within(
+        &value,
+        config.limits.max_request_bytes,
+        "serialized request",
+    ) {
+        zeroize_encrypted_content(&mut value);
+        return Err(err);
     }
     Ok(value)
+}
+
+struct BoundedZeroizingWriter {
+    buf: Zeroizing<Vec<u8>>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl std::io::Write for BoundedZeroizingWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "byte limit exceeded",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn encode_request_bound_bytes(
+    config: &OpenAIResponsesConfig,
+    request: &TurnRequest,
+    authentication_binding: Option<&str>,
+) -> Result<Zeroizing<Vec<u8>>, OpenAIResponsesError> {
+    let mut value = build_request_value(config, request, authentication_binding)?;
+    let mut writer = BoundedZeroizingWriter {
+        buf: Zeroizing::new(Vec::new()),
+        limit: config.limits.max_request_bytes,
+        exceeded: false,
+    };
+    let result = serde_json::to_writer(&mut writer, &value);
+    zeroize_encrypted_content(&mut value);
+    match result {
+        Ok(()) => Ok(writer.buf),
+        Err(_) if writer.exceeded => Err(invalid_request(format!(
+            "Responses serialized request exceeds {} bytes",
+            config.limits.max_request_bytes
+        ))),
+        Err(err) => Err(OpenAIResponsesError::Serialize(err)),
+    }
 }
 
 fn encode_item(
@@ -1451,19 +1546,74 @@ fn media_data_url(
 
 fn validate_data_url(value: &str, mime_type: &str) -> Result<(), OpenAIResponsesError> {
     let payload = value
-        .strip_prefix(&format!("data:{mime_type};base64,"))
+        .strip_prefix("data:")
+        .and_then(|rest| rest.strip_prefix(mime_type))
+        .and_then(|rest| rest.strip_prefix(";base64,"))
         .filter(|payload| !payload.is_empty())
         .ok_or_else(|| invalid_request("Responses media data URL is not canonical base64"))?;
     validate_base64(payload, "media data URL")
 }
 
+const fn base64_decode_table() -> [u8; 256] {
+    let mut table = [0xFFu8; 256];
+    let mut i = 0u8;
+    while i < 26 {
+        table[(b'A' + i) as usize] = i;
+        table[(b'a' + i) as usize] = i + 26;
+        i += 1;
+    }
+    let mut d = 0u8;
+    while d < 10 {
+        table[(b'0' + d) as usize] = d + 52;
+        d += 1;
+    }
+    table[b'+' as usize] = 62;
+    table[b'/' as usize] = 63;
+    table
+}
+
+const BASE64_TABLE: [u8; 256] = base64_decode_table();
+
 fn validate_base64(value: &str, field: &str) -> Result<(), OpenAIResponsesError> {
-    let decoded = STANDARD
-        .decode(value)
-        .map_err(|_| invalid_request(format!("Responses {field} is not valid base64")))?;
-    if decoded.is_empty() || STANDARD.encode(&decoded) != value {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() {
         return Err(invalid_request(format!(
             "Responses {field} is not canonical base64"
+        )));
+    }
+    if bytes.len() % 4 != 0 {
+        return Err(invalid_request(format!(
+            "Responses {field} is not valid base64"
+        )));
+    }
+    let len = bytes.len();
+    let pad = if bytes[len - 1] == b'=' {
+        if bytes[len - 2] == b'=' { 2 } else { 1 }
+    } else {
+        0
+    };
+    let data = &bytes[..len - pad];
+    for chunk in data.chunks(64) {
+        let invalid = chunk
+            .iter()
+            .fold(0u8, |acc, &b| acc | BASE64_TABLE[b as usize])
+            & 0x80;
+        if invalid != 0 {
+            return Err(invalid_request(format!(
+                "Responses {field} is not valid base64"
+            )));
+        }
+    }
+    // RFC 4648 base64 requires unused trailing bits before `=` to be zero;
+    // keep the same "is not valid base64" detail previously returned by `STANDARD.decode`.
+    if pad == 1 && (BASE64_TABLE[data[data.len() - 1] as usize] & 0x03) != 0 {
+        return Err(invalid_request(format!(
+            "Responses {field} is not valid base64"
+        )));
+    }
+    if pad == 2 && (BASE64_TABLE[data[data.len() - 1] as usize] & 0x0F) != 0 {
+        return Err(invalid_request(format!(
+            "Responses {field} is not valid base64"
         )));
     }
     Ok(())
@@ -1881,6 +2031,7 @@ impl AttemptFailure {
 struct ResponsesRequestContext {
     client: Http,
     config: Arc<OpenAIResponsesConfig>,
+    websocket_client: Arc<Mutex<Option<websocket::CachedUpgradeClient>>>,
     body: agentkit_http::Bytes,
     idempotency_key: String,
     session_id: String,
@@ -4448,20 +4599,27 @@ fn frame_end(buffer: &[u8]) -> Option<(usize, usize)> {
 }
 
 fn stable_idempotency_key(session: &str, turn: &str, body: &[u8]) -> String {
+    #[inline(always)]
+    fn update(left: &mut u64, right: &mut u64, bytes: &[u8]) {
+        let mut l = *left;
+        let mut r = *right;
+        for &byte in bytes {
+            l ^= u64::from(byte);
+            l = l.wrapping_mul(0x100000001b3);
+            r ^= l.rotate_left(17).wrapping_add(u64::from(byte));
+            r = r.wrapping_mul(0xff51afd7ed558ccd);
+        }
+        *left = l;
+        *right = r;
+    }
+
     let mut left = 0xcbf29ce484222325_u64;
     let mut right = 0x9e3779b97f4a7c15_u64;
-    for byte in session
-        .bytes()
-        .chain([0])
-        .chain(turn.bytes())
-        .chain([0])
-        .chain(body.iter().copied())
-    {
-        left ^= u64::from(byte);
-        left = left.wrapping_mul(0x100000001b3);
-        right ^= left.rotate_left(17).wrapping_add(u64::from(byte));
-        right = right.wrapping_mul(0xff51afd7ed558ccd);
-    }
+    update(&mut left, &mut right, session.as_bytes());
+    update(&mut left, &mut right, &[0]);
+    update(&mut left, &mut right, turn.as_bytes());
+    update(&mut left, &mut right, &[0]);
+    update(&mut left, &mut right, body);
     format!("agentkit-{left:016x}{right:016x}")
 }
 
@@ -6636,5 +6794,40 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
                 .push_json(br#"{"type":"response.output_text.delta","sequence_number":3,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"hello","extra":1e400}"#)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn validate_base64_matches_canonical_roundtrip() {
+        let cases = [
+            "", "A", "AA", "AAA", "====", "A===", "AA==", "AB==", "AQ==", "AR==", "AQE=", "AQF=",
+            "AQID", "AQID\n", "AQ=D", "QUFBQUFB", "+/9=", "+/8=",
+        ];
+        for case in cases {
+            let expected = STANDARD
+                .decode(case)
+                .ok()
+                .is_some_and(|decoded| !decoded.is_empty() && STANDARD.encode(&decoded) == case);
+            assert_eq!(
+                validate_base64(case, "test").is_ok(),
+                expected,
+                "mismatch for base64 input {case:?}"
+            );
+        }
+        for input in ["AB==", "AQF="] {
+            let err = validate_base64(input, "inline media").unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    OpenAIResponsesError::InvalidRequest(ref detail)
+                        if detail == "Responses inline media is not valid base64"
+                ),
+                "unexpected detail for {input}: {err:?}"
+            );
+        }
+        for len in 1..=32 {
+            let raw: Vec<u8> = (0..len).map(|i| (i * 37) as u8).collect();
+            let encoded = STANDARD.encode(&raw);
+            assert!(validate_base64(&encoded, "test").is_ok());
+        }
     }
 }

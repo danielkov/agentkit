@@ -186,6 +186,97 @@ const MAX_BATCH_LINES: usize = 50_000;
 /// Maximum bytes per line (Cerebras docs).
 const MAX_LINE_BYTES: usize = 1024 * 1024;
 
+struct BoundedLineWriter<'a> {
+    buf: &'a mut Vec<u8>,
+    written: usize,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl std::io::Write for BoundedLineWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let next = self.written.saturating_add(data.len());
+        if next > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "batch line limit exceeded",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        self.written = next;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn append_batch_line(
+    jsonl: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
+    line_value: &Value,
+    line_count: usize,
+) -> Result<(), CerebrasError> {
+    let spare = jsonl.capacity() - jsonl.len();
+    let batch_room = MAX_BATCH_BYTES.saturating_sub(jsonl.len());
+    // Write directly into `jsonl` only when it already has spare capacity for a
+    // full bounded line plus newline, so an invalid row can never trigger a
+    // reallocation of a large batch buffer before the line limit is caught.
+    if spare >= MAX_LINE_BYTES + 1 && batch_room >= MAX_LINE_BYTES + 1 {
+        let line_start = jsonl.len();
+        let mut writer = BoundedLineWriter {
+            buf: jsonl,
+            written: 0,
+            limit: MAX_LINE_BYTES,
+            exceeded: false,
+        };
+        match serde_json::to_writer(&mut writer, line_value) {
+            Ok(()) => {}
+            Err(_) if writer.exceeded => {
+                jsonl.truncate(line_start);
+                return Err(CerebrasError::Other(format!(
+                    "batch line {line_count} exceeds {MAX_LINE_BYTES} bytes"
+                )));
+            }
+            Err(e) => {
+                jsonl.truncate(line_start);
+                return Err(CerebrasError::Other(format!("batch line serialize: {e}")));
+            }
+        }
+        jsonl.push(b'\n');
+        return Ok(());
+    }
+
+    scratch.clear();
+    let mut writer = BoundedLineWriter {
+        buf: scratch,
+        written: 0,
+        limit: MAX_LINE_BYTES,
+        exceeded: false,
+    };
+    match serde_json::to_writer(&mut writer, line_value) {
+        Ok(()) => {}
+        Err(_) if writer.exceeded => {
+            return Err(CerebrasError::Other(format!(
+                "batch line {line_count} exceeds {MAX_LINE_BYTES} bytes"
+            )));
+        }
+        Err(e) => {
+            return Err(CerebrasError::Other(format!("batch line serialize: {e}")));
+        }
+    }
+    if jsonl.len().saturating_add(scratch.len()).saturating_add(1) > MAX_BATCH_BYTES {
+        return Err(CerebrasError::Other(format!(
+            "batch exceeds {MAX_BATCH_BYTES} bytes"
+        )));
+    }
+    jsonl.extend_from_slice(scratch);
+    jsonl.push(b'\n');
+    Ok(())
+}
+
 impl<'a> BatchClient<'a> {
     /// Builds a new client — normally constructed via
     /// [`crate::CerebrasAdapter::batches`].
@@ -212,7 +303,10 @@ impl<'a> BatchClient<'a> {
     where
         I: IntoIterator<Item = BatchItem>,
     {
+        let mut base_cfg = (*self.config).clone();
+        base_cfg.streaming = false;
         let mut jsonl: Vec<u8> = Vec::new();
+        let mut scratch: Vec<u8> = Vec::new();
         let mut line_count: usize = 0;
         for (custom_id, turn, overrides) in items {
             line_count += 1;
@@ -221,34 +315,21 @@ impl<'a> BatchClient<'a> {
                     "batch exceeds {MAX_BATCH_LINES} lines"
                 )));
             }
+            let override_cfg;
             let cfg = match overrides {
-                Some(ov) => ov.apply(&self.config),
-                None => {
-                    let mut c = (*self.config).clone();
-                    c.streaming = false;
-                    c
+                Some(ov) => {
+                    override_cfg = ov.apply(&self.config);
+                    &override_cfg
                 }
+                None => &base_cfg,
             };
-            let built = build_chat_body(&cfg, &turn)?;
-            let mut obj = Map::new();
+            let built = build_chat_body(cfg, &turn)?;
+            let mut obj = Map::with_capacity(4);
             obj.insert("custom_id".into(), Value::String(custom_id));
             obj.insert("method".into(), Value::String("POST".into()));
             obj.insert("url".into(), Value::String("/v1/chat/completions".into()));
             obj.insert("body".into(), built.body);
-            let line = serde_json::to_vec(&Value::Object(obj))
-                .map_err(|e| CerebrasError::Other(format!("batch line serialize: {e}")))?;
-            if line.len() > MAX_LINE_BYTES {
-                return Err(CerebrasError::Other(format!(
-                    "batch line {line_count} exceeds {MAX_LINE_BYTES} bytes"
-                )));
-            }
-            jsonl.extend_from_slice(&line);
-            jsonl.push(b'\n');
-            if jsonl.len() > MAX_BATCH_BYTES {
-                return Err(CerebrasError::Other(format!(
-                    "batch exceeds {MAX_BATCH_BYTES} bytes"
-                )));
-            }
+            append_batch_line(&mut jsonl, &mut scratch, &Value::Object(obj), line_count)?;
         }
 
         let file = FilesClient::new(self.http, self.config.clone())
@@ -394,3 +475,20 @@ struct BatchList {
 // below keeps it alive.
 #[allow(dead_code)]
 fn _marker(_session: SessionId, _turn: TurnId, _meta: MetadataMap, _spec: Vec<ToolSpec>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn oversized_batch_line_fails_without_growing_batch_buffer() {
+        let mut jsonl = vec![b'x'; 4096];
+        let capacity = jsonl.capacity();
+        let mut scratch = Vec::new();
+        let line = json!({ "body": "x".repeat(MAX_LINE_BYTES + 1) });
+        assert!(append_batch_line(&mut jsonl, &mut scratch, &line, 1).is_err());
+        assert_eq!(jsonl.len(), 4096);
+        assert_eq!(jsonl.capacity(), capacity);
+    }
+}

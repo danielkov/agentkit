@@ -433,12 +433,27 @@ fn validate_tool_name(name: &str) -> Result<(), BuildError> {
 // Strict JSON-schema validation (§4 constraints)
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn validate_strict_schema(schema: &Value) -> Result<(), BuildError> {
-    let schema_str = serde_json::to_string(schema)?;
-    if schema_str.len() > 5000 {
+    let mut counter = ByteCounter::default();
+    serde_json::to_writer(&mut counter, schema)?;
+    if counter.0 > 5000 {
         return Err(BuildError::SchemaViolation(format!(
             "schema serialized length {} exceeds 5000",
-            schema_str.len()
+            counter.0
         )));
     }
     if schema.get("type").and_then(Value::as_str) != Some("object") {
