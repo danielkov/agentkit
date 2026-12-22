@@ -683,13 +683,17 @@ impl ModelSession for GeminiSession {
         }
 
         let request_future = async {
-            let body = request::build_request_body(&config, &turn_request)?;
-            let body = serde_json::to_vec(&body)
-                .map(Bytes::from)
-                .map_err(|e| LoopError::Provider(format!("failed to serialize request: {e}")))?;
-            if body.len() > config.limits.max_request_bytes {
-                return Err(local_error(ProviderFailureReason::InvalidRequest));
-            }
+            let body = match request::encode_request_bytes(
+                &config,
+                &turn_request,
+                config.limits.max_request_bytes,
+            ) {
+                Ok(bytes) => Bytes::from(bytes),
+                Err(request::EncodeBytesError::TooLarge) => {
+                    return Err(local_error(ProviderFailureReason::InvalidRequest));
+                }
+                Err(request::EncodeBytesError::Build(err)) => return Err(err.into()),
+            };
 
             let deadline = self
                 .resilience

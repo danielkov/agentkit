@@ -1,9 +1,11 @@
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 
 use agentkit_core::{Item, ItemKind, Part, PartKind, ToolOutput};
 use agentkit_loop::{LoopError, PromptCacheMode, PromptCacheStrategy, TurnRequest};
 use agentkit_tools_core::ToolSpec;
-use serde_json::{Map, Value, json};
+use serde::Serialize;
+use serde_json::{Map, Value};
 use thiserror::Error;
 
 use crate::config::{GeminiConfig, OutputFormat};
@@ -30,19 +32,168 @@ impl From<BuildError> for LoopError {
     }
 }
 
-#[derive(Clone)]
-struct CallOrigin {
-    name: String,
+#[derive(Clone, Copy)]
+struct CallOrigin<'a> {
+    name: &'a str,
     has_provider_id: bool,
     batch_id: usize,
     call_index: usize,
 }
 
-/// Builds the Gemini `generateContent` / `streamGenerateContent` JSON request body.
-pub(crate) fn build_request_body(
-    config: &GeminiConfig,
-    request: &TurnRequest,
-) -> Result<Value, BuildError> {
+#[derive(Serialize)]
+struct SystemTextPart<'a> {
+    text: Cow<'a, str>,
+}
+
+#[derive(Serialize)]
+struct SystemInstructionWire<'a> {
+    parts: Vec<SystemTextPart<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum GeminiToolEntry<'a> {
+    Declarations {
+        #[serde(rename = "functionDeclarations")]
+        function_declarations: Vec<FunctionDeclaration<'a>>,
+    },
+    Server(Value),
+}
+
+struct CallArgs<'a>(&'a Value);
+
+impl Serialize for CallArgs<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        match self.0 {
+            Value::Object(_) => self.0.serialize(serializer),
+            Value::Null => {
+                let map = serializer.serialize_map(Some(0))?;
+                map.end()
+            }
+            other => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("input", other)?;
+                map.end()
+            }
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct FunctionCallBody<'a> {
+    name: &'a str,
+    args: CallArgs<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<&'a str>,
+}
+
+enum ToolResponsePayload<'a> {
+    KeyedText {
+        key: &'static str,
+        text: Cow<'a, str>,
+    },
+    KeyedValue {
+        key: &'static str,
+        value: &'a Value,
+    },
+    RawObject(&'a Value),
+}
+
+impl Serialize for ToolResponsePayload<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        match self {
+            Self::KeyedText { key, text } => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry(key, text.as_ref())?;
+                map.end()
+            }
+            Self::KeyedValue { key, value } => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry(key, value)?;
+                map.end()
+            }
+            Self::RawObject(value) => value.serialize(serializer),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct FunctionResponseBody<'a> {
+    name: &'a str,
+    response: ToolResponsePayload<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    parts: Vec<Value>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum GeminiPart<'a> {
+    Text {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        thought: Option<bool>,
+        text: Cow<'a, str>,
+        #[serde(rename = "thoughtSignature", skip_serializing_if = "Option::is_none")]
+        thought_signature: Option<&'a str>,
+    },
+    ThoughtOnly {
+        thought: bool,
+        #[serde(rename = "thoughtSignature")]
+        thought_signature: &'a str,
+    },
+    FunctionCall {
+        #[serde(rename = "functionCall")]
+        function_call: FunctionCallBody<'a>,
+        #[serde(rename = "thoughtSignature", skip_serializing_if = "Option::is_none")]
+        thought_signature: Option<&'a str>,
+    },
+    FunctionResponse {
+        #[serde(rename = "functionResponse")]
+        function_response: FunctionResponseBody<'a>,
+    },
+    Raw(Value),
+}
+
+impl<'a> GeminiPart<'a> {
+    fn text(text: impl Into<Cow<'a, str>>) -> Self {
+        Self::Text {
+            thought: None,
+            text: text.into(),
+            thought_signature: None,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ContentMessageWire<'a> {
+    role: &'static str,
+    parts: Vec<GeminiPart<'a>>,
+}
+
+#[derive(Serialize)]
+struct GeminiWireRequest<'a> {
+    #[serde(rename = "cachedContent", skip_serializing_if = "Option::is_none")]
+    cached_content: Option<&'a str>,
+    #[serde(rename = "systemInstruction", skip_serializing_if = "Option::is_none")]
+    system_instruction: Option<SystemInstructionWire<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tools: Vec<GeminiToolEntry<'a>>,
+    #[serde(rename = "toolConfig", skip_serializing_if = "Option::is_none")]
+    tool_config: Option<Map<String, Value>>,
+    contents: Vec<ContentMessageWire<'a>>,
+    #[serde(rename = "safetySettings", skip_serializing_if = "Vec::is_empty")]
+    safety_settings: Vec<Value>,
+    #[serde(rename = "generationConfig", skip_serializing_if = "Option::is_none")]
+    generation_config: Option<Map<String, Value>>,
+}
+
+fn build_wire_request<'a>(
+    config: &'a GeminiConfig,
+    request: &'a TurnRequest,
+) -> Result<GeminiWireRequest<'a>, BuildError> {
     validate_prompt_cache(request)?;
 
     let cache_disabled = matches!(
@@ -66,10 +217,10 @@ pub(crate) fn build_request_body(
     // Track call_id -> CallOrigin from assistant tool calls so subsequent Tool
     // items can populate Gemini's required `functionResponse.name` and restore
     // parallel invocation order.
-    let mut call_lookup: HashMap<String, CallOrigin> = HashMap::new();
+    let mut call_lookup: HashMap<&'a str, CallOrigin<'a>> = HashMap::new();
     let mut next_batch_id: usize = 0;
-    let mut system_parts: Vec<Value> = Vec::new();
-    let mut contents: Vec<ContentMessage> = Vec::new();
+    let mut system_parts: Vec<SystemTextPart<'a>> = Vec::new();
+    let mut contents: Vec<ContentMessage<'a>> = Vec::new();
 
     for item in &request.transcript {
         match item.kind {
@@ -95,9 +246,9 @@ pub(crate) fn build_request_body(
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
                         call_lookup.insert(
-                            call.id.0.clone(),
+                            call.id.0.as_str(),
                             CallOrigin {
-                                name: call.name.clone(),
+                                name: call.name.as_str(),
                                 has_provider_id,
                                 batch_id,
                                 call_index,
@@ -129,7 +280,10 @@ pub(crate) fn build_request_body(
         }
     }
 
-    let mut body = Map::new();
+    let mut cached_content = None;
+    let mut system_instruction = None;
+    let mut tools: Vec<GeminiToolEntry<'a>> = Vec::new();
+    let mut tool_config_out = None;
 
     // When explicit `cachedContent` is active, verify that transcript system
     // instructions and live function declarations match what the cache owns in
@@ -139,12 +293,7 @@ pub(crate) fn build_request_body(
             && system_parts
                 .iter()
                 .zip(&config.cached_system_instructions)
-                .all(|(part, expected)| {
-                    part.as_object().is_some_and(|obj| {
-                        obj.len() == 1
-                            && obj.get("text").and_then(Value::as_str) == Some(expected.as_str())
-                    })
-                });
+                .all(|(part, expected)| part.text.as_ref() == expected.as_str());
         if !system_matches {
             return Err(BuildError::CacheViolation(
                 "transcript system/developer/context instructions do not match cached_system_instructions; update cached_system_instructions or disable caching for this turn".into(),
@@ -196,27 +345,27 @@ pub(crate) fn build_request_body(
                 )));
             }
         }
-        body.insert("cachedContent".into(), Value::String(cached.to_string()));
+        cached_content = Some(cached);
     } else {
         if !system_parts.is_empty() {
-            body.insert("systemInstruction".into(), json!({ "parts": system_parts }));
+            system_instruction = Some(SystemInstructionWire {
+                parts: system_parts,
+            });
         }
 
         // Tools: function declarations + built-in Gemini server tools
-        let mut tools: Vec<Value> = Vec::new();
         if !request.available_tools.is_empty() {
-            let declarations: Vec<Value> = request
+            let declarations = request
                 .available_tools
                 .iter()
-                .map(build_function_declaration)
+                .map(FunctionDeclaration::from_spec)
                 .collect();
-            tools.push(json!({ "functionDeclarations": declarations }));
+            tools.push(GeminiToolEntry::Declarations {
+                function_declarations: declarations,
+            });
         }
         for server_tool in &config.server_tools {
-            tools.push(server_tool.to_json());
-        }
-        if !tools.is_empty() {
-            body.insert("tools".into(), Value::Array(tools));
+            tools.push(GeminiToolEntry::Server(server_tool.to_json()));
         }
 
         let mixed_tools = !request.available_tools.is_empty() && !config.server_tools.is_empty();
@@ -228,33 +377,85 @@ pub(crate) fn build_request_body(
             tool_config.insert("includeServerSideToolInvocations".into(), Value::Bool(true));
         }
         if !tool_config.is_empty() {
-            body.insert("toolConfig".into(), Value::Object(tool_config));
+            tool_config_out = Some(tool_config);
         }
     }
 
-    body.insert(
-        "contents".into(),
-        Value::Array(
-            contents
-                .into_iter()
-                .map(ContentMessage::into_value)
-                .collect(),
-        ),
-    );
-
-    if !config.safety_settings.is_empty() {
-        body.insert(
-            "safetySettings".into(),
-            Value::Array(config.safety_settings.iter().map(|s| s.to_json()).collect()),
-        );
-    }
-
+    let contents = contents
+        .into_iter()
+        .map(ContentMessage::into_wire)
+        .collect();
+    let safety_settings = config.safety_settings.iter().map(|s| s.to_json()).collect();
     let generation_config = build_generation_config(config);
-    if !generation_config.is_empty() {
-        body.insert("generationConfig".into(), Value::Object(generation_config));
+
+    Ok(GeminiWireRequest {
+        cached_content,
+        system_instruction,
+        tools,
+        tool_config: tool_config_out,
+        contents,
+        safety_settings,
+        generation_config: (!generation_config.is_empty()).then_some(generation_config),
+    })
+}
+
+struct BoundedRequestWriter {
+    buf: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl std::io::Write for BoundedRequestWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "request byte limit exceeded",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
     }
 
-    Ok(Value::Object(body))
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) enum EncodeBytesError {
+    Build(BuildError),
+    TooLarge,
+}
+
+/// Encodes the Gemini request directly to JSON bytes while enforcing
+/// `max_request_bytes` without building an intermediate `serde_json::Value` tree.
+pub(crate) fn encode_request_bytes(
+    config: &GeminiConfig,
+    request: &TurnRequest,
+    max_request_bytes: usize,
+) -> Result<Vec<u8>, EncodeBytesError> {
+    let wire = build_wire_request(config, request).map_err(EncodeBytesError::Build)?;
+    let mut writer = BoundedRequestWriter {
+        buf: Vec::new(),
+        limit: max_request_bytes,
+        exceeded: false,
+    };
+    match serde_json::to_writer(&mut writer, &wire) {
+        Ok(()) => Ok(writer.buf),
+        Err(_) if writer.exceeded => Err(EncodeBytesError::TooLarge),
+        Err(err) => Err(EncodeBytesError::Build(BuildError::Serialize(err))),
+    }
+}
+
+/// Builds the Gemini `generateContent` / `streamGenerateContent` JSON request body (used by unit tests).
+#[cfg(test)]
+pub(crate) fn build_request_body(
+    config: &GeminiConfig,
+    request: &TurnRequest,
+) -> Result<Value, BuildError> {
+    let wire = build_wire_request(config, request)?;
+    Ok(serde_json::to_value(&wire)?)
 }
 
 fn validate_prompt_cache(request: &TurnRequest) -> Result<(), BuildError> {
@@ -327,36 +528,36 @@ fn json_number(n: f64) -> Value {
     serde_json::Number::from_f64(n).map_or(Value::Null, Value::Number)
 }
 
-struct ContentPart {
-    value: Value,
+struct ContentPart<'a> {
+    part: GeminiPart<'a>,
     /// Optional `(batch_id, call_index)` for `functionResponse` parts so
     /// parallel responses are reordered to match their model invocation order.
     tool_order: Option<(usize, usize)>,
 }
 
-impl ContentPart {
-    fn plain(value: Value) -> Self {
+impl<'a> ContentPart<'a> {
+    fn plain(part: GeminiPart<'a>) -> Self {
         Self {
-            value,
+            part,
             tool_order: None,
         }
     }
 
-    fn tool_response(value: Value, order: Option<(usize, usize)>) -> Self {
+    fn tool_response(part: GeminiPart<'a>, order: Option<(usize, usize)>) -> Self {
         Self {
-            value,
+            part,
             tool_order: order,
         }
     }
 }
 
-struct ContentMessage {
+struct ContentMessage<'a> {
     role: &'static str,
-    parts: Vec<ContentPart>,
+    parts: Vec<ContentPart<'a>>,
 }
 
-impl ContentMessage {
-    fn into_value(mut self) -> Value {
+impl<'a> ContentMessage<'a> {
+    fn into_wire(mut self) -> ContentMessageWire<'a> {
         // Reorder contiguous runs of keyed `functionResponse` parts so parallel
         // tool completions always arrive in original function-call order.
         let mut i = 0;
@@ -371,14 +572,18 @@ impl ContentMessage {
                 i += 1;
             }
         }
-        json!({
-            "role": self.role,
-            "parts": self.parts.into_iter().map(|p| p.value).collect::<Vec<_>>(),
-        })
+        ContentMessageWire {
+            role: self.role,
+            parts: self.parts.into_iter().map(|p| p.part).collect(),
+        }
     }
 }
 
-fn append_content(contents: &mut Vec<ContentMessage>, role: &'static str, parts: Vec<ContentPart>) {
+fn append_content<'a>(
+    contents: &mut Vec<ContentMessage<'a>>,
+    role: &'static str,
+    parts: Vec<ContentPart<'a>>,
+) {
     if parts.is_empty() {
         return;
     }
@@ -391,16 +596,23 @@ fn append_content(contents: &mut Vec<ContentMessage>, role: &'static str, parts:
     contents.push(ContentMessage { role, parts });
 }
 
-fn extend_system_parts(parts: &mut Vec<Value>, item: &Item) -> Result<(), BuildError> {
+fn extend_system_parts<'a>(
+    parts: &mut Vec<SystemTextPart<'a>>,
+    item: &'a Item,
+) -> Result<(), BuildError> {
     for part in &item.parts {
         match part {
-            Part::Text(text) => parts.push(json!({ "text": text.text })),
-            Part::Structured(structured) => parts.push(json!({
-                "text": serde_json::to_string_pretty(&structured.value)?,
-            })),
+            Part::Text(text) => parts.push(SystemTextPart {
+                text: Cow::Borrowed(text.text.as_str()),
+            }),
+            Part::Structured(structured) => parts.push(SystemTextPart {
+                text: Cow::Owned(serde_json::to_string_pretty(&structured.value)?),
+            }),
             Part::Reasoning(reasoning) => {
                 if let Some(summary) = &reasoning.summary {
-                    parts.push(json!({ "text": summary }));
+                    parts.push(SystemTextPart {
+                        text: Cow::Borrowed(summary.as_str()),
+                    });
                 }
             }
             _ => {
@@ -414,8 +626,8 @@ fn extend_system_parts(parts: &mut Vec<Value>, item: &Item) -> Result<(), BuildE
     Ok(())
 }
 
-fn build_notification_part(parts: &[Part]) -> Result<Value, BuildError> {
-    let mut buf = String::new();
+fn build_notification_part<'a>(parts: &'a [Part]) -> Result<GeminiPart<'a>, BuildError> {
+    let mut buf = String::from("<system-reminder>\n");
     for part in parts {
         match part {
             Part::Text(text) => buf.push_str(&text.text),
@@ -435,22 +647,21 @@ fn build_notification_part(parts: &[Part]) -> Result<Value, BuildError> {
             }
         }
     }
-    Ok(json!({
-        "text": format!("<system-reminder>\n{buf}\n</system-reminder>"),
-    }))
+    buf.push_str("\n</system-reminder>");
+    Ok(GeminiPart::text(buf))
 }
 
-fn build_user_parts(parts: &[Part]) -> Result<Vec<Value>, BuildError> {
+fn build_user_parts<'a>(parts: &'a [Part]) -> Result<Vec<GeminiPart<'a>>, BuildError> {
     let mut out = Vec::new();
     for part in parts {
         match part {
-            Part::Text(text) => out.push(json!({ "text": text.text })),
-            Part::Structured(structured) => out.push(json!({
-                "text": serde_json::to_string_pretty(&structured.value)?,
-            })),
+            Part::Text(text) => out.push(GeminiPart::text(text.text.as_str())),
+            Part::Structured(structured) => out.push(GeminiPart::text(
+                serde_json::to_string_pretty(&structured.value)?,
+            )),
             Part::Reasoning(reasoning) => {
                 if let Some(summary) = &reasoning.summary {
-                    out.push(json!({ "text": summary }));
+                    out.push(GeminiPart::text(summary.as_str()));
                 }
             }
             Part::Media(media) => {
@@ -463,9 +674,9 @@ fn build_user_parts(parts: &[Part]) -> Result<Vec<Value>, BuildError> {
                 {
                     obj.insert("thoughtSignature".into(), Value::String(sig.to_string()));
                 }
-                out.push(part);
+                out.push(GeminiPart::Raw(part));
             }
-            Part::File(file) => out.push(file_to_part(file)?),
+            Part::File(file) => out.push(GeminiPart::Raw(file_to_part(file)?)),
             Part::ToolCall(_) | Part::ToolResult(_) | Part::Custom(_) => {
                 return Err(BuildError::UnsupportedPart {
                     role: ItemKind::User,
@@ -477,7 +688,7 @@ fn build_user_parts(parts: &[Part]) -> Result<Vec<Value>, BuildError> {
     Ok(out)
 }
 
-fn build_model_parts(parts: &[Part]) -> Result<Vec<Value>, BuildError> {
+fn build_model_parts<'a>(parts: &'a [Part]) -> Result<Vec<GeminiPart<'a>>, BuildError> {
     let mut out = Vec::new();
     for part in parts {
         match part {
@@ -486,18 +697,17 @@ fn build_model_parts(parts: &[Part]) -> Result<Vec<Value>, BuildError> {
                     .metadata
                     .get("gemini.thought_signature")
                     .and_then(Value::as_str);
-                let mut obj = Map::new();
                 if let Some(summary) = &reasoning.summary {
-                    obj.insert("thought".into(), Value::Bool(true));
-                    obj.insert("text".into(), Value::String(summary.clone()));
-                } else if signature.is_some() {
-                    obj.insert("thought".into(), Value::Bool(true));
-                }
-                if let Some(sig) = signature {
-                    obj.insert("thoughtSignature".into(), Value::String(sig.to_string()));
-                }
-                if !obj.is_empty() {
-                    out.push(Value::Object(obj));
+                    out.push(GeminiPart::Text {
+                        thought: Some(true),
+                        text: Cow::Borrowed(summary.as_str()),
+                        thought_signature: signature,
+                    });
+                } else if let Some(sig) = signature {
+                    out.push(GeminiPart::ThoughtOnly {
+                        thought: true,
+                        thought_signature: sig,
+                    });
                 }
             }
             Part::Text(text) => {
@@ -508,40 +718,33 @@ fn build_model_parts(parts: &[Part]) -> Result<Vec<Value>, BuildError> {
                 if text.text.is_empty() && signature.is_none() {
                     continue;
                 }
-                let mut obj = Map::new();
-                obj.insert("text".into(), Value::String(text.text.clone()));
-                if let Some(sig) = signature {
-                    obj.insert("thoughtSignature".into(), Value::String(sig.to_string()));
-                }
-                out.push(Value::Object(obj));
+                out.push(GeminiPart::Text {
+                    thought: None,
+                    text: Cow::Borrowed(text.text.as_str()),
+                    thought_signature: signature,
+                });
             }
             Part::Structured(structured) => {
-                out.push(json!({
-                    "text": serde_json::to_string(&structured.value)?,
-                }));
+                out.push(GeminiPart::text(serde_json::to_string(&structured.value)?));
             }
             Part::ToolCall(call) => {
-                let mut fc = Map::new();
-                fc.insert("name".into(), Value::String(call.name.clone()));
-                fc.insert("args".into(), normalize_call_args(&call.input));
-                if call
+                let has_id = call
                     .metadata
                     .get("gemini.has_call_id")
                     .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                {
-                    fc.insert("id".into(), Value::String(call.id.0.clone()));
-                }
-                let mut obj = Map::new();
-                obj.insert("functionCall".into(), Value::Object(fc));
-                if let Some(sig) = call
+                    .unwrap_or(false);
+                let signature = call
                     .metadata
                     .get("gemini.thought_signature")
-                    .and_then(Value::as_str)
-                {
-                    obj.insert("thoughtSignature".into(), Value::String(sig.to_string()));
-                }
-                out.push(Value::Object(obj));
+                    .and_then(Value::as_str);
+                out.push(GeminiPart::FunctionCall {
+                    function_call: FunctionCallBody {
+                        name: call.name.as_str(),
+                        args: CallArgs(&call.input),
+                        id: has_id.then_some(call.id.0.as_str()),
+                    },
+                    thought_signature: signature,
+                });
             }
             Part::Media(media) => {
                 let mut part = media_to_part(media)?;
@@ -553,24 +756,22 @@ fn build_model_parts(parts: &[Part]) -> Result<Vec<Value>, BuildError> {
                 {
                     obj.insert("thoughtSignature".into(), Value::String(sig.to_string()));
                 }
-                out.push(part);
+                out.push(GeminiPart::Raw(part));
             }
-            Part::File(file) => out.push(file_to_part(file)?),
+            Part::File(file) => out.push(GeminiPart::Raw(file_to_part(file)?)),
             Part::Custom(custom) => {
                 if let Some(raw_key) = custom.kind.strip_prefix("gemini.")
                     && let Some(value) = &custom.value
                 {
-                    // If the stashed value is already a full part object containing the key,
-                    // round-trip it verbatim; otherwise wrap it under its key.
                     if value
                         .as_object()
                         .is_some_and(|map| map.contains_key(raw_key))
                     {
-                        out.push(value.clone());
+                        out.push(GeminiPart::Raw(value.clone()));
                     } else {
                         let mut obj = Map::new();
                         obj.insert(raw_key.to_string(), value.clone());
-                        out.push(Value::Object(obj));
+                        out.push(GeminiPart::Raw(Value::Object(obj)));
                     }
                 }
             }
@@ -585,18 +786,10 @@ fn build_model_parts(parts: &[Part]) -> Result<Vec<Value>, BuildError> {
     Ok(out)
 }
 
-fn normalize_call_args(input: &Value) -> Value {
-    match input {
-        Value::Object(_) => input.clone(),
-        Value::Null => json!({}),
-        other => json!({ "input": other }),
-    }
-}
-
-fn build_tool_response_parts(
-    parts: &[Part],
-    call_lookup: &HashMap<String, CallOrigin>,
-) -> Result<Vec<ContentPart>, BuildError> {
+fn build_tool_response_parts<'a>(
+    parts: &'a [Part],
+    call_lookup: &HashMap<&'a str, CallOrigin<'a>>,
+) -> Result<Vec<ContentPart<'a>>, BuildError> {
     let mut out = Vec::new();
     for part in parts {
         let Part::ToolResult(result) = part else {
@@ -605,9 +798,9 @@ fn build_tool_response_parts(
                 part_kind: part_kind(part),
             });
         };
-        let (name, has_id, order) = match call_lookup.get(&result.call_id.0) {
+        let (name, has_id, order) = match call_lookup.get(result.call_id.0.as_str()) {
             Some(origin) => (
-                origin.name.clone(),
+                origin.name,
                 origin.has_provider_id,
                 Some((origin.batch_id, origin.call_index)),
             ),
@@ -617,27 +810,23 @@ fn build_tool_response_parts(
                     .get("gemini.tool_name")
                     .or_else(|| result.metadata.get("tool_name"))
                     .and_then(Value::as_str)
-                    .map(str::to_string)
                     .ok_or_else(|| BuildError::MissingToolName(result.call_id.0.clone()))?;
                 (name, false, None)
             }
         };
 
-        let (response_obj, multimodal_parts) =
+        let (response_payload, multimodal_parts) =
             tool_output_to_gemini(&result.output, result.is_error)?;
 
-        let mut fr = Map::new();
-        fr.insert("name".into(), Value::String(name));
-        fr.insert("response".into(), response_obj);
-        if has_id {
-            fr.insert("id".into(), Value::String(result.call_id.0.clone()));
-        }
-        if !multimodal_parts.is_empty() {
-            fr.insert("parts".into(), Value::Array(multimodal_parts));
-        }
-
         out.push(ContentPart::tool_response(
-            json!({ "functionResponse": fr }),
+            GeminiPart::FunctionResponse {
+                function_response: FunctionResponseBody {
+                    name,
+                    response: response_payload,
+                    id: has_id.then_some(result.call_id.0.as_str()),
+                    parts: multimodal_parts,
+                },
+            },
             order,
         ));
     }
@@ -661,16 +850,27 @@ fn push_tool_file_part(
     Ok(())
 }
 
-fn tool_output_to_gemini(
-    output: &ToolOutput,
+fn tool_output_to_gemini<'a>(
+    output: &'a ToolOutput,
     is_error: bool,
-) -> Result<(Value, Vec<Value>), BuildError> {
+) -> Result<(ToolResponsePayload<'a>, Vec<Value>), BuildError> {
     let key = if is_error { "error" } else { "output" };
     match output {
-        ToolOutput::Text(text) => Ok((json!({ key: text }), Vec::new())),
+        ToolOutput::Text(text) => Ok((
+            ToolResponsePayload::KeyedText {
+                key,
+                text: Cow::Borrowed(text.as_str()),
+            },
+            Vec::new(),
+        )),
         ToolOutput::Structured(value) => match value {
-            Value::Object(_) if !is_error => Ok((value.clone(), Vec::new())),
-            other => Ok((json!({ key: other }), Vec::new())),
+            Value::Object(_) if !is_error => {
+                Ok((ToolResponsePayload::RawObject(value), Vec::new()))
+            }
+            other => Ok((
+                ToolResponsePayload::KeyedValue { key, value: other },
+                Vec::new(),
+            )),
         },
         ToolOutput::Parts(parts) => {
             let mut text_chunks = Vec::new();
@@ -690,9 +890,15 @@ fn tool_output_to_gemini(
                 }
             }
             let response = if text_chunks.is_empty() {
-                json!({ key: "ok" })
+                ToolResponsePayload::KeyedText {
+                    key,
+                    text: Cow::Borrowed("ok"),
+                }
             } else {
-                json!({ key: text_chunks.join("\n") })
+                ToolResponsePayload::KeyedText {
+                    key,
+                    text: Cow::Owned(text_chunks.join("\n")),
+                }
             };
             Ok((response, multimodal))
         }
@@ -703,9 +909,15 @@ fn tool_output_to_gemini(
                 push_tool_file_part(file, &mut text_chunks, &mut multimodal)?;
             }
             let response = if text_chunks.is_empty() {
-                json!({ key: "files_attached" })
+                ToolResponsePayload::KeyedText {
+                    key,
+                    text: Cow::Borrowed("files_attached"),
+                }
             } else {
-                json!({ key: text_chunks.join("\n") })
+                ToolResponsePayload::KeyedText {
+                    key,
+                    text: Cow::Owned(text_chunks.join("\n")),
+                }
             };
             Ok((response, multimodal))
         }
@@ -734,11 +946,6 @@ impl<'a> FunctionDeclaration<'a> {
     }
 }
 
-fn build_function_declaration(spec: &ToolSpec) -> Value {
-    let decl = FunctionDeclaration::from_spec(spec);
-    serde_json::to_value(&decl).expect("FunctionDeclaration serialization is infallible")
-}
-
 fn part_kind(part: &Part) -> PartKind {
     match part {
         Part::Text(_) => PartKind::Text,
@@ -760,6 +967,7 @@ mod tests {
         DataRef, MediaPart, MetadataMap, Modality, ReasoningPart, SessionId, TextPart,
         ToolCallPart, ToolResultPart, TurnId,
     };
+    use serde_json::json;
 
     fn empty_turn(transcript: Vec<Item>, tools: Vec<ToolSpec>) -> TurnRequest {
         TurnRequest {
@@ -1101,5 +1309,49 @@ mod tests {
             body["contents"][0]["parts"][0]["thoughtSignature"],
             "img-sig-1"
         );
+    }
+
+    #[test]
+    fn encode_request_bytes_matches_build_request_body_and_enforces_limit() {
+        let cfg = GeminiConfig::new("k", "gemini-2.5-flash").unwrap();
+        let req = empty_turn(
+            vec![
+                Item::text(ItemKind::System, "Be concise."),
+                Item::text(ItemKind::User, "hello"),
+                Item::new(
+                    ItemKind::Assistant,
+                    vec![Part::ToolCall(ToolCallPart::new(
+                        "fc_1",
+                        "lookup",
+                        json!({"q": "rust"}),
+                    ))],
+                ),
+                Item::new(
+                    ItemKind::Tool,
+                    vec![Part::ToolResult(ToolResultPart::success(
+                        "fc_1",
+                        ToolOutput::text("ok"),
+                    ))],
+                ),
+            ],
+            vec![ToolSpec::new(
+                "lookup",
+                "Lookup query",
+                json!({"type": "object", "properties": {"q": {"type": "string"}}}),
+            )],
+        );
+
+        let expected = build_request_body(&cfg, &req).unwrap();
+        let bytes = encode_request_bytes(&cfg, &req, cfg.limits.max_request_bytes)
+            .ok()
+            .unwrap();
+        let decoded: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(decoded, expected);
+
+        assert!(encode_request_bytes(&cfg, &req, bytes.len()).is_ok());
+        assert!(matches!(
+            encode_request_bytes(&cfg, &req, bytes.len().saturating_sub(1)),
+            Err(EncodeBytesError::TooLarge)
+        ));
     }
 }

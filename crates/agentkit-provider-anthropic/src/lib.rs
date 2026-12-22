@@ -522,11 +522,9 @@ impl ModelSession for AnthropicSession {
         let config = self.config.clone();
 
         let request_future = async {
-            let body = request::build_request_body(&config, &turn_request)
-                .map_err(|e| LoopError::Provider(e.to_string()))?;
-            let body = serde_json::to_vec(&body)
+            let body = request::encode_request_bytes(&config, &turn_request)
                 .map(Bytes::from)
-                .map_err(|e| LoopError::Provider(format!("failed to serialize request: {e}")))?;
+                .map_err(|e| LoopError::Provider(e.to_string()))?;
             let deadline = self
                 .resilience
                 .as_ref()
