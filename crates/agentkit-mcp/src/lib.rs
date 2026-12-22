@@ -841,7 +841,9 @@ impl McpToolNamespace {
     pub fn unapply(&self, server_id: &McpServerId, agentkit_name: &str) -> Option<String> {
         match self {
             Self::Default => agentkit_name
-                .strip_prefix(&format!("mcp_{server_id}_"))
+                .strip_prefix("mcp_")
+                .and_then(|rest| rest.strip_prefix(server_id.0.as_str()))
+                .and_then(|rest| rest.strip_prefix('_'))
                 .map(str::to_string),
             Self::None => Some(agentkit_name.to_string()),
             Self::Custom(_) => None,
@@ -2229,13 +2231,21 @@ impl McpConnection {
         arguments: Value,
         options: PeerRequestOptions,
     ) -> Result<CallToolResult, McpError> {
-        let arguments_for_auth = arguments.clone();
+        // Stdio transports never produce HTTP auth challenges, so skip cloning
+        // potentially large tool arguments when building auth-error context.
+        let arguments_for_auth = if matches!(
+            self.config.as_ref().map(|c| &c.transport),
+            Some(McpTransportBinding::Stdio(_))
+        ) {
+            Value::Null
+        } else {
+            arguments.clone()
+        };
         let mut params = rmcp_model::CallToolRequestParams::new(name.to_string());
         if !arguments.is_null() {
             params =
                 params.with_arguments(value_to_json_object(arguments, "tools/call arguments")?);
         }
-        let name_owned = name.to_string();
 
         // Wire-call span so tool latency on `agent.execute_tool` can be
         // broken down into MCP round-trip vs dispatch overhead. Parents
@@ -2286,7 +2296,7 @@ impl McpConnection {
                 Err(peer.operation_error(
                     &self.server_id,
                     McpMethod::ToolsCall {
-                        name: name_owned,
+                        name: name.to_string(),
                         arguments: arguments_for_auth,
                     },
                     error,
@@ -2302,7 +2312,6 @@ impl McpConnection {
     /// metadata). Use [`McpResourceHandle`] for the agentkit
     /// [`ResourceProvider`] view that collapses to a single inline `DataRef`.
     pub async fn read_resource(&self, uri: &str) -> Result<ReadResourceResult, McpError> {
-        let uri_owned = uri.to_string();
         let peer = self.peer();
         peer.peer
             .read_resource(rmcp_model::ReadResourceRequestParams::new(uri))
@@ -2310,7 +2319,9 @@ impl McpConnection {
             .map_err(|error| {
                 peer.operation_error(
                     &self.server_id,
-                    McpMethod::ResourcesRead { uri: uri_owned },
+                    McpMethod::ResourcesRead {
+                        uri: uri.to_string(),
+                    },
                     error,
                 )
             })
@@ -2328,8 +2339,14 @@ impl McpConnection {
         name: &str,
         arguments: Value,
     ) -> Result<GetPromptResult, McpError> {
-        let arguments_for_auth = arguments.clone();
-        let name_owned = name.to_string();
+        let arguments_for_auth = if matches!(
+            self.config.as_ref().map(|c| &c.transport),
+            Some(McpTransportBinding::Stdio(_))
+        ) {
+            Value::Null
+        } else {
+            arguments.clone()
+        };
         let mut params = rmcp_model::GetPromptRequestParams::new(name);
         if !arguments.is_null() {
             params =
@@ -2340,7 +2357,7 @@ impl McpConnection {
             peer.operation_error(
                 &self.server_id,
                 McpMethod::PromptsGet {
-                    name: name_owned,
+                    name: name.to_string(),
                     arguments: arguments_for_auth,
                 },
                 error,
@@ -3101,9 +3118,8 @@ impl McpServerManager {
         handle: McpServerHandle,
     ) -> Option<McpServerHandle> {
         self.catalog_publications.remove(&server_id);
-        let snapshot = handle.snapshot.clone();
+        self.register_server_tools_with(&server_id, &handle.connection, &handle.snapshot);
         let previous = self.connections.insert(server_id.clone(), handle);
-        self.register_server_tools(&server_id, &snapshot);
         self.catalog_wake_tx
             .send_modify(|revision| *revision = revision.saturating_add(1));
         self.emit_catalog_event(McpCatalogEvent::ServerConnected { server_id });
@@ -3589,11 +3605,12 @@ impl McpServerManager {
     /// Registers every tool from a freshly-discovered snapshot, recording
     /// the agentkit-namespaced names so [`Self::unregister_server_tools`]
     /// can later remove exactly this set.
-    fn register_server_tools(&mut self, server_id: &McpServerId, snapshot: &McpDiscoverySnapshot) {
-        let connection = match self.connections.get(server_id) {
-            Some(handle) => handle.connection.clone(),
-            None => return,
-        };
+    fn register_server_tools_with(
+        &mut self,
+        server_id: &McpServerId,
+        connection: &Arc<McpConnection>,
+        snapshot: &McpDiscoverySnapshot,
+    ) {
         let previous = self.server_tools.remove(server_id).unwrap_or_default();
         let mut names = BTreeSet::new();
         for tool in &snapshot.tools {
@@ -3647,24 +3664,48 @@ impl McpServerManager {
             }
         }
 
-        let upsert_one = |raw_name: &str| -> Option<(ToolName, McpToolAdapter)> {
-            let tool = snapshot
-                .tools
-                .iter()
-                .find(|tool| tool.name.as_ref() == raw_name)?
-                .clone();
-            let adapter = McpToolAdapter::with_namespace(
-                server_id,
-                connection.clone(),
-                tool,
-                &self.namespace,
-            );
-            Some((adapter.spec().name.clone(), adapter))
-        };
+        let upsert_count = added.len() + changed.len();
+        if upsert_count == 0 {
+            return;
+        }
+
+        const PREFIX_SCAN_LIMIT: usize = 16;
+        let mut tool_index: Option<HashMap<&str, &McpTool>> = None;
 
         for raw_name in added.iter().chain(changed.iter()) {
-            if let Some((agentkit_name, adapter)) = upsert_one(raw_name) {
-                names.insert(agentkit_name);
+            let tool = if let Some(index) = &tool_index {
+                index.get(raw_name.as_str()).copied()
+            } else if let Some(found) = snapshot
+                .tools
+                .iter()
+                .take(PREFIX_SCAN_LIMIT)
+                .find(|tool| tool.name.as_ref() == raw_name.as_str())
+            {
+                Some(found)
+            } else if upsert_count > 4 && snapshot.tools.len() > PREFIX_SCAN_LIMIT {
+                let index = tool_index.get_or_insert_with(|| {
+                    let mut map = HashMap::with_capacity(snapshot.tools.len());
+                    for tool in &snapshot.tools {
+                        map.entry(tool.name.as_ref()).or_insert(tool);
+                    }
+                    map
+                });
+                index.get(raw_name.as_str()).copied()
+            } else {
+                snapshot
+                    .tools
+                    .iter()
+                    .skip(PREFIX_SCAN_LIMIT)
+                    .find(|tool| tool.name.as_ref() == raw_name.as_str())
+            };
+            if let Some(tool) = tool {
+                let adapter = McpToolAdapter::with_namespace(
+                    server_id,
+                    connection.clone(),
+                    tool.clone(),
+                    &self.namespace,
+                );
+                names.insert(adapter.spec().name.clone());
                 self.catalog_writer.upsert(Arc::new(adapter));
             }
         }
@@ -3886,23 +3927,17 @@ impl Tool for McpToolAdapter {
         _ctx: &mut ToolContext<'_>,
     ) -> Result<ToolResult, ToolError> {
         let input = request.input;
-        let result = match self
-            .connection
-            .call_tool(&self.tool_name, input.clone())
-            .await
-        {
+        let handlers = self.connection.handler_config();
+        let mut saved_input =
+            (handlers.auth.is_some() || handlers.error_responder.is_some()).then(|| input.clone());
+        let result = match self.connection.call_tool(&self.tool_name, input).await {
             Ok(result) => result,
             Err(McpError::AuthRequired(auth_request)) => {
-                let responder = self
-                    .connection
-                    .handler_config()
-                    .auth
-                    .clone()
-                    .ok_or_else(|| {
-                        ToolError::ExecutionFailed(
-                            "MCP server requires auth but no McpAuthResponder is registered".into(),
-                        )
-                    })?;
+                let responder = handlers.auth.clone().ok_or_else(|| {
+                    ToolError::ExecutionFailed(
+                        "MCP server requires auth but no McpAuthResponder is registered".into(),
+                    )
+                })?;
                 let resolution = responder.resolve(*auth_request).await.map_err(|error| {
                     ToolError::ExecutionFailed(format!("auth responder failed: {error}"))
                 })?;
@@ -3923,9 +3958,19 @@ impl Tool for McpToolAdapter {
                         ));
                     }
                 }
+                let retry_input = if handlers.error_responder.is_some() {
+                    saved_input
+                        .as_ref()
+                        .expect("saved when auth handler is registered")
+                        .clone()
+                } else {
+                    saved_input
+                        .take()
+                        .expect("saved when auth handler is registered")
+                };
                 match self
                     .connection
-                    .call_tool(&self.tool_name, input.clone())
+                    .call_tool(&self.tool_name, retry_input)
                     .await
                 {
                     Ok(result) => result,
@@ -3936,12 +3981,19 @@ impl Tool for McpToolAdapter {
                         )));
                     }
                     Err(McpError::Invocation(err)) => {
-                        self.handle_invocation_error(err, &input).await?
+                        self.handle_invocation_error(
+                            err,
+                            saved_input.as_ref().unwrap_or(&Value::Null),
+                        )
+                        .await?
                     }
                     Err(other) => return Err(tool_error_from_mcp(other)),
                 }
             }
-            Err(McpError::Invocation(err)) => self.handle_invocation_error(err, &input).await?,
+            Err(McpError::Invocation(err)) => {
+                self.handle_invocation_error(err, saved_input.as_ref().unwrap_or(&Value::Null))
+                    .await?
+            }
             Err(other) => return Err(tool_error_from_mcp(other)),
         };
 
@@ -4157,15 +4209,33 @@ fn call_tool_result_to_tool_output(result: CallToolResult) -> ToolOutput {
     }
     let parts = call_tool_content_to_parts(result.content);
     if parts.iter().all(|part| matches!(part, Part::Text(_))) {
-        let text = parts
-            .iter()
-            .filter_map(|part| match part {
-                Part::Text(text) => Some(text.text.clone()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        ToolOutput::Text(text)
+        match parts.len() {
+            0 => ToolOutput::Text(String::new()),
+            1 => match parts.into_iter().next().expect("length checked above") {
+                Part::Text(text) => ToolOutput::Text(text.text),
+                _ => unreachable!("all parts verified as text"),
+            },
+            count => {
+                let total_len = parts
+                    .iter()
+                    .map(|part| match part {
+                        Part::Text(text) => text.text.len(),
+                        _ => 0,
+                    })
+                    .sum::<usize>()
+                    .saturating_add(count - 1);
+                let mut combined = String::with_capacity(total_len);
+                for (index, part) in parts.into_iter().enumerate() {
+                    if index > 0 {
+                        combined.push('\n');
+                    }
+                    if let Part::Text(text) = part {
+                        combined.push_str(&text.text);
+                    }
+                }
+                ToolOutput::Text(combined)
+            }
+        }
     } else {
         ToolOutput::Parts(parts)
     }
@@ -4669,5 +4739,35 @@ mod error_mapping_tests {
                 ToolError::ExecutionFailed(_)
             ));
         }
+    }
+
+    #[test]
+    fn call_tool_result_to_tool_output_handles_empty_single_and_multi_text() {
+        assert_eq!(
+            call_tool_result_to_tool_output(CallToolResult::success(vec![])),
+            ToolOutput::Text(String::new())
+        );
+        assert_eq!(
+            call_tool_result_to_tool_output(CallToolResult::success(vec![Content::text("hello")])),
+            ToolOutput::Text("hello".to_string())
+        );
+        assert_eq!(
+            call_tool_result_to_tool_output(CallToolResult::success(vec![
+                Content::text("a"),
+                Content::text("b"),
+                Content::text("c"),
+            ])),
+            ToolOutput::Text("a\nb\nc".to_string())
+        );
+    }
+
+    #[test]
+    fn namespace_unapply_matches_default_prefix_without_false_positives() {
+        let ns = McpToolNamespace::Default;
+        let server_id = McpServerId::new("fs");
+        assert_eq!(ns.unapply(&server_id, "mcp_fs_read"), Some("read".into()));
+        assert_eq!(ns.unapply(&server_id, "mcp_fs_"), Some(String::new()));
+        assert_eq!(ns.unapply(&server_id, "mcp_fs2_read"), None);
+        assert_eq!(ns.unapply(&server_id, "other_fs_read"), None);
     }
 }

@@ -241,17 +241,28 @@ fn verify_resources(
     requested: &SubscriptionFilter,
     accepted: &SubscriptionFilter,
 ) -> Result<(), McpError> {
+    let requested = requested
+        .resource_subscriptions
+        .as_deref()
+        .unwrap_or_default();
     let accepted = accepted
         .resource_subscriptions
         .as_deref()
         .unwrap_or_default();
-    if requested
-        .resource_subscriptions
-        .as_deref()
-        .unwrap_or_default()
-        .iter()
-        .all(|uri| accepted.contains(uri))
-    {
+    let all_accepted = if accepted.len() > 16 && requested.len() > 4 {
+        if !accepted.contains(&requested[0]) {
+            false
+        } else {
+            let accepted_set: std::collections::HashSet<&str> =
+                accepted.iter().map(String::as_str).collect();
+            requested[1..]
+                .iter()
+                .all(|uri| accepted_set.contains(uri.as_str()))
+        }
+    } else {
+        requested.iter().all(|uri| accepted.contains(uri))
+    };
+    if all_accepted {
         Ok(())
     } else {
         Err(McpError::Protocol(

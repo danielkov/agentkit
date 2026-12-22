@@ -72,6 +72,26 @@ fn prompt_budget_error() -> agent_client_protocol::Error {
     agent_client_protocol::Error::new(-32602, "pending session prompt budget exceeded")
 }
 
+fn json_string_content_len(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    let mut extra = 0usize;
+    for chunk in bytes.chunks(64) {
+        let needs_escape = chunk.iter().fold(false, |acc, &b| {
+            acc | (b < 0x20) | (b == b'"') | (b == b'\\')
+        });
+        if needs_escape {
+            for &b in chunk {
+                extra += match b {
+                    b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 1,
+                    0x00..=0x1f => 5,
+                    _ => 0,
+                };
+            }
+        }
+    }
+    bytes.len().saturating_add(extra)
+}
+
 fn measure_prompt(request: &wire::PromptRequest) -> Result<PromptBytes, Error> {
     let mut total = PromptByteCounter::default();
     serde_json::to_writer(&mut total, request).map_err(|_| prompt_budget_error())?;
@@ -89,11 +109,9 @@ fn measure_prompt(request: &wire::PromptRequest) -> Result<PromptBytes, Error> {
             _ => None,
         };
         if let Some(payload) = payload {
-            let mut counter = PromptByteCounter::default();
-            serde_json::to_writer(&mut counter, payload).map_err(|_| prompt_budget_error())?;
             // Keep the string quotes in the non-media budget. Counting serialized
-            // strings also charges JSON escapes if the payload is malformed.
-            media = media.saturating_add(counter.0 - 2);
+            // string contents also charges JSON escapes if the payload is malformed.
+            media = media.saturating_add(json_string_content_len(payload));
         }
     }
     let bytes = PromptBytes {
@@ -113,6 +131,7 @@ pub const MAX_PENDING_PROMPT_ATTEMPTS: usize = 256;
 struct Queue {
     entries: VecDeque<Entry>,
     groups: HashMap<u64, Group>,
+    by_key: HashMap<wire::IdempotencyKey, u64>,
     next_group: u64,
     attempts: usize,
     bytes: PromptBytes,
@@ -164,6 +183,9 @@ impl Queue {
             .groups
             .remove(&entry.group)
             .expect("entry has a live group");
+        if let Some(key) = &group.key {
+            self.by_key.remove(key);
+        }
         self.attempts -= group.attempts.len();
         self.bytes = self.bytes.saturating_sub(entry.bytes);
         group
@@ -295,12 +317,10 @@ impl PendingPrompts {
             if queue.closed {
                 return Err(Error::request_cancelled());
             }
-            let live = request.idempotency_key.as_ref().and_then(|key| {
-                queue
-                    .groups
-                    .iter()
-                    .find_map(|(&id, group)| (group.key.as_ref() == Some(key)).then_some(id))
-            });
+            let live = request
+                .idempotency_key
+                .as_ref()
+                .and_then(|key| queue.by_key.get(key).copied());
             if attempt.cancelled() {
                 match live {
                     Some(id) if !queue.groups[&id].claimed => {
@@ -356,6 +376,9 @@ impl PendingPrompts {
                     claimed: false,
                     attempts: vec![attempt],
                 };
+                if let Some(key) = &group.key {
+                    queue.by_key.insert(key.clone(), id);
+                }
                 queue.groups.insert(id, group);
                 queue.entries.push_back(Entry {
                     group: id,
@@ -423,21 +446,38 @@ impl PendingPrompts {
     }
 
     fn clear(&self, close: bool, only_ordinary: bool) {
-        let mut cancelled = Vec::with_capacity(MAX_PENDING_PROMPTS);
-        {
+        let cancelled = {
             let mut queue = self.lock();
             queue.closed |= close;
-            let mut keep = VecDeque::with_capacity(queue.entries.len());
-            for entry in std::mem::take(&mut queue.entries) {
-                if only_ordinary && explicit_delivery(&entry.request) {
-                    keep.push_back(entry);
+            if queue.entries.is_empty() {
+                Vec::new()
+            } else {
+                let total = queue.entries.len();
+                let mut cancelled = if only_ordinary {
+                    Vec::new()
                 } else {
-                    let group = queue.remove_group(&entry);
-                    cancelled.push((entry, group));
+                    Vec::with_capacity(total)
+                };
+                let mut keep = if only_ordinary {
+                    VecDeque::with_capacity(total)
+                } else {
+                    VecDeque::new()
+                };
+                for entry in std::mem::take(&mut queue.entries) {
+                    if only_ordinary && explicit_delivery(&entry.request) {
+                        keep.push_back(entry);
+                    } else {
+                        if cancelled.is_empty() {
+                            cancelled.reserve(total);
+                        }
+                        let group = queue.remove_group(&entry);
+                        cancelled.push((entry, group));
+                    }
                 }
+                queue.entries = keep;
+                cancelled
             }
-            queue.entries = keep;
-        }
+        };
         for (_entry, group) in cancelled {
             group.settle(Err(Error::request_cancelled()));
         }
@@ -503,18 +543,32 @@ impl PendingPrompts {
     }
 
     fn claim(&self, mode: Claim) -> Vec<PendingPrompt> {
-        let mut cancelled = Vec::with_capacity(MAX_PENDING_PROMPTS);
-        let mut claims = Vec::with_capacity(MAX_PENDING_PROMPTS);
-        {
+        let (claims, cancelled) = {
             let mut queue = self.lock();
-            let mut retained = VecDeque::with_capacity(queue.entries.len());
+            if queue.entries.is_empty() {
+                return Vec::new();
+            }
+            let total = queue.entries.len();
+            let claim_cap = match mode {
+                Claim::One(_) => 1,
+                Claim::Batch(_) => total,
+            };
+            let mut cancelled = Vec::new();
+            let mut claims = Vec::new();
+            let mut retained = VecDeque::with_capacity(total);
             for entry in std::mem::take(&mut queue.entries) {
                 if queue.groups[&entry.group].cancelled() {
+                    if cancelled.is_empty() {
+                        cancelled.reserve(total);
+                    }
                     let group = queue.remove_group(&entry);
                     cancelled.push((entry, group));
                 } else if is_steer(&entry.request)
                     && (matches!(mode, Claim::Batch(_)) || claims.is_empty())
                 {
+                    if claims.is_empty() {
+                        claims.reserve(claim_cap);
+                    }
                     queue
                         .groups
                         .get_mut(&entry.group)
@@ -534,17 +588,22 @@ impl PendingPrompts {
                         .get_mut(&entry.group)
                         .expect("entry has a live group");
                     if group.cancelled() {
+                        if cancelled.is_empty() {
+                            cancelled.reserve(total);
+                        }
                         let group = queue.remove_group(&entry);
                         cancelled.push((entry, group));
                     } else {
                         group.claimed = true;
+                        claims.reserve(1);
                         claims.push(entry);
                         break;
                     }
                 }
             }
             queue.entries = retained;
-        }
+            (claims, cancelled)
+        };
         let claims = claims
             .into_iter()
             .map(|entry| PendingPrompt {
@@ -975,5 +1034,21 @@ mod tests {
             .unwrap();
         server.abort();
         let _ = server.await;
+    }
+
+    #[test]
+    fn json_string_content_len_matches_serde_json_escaping() {
+        let all_ascii: String = (0u8..=127u8).map(char::from).collect();
+        let samples = [
+            "".to_string(),
+            "QUFB".repeat(64),
+            all_ascii,
+            format!("{}😀\"\\\n\t\x00\x1f{}", "a".repeat(70), "b".repeat(70)),
+            "こんにちは世界€".repeat(20),
+        ];
+        for sample in &samples {
+            let expected = serde_json::to_string(sample).unwrap().len() - 2;
+            assert_eq!(json_string_content_len(sample), expected);
+        }
     }
 }
