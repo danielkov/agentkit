@@ -19,38 +19,50 @@ pub(crate) fn build_request_bytes<P: CompletionsProvider>(
     provider: &P,
     request: &TurnRequest,
 ) -> Result<Vec<u8>, CompletionsError> {
+    let cache_plan = provider
+        .prompt_cache_plan(request)
+        .map_err(|error| CompletionsError::Protocol(error.to_string()))?;
+
     let mut config_fields =
         match serde_json::to_value(provider.config()).map_err(CompletionsError::Serialize)? {
             Value::Object(fields) => fields,
             _ => Map::new(),
         };
 
-    let (mut messages, mut item_map) = build_messages(&request.transcript)?;
+    let track_item_map = cache_plan.explicit.is_some();
+    let (mut messages, mut item_map) = build_messages(&request.transcript, track_item_map)?;
     if provider.requires_alternating_roles() {
         merge_consecutive_user_messages(&mut messages, &mut item_map);
     }
 
     let streaming = provider.streaming();
-    let stream_options = if streaming && !config_fields.contains_key("stream_options") {
+    let stream_options = if streaming
+        && !config_fields.contains_key("stream_options")
+        && !cache_plan.extra_fields.contains_key("stream_options")
+    {
         provider.stream_options()
     } else {
         None
     };
 
     let mut tools = build_tools(&request.available_tools)?;
+    let mut extra_fields = cache_plan.extra_fields;
 
-    let cache_plan = provider
-        .prompt_cache_plan(request)
-        .map_err(|error| CompletionsError::Protocol(error.to_string()))?;
-
-    if let Some(explicit) = &cache_plan.explicit {
-        apply_explicit_prompt_cache(
-            &mut messages,
-            &mut tools,
-            &request.transcript,
-            &item_map,
-            explicit,
-        )?;
+    // Reject unsupported collisions in `extra_fields` rather than silently
+    // discarding a provider's per-turn override.
+    for key in extra_fields.keys() {
+        let collision = match key.as_str() {
+            "messages" | "stream" => true,
+            "tools" => !tools.is_empty(),
+            "prompt_cache_key" => cache_plan.prompt_cache_key.is_some(),
+            "prompt_cache_retention" => cache_plan.prompt_cache_retention.is_some(),
+            _ => false,
+        };
+        if collision {
+            return Err(CompletionsError::Protocol(format!(
+                "prompt_cache_plan.extra_fields cannot override reserved field `{key}`"
+            )));
+        }
     }
 
     // Standard top-level keys and provider cache plan keys take precedence
@@ -68,21 +80,19 @@ pub(crate) fn build_request_bytes<P: CompletionsProvider>(
     if cache_plan.prompt_cache_retention.is_some() {
         config_fields.remove("prompt_cache_retention");
     }
-    let reserved_stream_options =
-        stream_options.is_some() || config_fields.contains_key("stream_options");
-    let extra_fields: Map<String, Value> = cache_plan
-        .extra_fields
-        .into_iter()
-        .filter(|(key, _)| {
-            !matches!(key.as_str(), "messages" | "stream" | "user")
-                && !(key == "tools" && !tools.is_empty())
-                && !(key == "stream_options" && reserved_stream_options)
-                && !(key == "prompt_cache_key" && cache_plan.prompt_cache_key.is_some())
-                && !(key == "prompt_cache_retention" && cache_plan.prompt_cache_retention.is_some())
-        })
-        .collect();
     for key in extra_fields.keys() {
         config_fields.remove(key);
+    }
+
+    if let Some(explicit) = &cache_plan.explicit {
+        apply_explicit_prompt_cache(
+            &mut messages,
+            &mut tools,
+            &mut extra_fields,
+            &mut config_fields,
+            &item_map,
+            explicit,
+        )?;
     }
 
     let wire = CompletionsWireBody {
@@ -91,7 +101,7 @@ pub(crate) fn build_request_bytes<P: CompletionsProvider>(
         stream: streaming,
         stream_options: stream_options.as_ref(),
         tools: &tools,
-        user: request.session_id.as_str(),
+        user: (!extra_fields.contains_key("user")).then_some(request.session_id.as_str()),
         prompt_cache_key: cache_plan.prompt_cache_key.as_deref(),
         prompt_cache_retention: cache_plan.prompt_cache_retention.as_deref(),
         extra_fields: &extra_fields,
@@ -118,7 +128,7 @@ struct CompletionsWireBody<'a> {
     stream: bool,
     stream_options: Option<&'a CompletionsStreamOptions>,
     tools: &'a [ToolDefinition<'a>],
-    user: &'a str,
+    user: Option<&'a str>,
     prompt_cache_key: Option<&'a str>,
     prompt_cache_retention: Option<&'a str>,
     extra_fields: &'a Map<String, Value>,
@@ -138,7 +148,9 @@ impl Serialize for CompletionsWireBody<'_> {
         if !self.tools.is_empty() {
             map.serialize_entry("tools", self.tools)?;
         }
-        map.serialize_entry("user", self.user)?;
+        if let Some(user) = self.user {
+            map.serialize_entry("user", user)?;
+        }
         if let Some(key) = self.prompt_cache_key {
             map.serialize_entry("prompt_cache_key", key)?;
         }
@@ -308,6 +320,47 @@ struct ToolCallFunction<'a> {
     arguments: String,
 }
 
+/// Exact mapping from source `Part` indices to emitted content blocks for a
+/// rendered `ChatMessage`.
+#[derive(Clone, Debug)]
+enum PartBlockMap {
+    /// Message emitted no content blocks (e.g. assistant tool-calls-only).
+    Empty,
+    /// Message emitted a single content block (as either a string or one block
+    /// merged into an adjacent user message). `last_emitted_part` is the source
+    /// `Part` index whose boundary equals the end of this rendered block.
+    Single { last_emitted_part: Option<usize> },
+    /// Message emitted multiple content blocks; `source_parts[i]` is the source
+    /// `Part` index that produced block `i`.
+    Blocks(Vec<usize>),
+}
+
+impl PartBlockMap {
+    fn block_count(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Single { .. } => 1,
+            Self::Blocks(parts) => parts.len(),
+        }
+    }
+
+    fn resolve_relative(&self, part_index: Option<usize>) -> Option<usize> {
+        match (self, part_index) {
+            (Self::Empty, _) => None,
+            (Self::Single { .. }, None) => Some(0),
+            (
+                Self::Single {
+                    last_emitted_part: Some(last),
+                },
+                Some(target),
+            ) if *last == target => Some(0),
+            (Self::Single { .. }, Some(_)) => None,
+            (Self::Blocks(parts), None) => parts.len().checked_sub(1),
+            (Self::Blocks(parts), Some(target)) => parts.iter().position(|&p| p == target),
+        }
+    }
+}
+
 /// Mapping from a single transcript `Item` to its rendered `ChatMessage`(s)
 /// after empty-assistant omission and optional strict-alternation user merging.
 #[derive(Clone, Debug)]
@@ -318,8 +371,7 @@ enum ItemMapping {
         /// Starting block index inside `UserContent::Parts` when merged into a
         /// preceding `User` message; `0` otherwise.
         block_offset: usize,
-        /// Number of content blocks contributed by this item when rendered as parts.
-        block_count: usize,
+        parts: PartBlockMap,
     },
     ToolResults {
         /// `(part_index, message_index)` for each `Part::ToolResult` emitted.
@@ -329,9 +381,14 @@ enum ItemMapping {
 
 fn build_messages<'a>(
     transcript: &'a [Arc<Item>],
+    track_item_map: bool,
 ) -> Result<(Vec<ChatMessage<'a>>, Vec<ItemMapping>), CompletionsError> {
     let mut messages = Vec::with_capacity(transcript.len());
-    let mut item_map = Vec::with_capacity(transcript.len());
+    let mut item_map = if track_item_map {
+        Vec::with_capacity(transcript.len())
+    } else {
+        Vec::new()
+    };
 
     for item in transcript {
         match item.kind {
@@ -349,81 +406,80 @@ fn build_messages<'a>(
                         tool_call_id: result.call_id.as_str(),
                         content: TextOrParts::Text(tool_output_to_cow(&result.output)),
                     });
-                    results.push((part_index, message_index));
+                    if track_item_map {
+                        results.push((part_index, message_index));
+                    }
                 }
-                item_map.push(ItemMapping::ToolResults { results });
+                if track_item_map {
+                    item_map.push(ItemMapping::ToolResults { results });
+                }
             }
             ItemKind::System | ItemKind::Context => {
                 let message_index = messages.len();
+                let (content, last_emitted_part) = stringify_parts(&item.parts, item.kind)?;
                 messages.push(ChatMessage::System {
-                    content: TextOrParts::Text(stringify_parts(&item.parts, item.kind)?),
+                    content: TextOrParts::Text(content),
                 });
-                item_map.push(ItemMapping::Single {
-                    message_index,
-                    block_offset: 0,
-                    block_count: 1,
-                });
-            }
-            ItemKind::Developer => {
-                let message_index = messages.len();
-                messages.push(ChatMessage::Developer {
-                    content: TextOrParts::Text(stringify_parts(&item.parts, item.kind)?),
-                });
-                item_map.push(ItemMapping::Single {
-                    message_index,
-                    block_offset: 0,
-                    block_count: 1,
-                });
-            }
-            ItemKind::User => {
-                let message_index = messages.len();
-                let content = build_user_content(&item.parts)?;
-                let block_count = match &content {
-                    UserContent::Text(_) => 1,
-                    UserContent::Parts(parts) => parts.len(),
-                };
-                messages.push(ChatMessage::User { content });
-                item_map.push(ItemMapping::Single {
-                    message_index,
-                    block_offset: 0,
-                    block_count,
-                });
-            }
-            ItemKind::Notification => {
-                let message_index = messages.len();
-                messages.push(ChatMessage::User {
-                    content: UserContent::Text(Cow::Owned(wrap_notification(&stringify_parts(
-                        &item.parts,
-                        item.kind,
-                    )?))),
-                });
-                item_map.push(ItemMapping::Single {
-                    message_index,
-                    block_offset: 0,
-                    block_count: 1,
-                });
-            }
-            ItemKind::Assistant => {
-                if let Some(message) = build_assistant_message(item)? {
-                    let message_index = messages.len();
-                    let block_count = match &message {
-                        ChatMessage::Assistant {
-                            content: Some(TextOrParts::Text(_)),
-                            ..
-                        } => 1,
-                        ChatMessage::Assistant {
-                            content: Some(TextOrParts::Parts(parts)),
-                            ..
-                        } => parts.len(),
-                        _ => 0,
-                    };
-                    messages.push(message);
+                if track_item_map {
                     item_map.push(ItemMapping::Single {
                         message_index,
                         block_offset: 0,
-                        block_count,
+                        parts: PartBlockMap::Single { last_emitted_part },
                     });
-                } else {
+                }
+            }
+            ItemKind::Developer => {
+                let message_index = messages.len();
+                let (content, last_emitted_part) = stringify_parts(&item.parts, item.kind)?;
+                messages.push(ChatMessage::Developer {
+                    content: TextOrParts::Text(content),
+                });
+                if track_item_map {
+                    item_map.push(ItemMapping::Single {
+                        message_index,
+                        block_offset: 0,
+                        parts: PartBlockMap::Single { last_emitted_part },
+                    });
+                }
+            }
+            ItemKind::User => {
+                let message_index = messages.len();
+                let (content, parts) = build_user_content(&item.parts, track_item_map)?;
+                messages.push(ChatMessage::User { content });
+                if track_item_map {
+                    item_map.push(ItemMapping::Single {
+                        message_index,
+                        block_offset: 0,
+                        parts,
+                    });
+                }
+            }
+            ItemKind::Notification => {
+                let message_index = messages.len();
+                let (content, last_emitted_part) = stringify_parts(&item.parts, item.kind)?;
+                messages.push(ChatMessage::User {
+                    content: UserContent::Text(Cow::Owned(wrap_notification(&content))),
+                });
+                if track_item_map {
+                    item_map.push(ItemMapping::Single {
+                        message_index,
+                        block_offset: 0,
+                        parts: PartBlockMap::Single { last_emitted_part },
+                    });
+                }
+            }
+            ItemKind::Assistant => {
+                if let Some((message, parts)) = build_assistant_message(item, track_item_map)? {
+                    let message_index = messages.len();
+                    messages.push(message);
+                    if track_item_map {
+                        item_map.push(ItemMapping::Single {
+                            message_index,
+                            block_offset: 0,
+                            parts,
+                        });
+                    }
+                } else if track_item_map {
                     item_map.push(ItemMapping::Skipped);
                 }
             }
@@ -446,11 +502,13 @@ fn wrap_notification(text: &str) -> String {
 /// "Either content or tool_calls must be set".
 fn build_assistant_message<'a>(
     item: &'a Item,
-) -> Result<Option<ChatMessage<'a>>, CompletionsError> {
+    track_parts: bool,
+) -> Result<Option<(ChatMessage<'a>, PartBlockMap)>, CompletionsError> {
     let mut tool_calls = Vec::new();
     let mut content_parts: Vec<TextPart<'a>> = Vec::new();
+    let mut emitted_indices: Vec<usize> = Vec::new();
 
-    for part in &item.parts {
+    for (part_index, part) in item.parts.iter().enumerate() {
         match part {
             Part::Text(text) => {
                 if !text.text.is_empty() {
@@ -459,6 +517,9 @@ fn build_assistant_message<'a>(
                         text: Cow::Borrowed(text.text.as_str()),
                         cache_control: None,
                     });
+                    if track_parts {
+                        emitted_indices.push(part_index);
+                    }
                 }
             }
             Part::Structured(structured) => {
@@ -470,6 +531,9 @@ fn build_assistant_message<'a>(
                     ),
                     cache_control: None,
                 });
+                if track_parts {
+                    emitted_indices.push(part_index);
+                }
             }
             Part::Reasoning(reasoning) => {
                 if let Some(summary) = &reasoning.summary {
@@ -478,6 +542,9 @@ fn build_assistant_message<'a>(
                         text: Cow::Borrowed(summary.as_str()),
                         cache_control: None,
                     });
+                    if track_parts {
+                        emitted_indices.push(part_index);
+                    }
                 }
             }
             Part::ToolCall(call) => {
@@ -500,45 +567,75 @@ fn build_assistant_message<'a>(
         }
     }
 
-    let content = match content_parts.len() {
-        0 => None,
-        1 => Some(TextOrParts::Text(
-            content_parts.pop().expect("len == 1").text,
-        )),
-        _ => Some(TextOrParts::Parts(content_parts)),
+    let (content, part_map) = match content_parts.len() {
+        0 => (None, PartBlockMap::Empty),
+        1 => (
+            Some(TextOrParts::Text(
+                content_parts.pop().expect("len == 1").text,
+            )),
+            PartBlockMap::Single {
+                last_emitted_part: emitted_indices.first().copied(),
+            },
+        ),
+        _ => (
+            Some(TextOrParts::Parts(content_parts)),
+            PartBlockMap::Blocks(emitted_indices),
+        ),
     };
 
     if content.is_none() && tool_calls.is_empty() {
         return Ok(None);
     }
 
-    Ok(Some(ChatMessage::Assistant {
-        content,
-        tool_calls,
-    }))
+    Ok(Some((
+        ChatMessage::Assistant {
+            content,
+            tool_calls,
+        },
+        part_map,
+    )))
 }
 
-fn build_user_content<'a>(parts: &'a [Part]) -> Result<UserContent<'a>, CompletionsError> {
+fn build_user_content<'a>(
+    parts: &'a [Part],
+    track_parts: bool,
+) -> Result<(UserContent<'a>, PartBlockMap), CompletionsError> {
     if let [Part::Text(text)] = parts {
-        return Ok(UserContent::Text(Cow::Borrowed(text.text.as_str())));
+        return Ok((
+            UserContent::Text(Cow::Borrowed(text.text.as_str())),
+            PartBlockMap::Single {
+                last_emitted_part: Some(0),
+            },
+        ));
     }
     let mut content = Vec::new();
+    let mut emitted_indices = Vec::new();
 
-    for part in parts {
+    for (part_index, part) in parts.iter().enumerate() {
         match part {
-            Part::Text(text) => content.push(UserPart::Text {
-                kind: "text",
-                text: Cow::Borrowed(text.text.as_str()),
-                cache_control: None,
-            }),
-            Part::Structured(structured) => content.push(UserPart::Text {
-                kind: "text",
-                text: Cow::Owned(
-                    serde_json::to_string_pretty(&structured.value)
-                        .map_err(CompletionsError::Serialize)?,
-                ),
-                cache_control: None,
-            }),
+            Part::Text(text) => {
+                content.push(UserPart::Text {
+                    kind: "text",
+                    text: Cow::Borrowed(text.text.as_str()),
+                    cache_control: None,
+                });
+                if track_parts {
+                    emitted_indices.push(part_index);
+                }
+            }
+            Part::Structured(structured) => {
+                content.push(UserPart::Text {
+                    kind: "text",
+                    text: Cow::Owned(
+                        serde_json::to_string_pretty(&structured.value)
+                            .map_err(CompletionsError::Serialize)?,
+                    ),
+                    cache_control: None,
+                });
+                if track_parts {
+                    emitted_indices.push(part_index);
+                }
+            }
             Part::Reasoning(reasoning) => {
                 if let Some(summary) = &reasoning.summary {
                     content.push(UserPart::Text {
@@ -546,25 +643,38 @@ fn build_user_content<'a>(parts: &'a [Part]) -> Result<UserContent<'a>, Completi
                         text: Cow::Borrowed(summary.as_str()),
                         cache_control: None,
                     });
+                    if track_parts {
+                        emitted_indices.push(part_index);
+                    }
                 }
             }
-            Part::Media(media) => content.push(UserPart::Raw(media_to_content(media)?)),
-            Part::File(file) => match file_to_content(file)? {
-                Value::Object(mut obj)
-                    if obj.get("type").and_then(Value::as_str) == Some("text")
-                        && matches!(obj.get("text"), Some(Value::String(_))) =>
-                {
-                    let Some(Value::String(text)) = obj.remove("text") else {
-                        unreachable!();
-                    };
-                    content.push(UserPart::Text {
-                        kind: "text",
-                        text: Cow::Owned(text),
-                        cache_control: None,
-                    });
+            Part::Media(media) => {
+                content.push(UserPart::Raw(media_to_content(media)?));
+                if track_parts {
+                    emitted_indices.push(part_index);
                 }
-                other => content.push(UserPart::Raw(other)),
-            },
+            }
+            Part::File(file) => {
+                match file_to_content(file)? {
+                    Value::Object(mut obj)
+                        if obj.get("type").and_then(Value::as_str) == Some("text")
+                            && matches!(obj.get("text"), Some(Value::String(_))) =>
+                    {
+                        let Some(Value::String(text)) = obj.remove("text") else {
+                            unreachable!();
+                        };
+                        content.push(UserPart::Text {
+                            kind: "text",
+                            text: Cow::Owned(text),
+                            cache_control: None,
+                        });
+                    }
+                    other => content.push(UserPart::Raw(other)),
+                }
+                if track_parts {
+                    emitted_indices.push(part_index);
+                }
+            }
             Part::ToolCall(_) | Part::ToolResult(_) | Part::Custom(_) => {
                 return Err(CompletionsError::UnsupportedPart {
                     role: ItemKind::User,
@@ -578,20 +688,31 @@ fn build_user_content<'a>(parts: &'a [Part]) -> Result<UserContent<'a>, Completi
         && matches!(content[0], UserPart::Text { .. })
         && let Some(UserPart::Text { text, .. }) = content.pop()
     {
-        Ok(UserContent::Text(text))
+        Ok((
+            UserContent::Text(text),
+            PartBlockMap::Single {
+                last_emitted_part: emitted_indices.first().copied(),
+            },
+        ))
+    } else if content.is_empty() {
+        Ok((UserContent::Parts(content), PartBlockMap::Empty))
     } else {
-        Ok(UserContent::Parts(content))
+        Ok((
+            UserContent::Parts(content),
+            PartBlockMap::Blocks(emitted_indices),
+        ))
     }
 }
 
 fn stringify_parts<'a>(
     parts: &'a [Part],
     role: ItemKind,
-) -> Result<Cow<'a, str>, CompletionsError> {
+) -> Result<(Cow<'a, str>, Option<usize>), CompletionsError> {
     let mut first: Option<Cow<'a, str>> = None;
     let mut joined: Option<String> = None;
+    let mut last_emitted: Option<usize> = None;
 
-    for part in parts {
+    for (part_index, part) in parts.iter().enumerate() {
         let segment: Cow<'a, str> = match part {
             Part::Text(text) => Cow::Borrowed(text.text.as_str()),
             Part::Structured(structured) => Cow::Owned(
@@ -611,6 +732,7 @@ fn stringify_parts<'a>(
                 });
             }
         };
+        last_emitted = Some(part_index);
         if let Some(buf) = &mut joined {
             buf.push_str("\n\n");
             buf.push_str(&segment);
@@ -625,11 +747,12 @@ fn stringify_parts<'a>(
         }
     }
 
-    Ok(match (joined, first) {
+    let text = match (joined, first) {
         (Some(buf), _) => Cow::Owned(buf),
         (None, Some(single)) => single,
         (None, None) => Cow::Borrowed(""),
-    })
+    };
+    Ok((text, last_emitted))
 }
 
 fn tool_output_to_cow(output: &agentkit_core::ToolOutput) -> Cow<'_, str> {
@@ -743,14 +866,22 @@ fn take_user_content_as_parts<'a>(content: UserContent<'a>) -> Vec<UserPart<'a>>
 fn apply_explicit_prompt_cache<'a>(
     messages: &mut [ChatMessage<'a>],
     tools: &mut [ToolDefinition<'a>],
-    transcript: &[Arc<Item>],
+    extra_fields: &mut Map<String, Value>,
+    config_fields: &mut Map<String, Value>,
     item_map: &[ItemMapping],
     explicit: &'a CompletionsExplicitPromptCache,
 ) -> Result<(), CompletionsError> {
     let max = explicit.max_breakpoints;
-    let selected = if max == 0 {
-        &[][..]
-    } else if explicit.breakpoints.len() > max {
+    if max == 0 {
+        if explicit.required && !explicit.breakpoints.is_empty() {
+            return Err(CompletionsError::Protocol(
+                "provider does not support explicit prompt cache breakpoints (max_breakpoints = 0)"
+                    .into(),
+            ));
+        }
+        return Ok(());
+    }
+    let selected = if explicit.breakpoints.len() > max {
         &explicit.breakpoints[explicit.breakpoints.len() - max..]
     } else {
         &explicit.breakpoints[..]
@@ -759,41 +890,31 @@ fn apply_explicit_prompt_cache<'a>(
     let mut unsupported = Vec::new();
     for breakpoint in selected {
         let applied = match breakpoint {
-            PromptCacheBreakpoint::ToolsEnd => match tools.last_mut() {
-                Some(tool) => {
-                    tool.cache_control = Some(&explicit.cache_control);
-                    true
-                }
-                None => false,
-            },
-            PromptCacheBreakpoint::TranscriptItemEnd { index } => resolve_item_target(
-                item_map, *index,
-            )
-            .is_some_and(|(message_index, block_offset, block_count)| {
-                apply_cache_control_to_message(
-                    messages,
-                    transcript,
-                    *index,
-                    message_index,
-                    block_offset,
-                    block_count,
-                    None,
-                    &explicit.cache_control,
-                )
-            }),
+            PromptCacheBreakpoint::ToolsEnd => apply_cache_control_to_last_tool(
+                tools,
+                extra_fields,
+                config_fields,
+                &explicit.cache_control,
+            ),
+            PromptCacheBreakpoint::TranscriptItemEnd { index } => {
+                resolve_item_target(item_map, *index).is_some_and(|(message_index, block_index)| {
+                    apply_cache_control_to_message(
+                        messages,
+                        message_index,
+                        block_index,
+                        &explicit.cache_control,
+                    )
+                })
+            }
             PromptCacheBreakpoint::TranscriptPartEnd {
                 item_index,
                 part_index,
             } => resolve_part_target(item_map, *item_index, *part_index).is_some_and(
-                |(message_index, block_offset, block_count, content_part_index)| {
+                |(message_index, block_index)| {
                     apply_cache_control_to_message(
                         messages,
-                        transcript,
-                        *item_index,
                         message_index,
-                        block_offset,
-                        block_count,
-                        content_part_index,
+                        block_index,
                         &explicit.cache_control,
                     )
                 },
@@ -814,124 +935,123 @@ fn apply_explicit_prompt_cache<'a>(
     Ok(())
 }
 
-fn resolve_item_target(
-    item_map: &[ItemMapping],
-    target_index: usize,
-) -> Option<(usize, usize, usize)> {
-    match item_map.get(target_index)? {
-        ItemMapping::Skipped => None,
-        ItemMapping::Single {
-            message_index,
-            block_offset,
-            block_count,
-        } => Some((*message_index, *block_offset, *block_count)),
-        ItemMapping::ToolResults { results } => results.last().map(|&(_, msg_idx)| (msg_idx, 0, 1)),
+fn apply_cache_control_to_last_tool<'a>(
+    tools: &mut [ToolDefinition<'a>],
+    extra_fields: &mut Map<String, Value>,
+    config_fields: &mut Map<String, Value>,
+    cache_control: &'a CompletionsCacheControl,
+) -> bool {
+    if let Some(tool) = tools.last_mut() {
+        tool.cache_control = Some(cache_control);
+        return true;
     }
+    let wire_tools = extra_fields
+        .get_mut("tools")
+        .or_else(|| config_fields.get_mut("tools"));
+    if let Some(Value::Array(raw_tools)) = wire_tools
+        && let Some(Value::Object(last_tool)) = raw_tools.last_mut()
+        && let Ok(value) = serde_json::to_value(cache_control)
+    {
+        last_tool.insert("cache_control".into(), value);
+        return true;
+    }
+    false
+}
+
+/// Resolves an item-end breakpoint to `(message_index, block_index)`.
+///
+/// When `target_index` emitted no wire message at all (an elided empty
+/// assistant or empty tool item), walks backward to the preceding rendered
+/// item whose end represents the exact same prompt prefix.
+fn resolve_item_target(item_map: &[ItemMapping], target_index: usize) -> Option<(usize, usize)> {
+    if target_index >= item_map.len() {
+        return None;
+    }
+    for mapping in item_map[..=target_index].iter().rev() {
+        match mapping {
+            ItemMapping::Skipped => continue,
+            ItemMapping::ToolResults { results } if results.is_empty() => continue,
+            ItemMapping::ToolResults { results } => {
+                return results.last().map(|&(_, msg_idx)| (msg_idx, 0));
+            }
+            ItemMapping::Single {
+                message_index,
+                block_offset,
+                parts,
+            } => {
+                let relative = parts.resolve_relative(None)?;
+                return Some((*message_index, block_offset.checked_add(relative)?));
+            }
+        }
+    }
+    None
 }
 
 fn resolve_part_target(
     item_map: &[ItemMapping],
     target_item_index: usize,
     target_part_index: usize,
-) -> Option<(usize, usize, usize, Option<usize>)> {
+) -> Option<(usize, usize)> {
     match item_map.get(target_item_index)? {
         ItemMapping::Skipped => None,
         ItemMapping::Single {
             message_index,
             block_offset,
-            block_count,
-        } => Some((
-            *message_index,
-            *block_offset,
-            *block_count,
-            Some(target_part_index),
-        )),
+            parts,
+        } => {
+            if parts.block_count() == 0 {
+                return None;
+            }
+            let relative = parts.resolve_relative(Some(target_part_index))?;
+            Some((*message_index, block_offset.checked_add(relative)?))
+        }
         ItemMapping::ToolResults { results } => results
             .iter()
             .find(|&&(p_idx, _)| p_idx == target_part_index)
-            .map(|&(_, msg_idx)| (msg_idx, 0, 1, Some(0))),
+            .map(|&(_, msg_idx)| (msg_idx, 0)),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn apply_cache_control_to_message<'a>(
     messages: &mut [ChatMessage<'a>],
-    transcript: &[Arc<Item>],
-    transcript_item_index: usize,
     message_index: usize,
-    block_offset: usize,
-    block_count: usize,
-    content_part_index: Option<usize>,
+    block_index: usize,
     cache_control: &'a CompletionsCacheControl,
 ) -> bool {
     let Some(message) = messages.get_mut(message_index) else {
-        return false;
-    };
-    let Some(item) = transcript.get(transcript_item_index) else {
         return false;
     };
 
     match message {
         ChatMessage::System { content }
         | ChatMessage::Developer { content }
-        | ChatMessage::Tool { content, .. } => apply_cache_control_to_text_or_parts(
-            content,
-            item,
-            block_offset,
-            block_count,
-            content_part_index,
-            cache_control,
-        ),
-        ChatMessage::Assistant {
+        | ChatMessage::Tool { content, .. }
+        | ChatMessage::Assistant {
             content: Some(content),
             ..
-        } => apply_cache_control_to_text_or_parts(
-            content,
-            item,
-            block_offset,
-            block_count,
-            content_part_index,
-            cache_control,
-        ),
+        } => apply_cache_control_to_text_or_parts(content, block_index, cache_control),
         ChatMessage::Assistant { content: None, .. } => false,
-        ChatMessage::User { content } => apply_cache_control_to_user_content(
-            content,
-            item,
-            block_offset,
-            block_count,
-            content_part_index,
-            cache_control,
-        ),
+        ChatMessage::User { content } => {
+            apply_cache_control_to_user_content(content, block_index, cache_control)
+        }
     }
 }
 
 fn apply_cache_control_to_text_or_parts<'a>(
     content: &mut TextOrParts<'a>,
-    item: &Item,
-    block_offset: usize,
-    block_count: usize,
-    content_part_index: Option<usize>,
+    block_index: usize,
     cache_control: &'a CompletionsCacheControl,
 ) -> bool {
     match content {
         TextOrParts::Parts(blocks) => {
-            let Some(block_index) = resolve_block_index(
-                item,
-                block_offset,
-                block_count,
-                blocks.len(),
-                content_part_index,
-            ) else {
+            let Some(block) = blocks.get_mut(block_index) else {
                 return false;
             };
-            blocks[block_index].cache_control = Some(cache_control);
+            block.cache_control = Some(cache_control);
             true
         }
         TextOrParts::Text(_) => {
-            if item.kind != ItemKind::Tool && item.parts.len() != 1 {
-                return false;
-            }
-            if content_part_index.is_some_and(|part_index| part_index != 0) {
+            if block_index != 0 {
                 return false;
             }
             let TextOrParts::Text(text) =
@@ -951,24 +1071,15 @@ fn apply_cache_control_to_text_or_parts<'a>(
 
 fn apply_cache_control_to_user_content<'a>(
     content: &mut UserContent<'a>,
-    item: &Item,
-    block_offset: usize,
-    block_count: usize,
-    content_part_index: Option<usize>,
+    block_index: usize,
     cache_control: &'a CompletionsCacheControl,
 ) -> bool {
     match content {
         UserContent::Parts(blocks) => {
-            let Some(block_index) = resolve_block_index(
-                item,
-                block_offset,
-                block_count,
-                blocks.len(),
-                content_part_index,
-            ) else {
+            let Some(block) = blocks.get_mut(block_index) else {
                 return false;
             };
-            match &mut blocks[block_index] {
+            match block {
                 UserPart::Text {
                     cache_control: slot,
                     ..
@@ -988,10 +1099,7 @@ fn apply_cache_control_to_user_content<'a>(
             }
         }
         UserContent::Text(_) => {
-            if item.kind != ItemKind::Tool && item.parts.len() != 1 {
-                return false;
-            }
-            if content_part_index.is_some_and(|part_index| part_index != 0) {
+            if block_index != 0 {
                 return false;
             }
             let UserContent::Text(text) =
@@ -1007,68 +1115,6 @@ fn apply_cache_control_to_user_content<'a>(
             true
         }
     }
-}
-
-fn resolve_block_index(
-    item: &Item,
-    block_offset: usize,
-    block_count: usize,
-    total_blocks: usize,
-    content_part_index: Option<usize>,
-) -> Option<usize> {
-    if block_count == 0 {
-        return None;
-    }
-    let relative = match content_part_index {
-        Some(part_index) => {
-            if item.kind == ItemKind::Tool {
-                (part_index == 0).then_some(0)
-            } else if item.kind == ItemKind::Notification {
-                (item.parts.len() == 1 && part_index == 0).then_some(0)
-            } else {
-                let mapping = cacheable_content_part_indices(item);
-                mapping.iter().position(|mapped| *mapped == part_index)
-            }
-        }
-        None => {
-            if item.kind == ItemKind::Notification && item.parts.len() != 1 {
-                return None;
-            }
-            block_count.checked_sub(1)
-        }
-    }?;
-    let absolute = block_offset.checked_add(relative)?;
-    (absolute < total_blocks).then_some(absolute)
-}
-
-fn cacheable_content_part_indices(item: &Item) -> Vec<usize> {
-    item.parts
-        .iter()
-        .enumerate()
-        .filter_map(|(index, part)| match item.kind {
-            ItemKind::System | ItemKind::Developer | ItemKind::Context => match part {
-                Part::Text(_) | Part::Structured(_) => Some(index),
-                Part::Reasoning(reasoning) if reasoning.summary.is_some() => Some(index),
-                _ => None,
-            },
-            ItemKind::User => match part {
-                Part::Text(_) | Part::Structured(_) | Part::Media(_) | Part::File(_) => Some(index),
-                Part::Reasoning(reasoning) if reasoning.summary.is_some() => Some(index),
-                _ => None,
-            },
-            ItemKind::Notification => match part {
-                Part::Text(_) | Part::Structured(_) => Some(index),
-                _ => None,
-            },
-            ItemKind::Assistant => match part {
-                Part::Text(text) if !text.text.is_empty() => Some(index),
-                Part::Structured(_) => Some(index),
-                Part::Reasoning(reasoning) if reasoning.summary.is_some() => Some(index),
-                _ => None,
-            },
-            ItemKind::Tool => None,
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -1477,7 +1523,7 @@ mod tests {
         )
         .with_mime_type("application/pdf");
         let parts = [Part::File(file)];
-        let content = build_user_content(&parts).unwrap();
+        let (content, _) = build_user_content(&parts, false).unwrap();
         assert_eq!(
             serde_json::to_value(content).unwrap(),
             json!("Attached file: report.pdf (application/pdf)")
@@ -1491,9 +1537,11 @@ mod tests {
             strict: bool,
             breakpoints: Vec<PromptCacheBreakpoint>,
             required: bool,
+            max_breakpoints: usize,
+            config: Value,
         }
         impl CompletionsProvider for ExplicitCacheProvider {
-            type Config = TestConfig;
+            type Config = Value;
             fn provider_name(&self) -> &str {
                 "explicit"
             }
@@ -1501,10 +1549,7 @@ mod tests {
                 "https://example.test/v1/chat/completions"
             }
             fn config(&self) -> &Self::Config {
-                static CFG: OnceLock<TestConfig> = OnceLock::new();
-                CFG.get_or_init(|| TestConfig {
-                    model: "claude-test".into(),
-                })
+                &self.config
             }
             fn requires_alternating_roles(&self) -> bool {
                 self.strict
@@ -1518,7 +1563,7 @@ mod tests {
                         breakpoints: self.breakpoints.clone(),
                         cache_control: CompletionsCacheControl::ephemeral_with_ttl("1h"),
                         required: self.required,
-                        max_breakpoints: 4,
+                        max_breakpoints: self.max_breakpoints,
                     }),
                     ..Default::default()
                 })
@@ -1546,6 +1591,8 @@ mod tests {
                 PromptCacheBreakpoint::TranscriptItemEnd { index: 2 },
             ],
             required: true,
+            max_breakpoints: 4,
+            config: json!({"model": "claude-test"}),
         };
         let body = build_request_body(&provider, &req).unwrap();
         assert!(body["tools"][0].get("cache_control").is_none());
@@ -1561,29 +1608,131 @@ mod tests {
             json!({"type": "ephemeral", "ttl": "1h"})
         );
 
-        // Required breakpoint on a skipped empty assistant must fail cleanly.
-        let missing = ExplicitCacheProvider {
+        // Elided empty assistant item-end resolves cleanly to the preceding rendered prefix (item 0).
+        let elided_prefix = ExplicitCacheProvider {
             strict: false,
             breakpoints: vec![PromptCacheBreakpoint::TranscriptItemEnd { index: 1 }],
             required: true,
+            max_breakpoints: 4,
+            config: json!({"model": "claude-test"}),
         };
-        assert!(build_request_body(&missing, &req).is_err());
+        let body = build_request_body(&elided_prefix, &req).unwrap();
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+        assert_eq!(body["messages"][1]["content"], "second");
+
+        // Multipart notification merged with a following user message still honors item-end on item 0.
+        let notif_req = turn_request(
+            vec![
+                Item::new(
+                    ItemKind::Notification,
+                    vec![Part::text("part a"), Part::text("part b")],
+                ),
+                Item::text(ItemKind::User, "new user"),
+            ],
+            Vec::new(),
+        );
+        let notif_provider = ExplicitCacheProvider {
+            strict: true,
+            breakpoints: vec![PromptCacheBreakpoint::TranscriptItemEnd { index: 0 }],
+            required: true,
+            max_breakpoints: 4,
+            config: json!({"model": "claude-test"}),
+        };
+        let body = build_request_body(&notif_provider, &notif_req).unwrap();
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+        assert!(
+            body["messages"][0]["content"][1]
+                .get("cache_control")
+                .is_none()
+        );
+
+        // User item with omitted summaryless reasoning followed by text honors TranscriptPartEnd(0, 1) standalone.
+        let omitted_reasoning_req = turn_request(
+            vec![Item::new(
+                ItemKind::User,
+                vec![
+                    Part::Reasoning(ReasoningPart {
+                        summary: None,
+                        data: None,
+                        redacted: false,
+                        metadata: MetadataMap::new(),
+                    }),
+                    Part::text("kept text"),
+                ],
+            )],
+            Vec::new(),
+        );
+        let part_provider = ExplicitCacheProvider {
+            strict: false,
+            breakpoints: vec![PromptCacheBreakpoint::TranscriptPartEnd {
+                item_index: 0,
+                part_index: 1,
+            }],
+            required: true,
+            max_breakpoints: 4,
+            config: json!({"model": "claude-test"}),
+        };
+        let body = build_request_body(&part_provider, &omitted_reasoning_req).unwrap();
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+
+        // ToolsEnd falls back to config-supplied `tools` when `available_tools` is empty.
+        let fallback_tools_provider = ExplicitCacheProvider {
+            strict: false,
+            breakpoints: vec![PromptCacheBreakpoint::ToolsEnd],
+            required: true,
+            max_breakpoints: 4,
+            config: json!({
+                "model": "claude-test",
+                "tools": [{"type": "function", "function": {"name": "search", "parameters": {}}}]
+            }),
+        };
+        let body = build_request_body(
+            &fallback_tools_provider,
+            &turn_request(vec![Item::text(ItemKind::User, "hi")], Vec::new()),
+        )
+        .unwrap();
+        assert_eq!(
+            body["tools"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+
+        // Nonempty required plan with max_breakpoints = 0 must fail cleanly.
+        let zero_budget = ExplicitCacheProvider {
+            strict: false,
+            breakpoints: vec![PromptCacheBreakpoint::ToolsEnd],
+            required: true,
+            max_breakpoints: 0,
+            config: json!({"model": "claude-test"}),
+        };
+        assert!(build_request_body(&zero_budget, &req).is_err());
     }
 
     #[test]
-    fn config_stream_options_preserved_and_colliding_keys_deduplicated() {
+    fn config_stream_options_preserved_and_per_turn_overrides_honored() {
         #[derive(Clone)]
-        struct CollidingProvider(Value);
-        impl CompletionsProvider for CollidingProvider {
+        struct OverrideProvider {
+            config: Value,
+            extra: Map<String, Value>,
+        }
+        impl CompletionsProvider for OverrideProvider {
             type Config = Value;
             fn provider_name(&self) -> &str {
-                "colliding"
+                "override"
             }
             fn endpoint_url(&self) -> &str {
                 "https://example.test/v1/chat/completions"
             }
             fn config(&self) -> &Self::Config {
-                &self.0
+                &self.config
             }
             fn streaming(&self) -> bool {
                 true
@@ -1595,23 +1744,26 @@ mod tests {
                 &self,
                 _request: &TurnRequest,
             ) -> Result<crate::CompletionsPromptCachePlan, LoopError> {
-                let mut plan = crate::CompletionsPromptCachePlan {
+                Ok(crate::CompletionsPromptCachePlan {
                     prompt_cache_key: Some("plan-key".into()),
+                    extra_fields: self.extra.clone(),
                     ..Default::default()
-                };
-                plan.extra_fields
-                    .insert("messages".into(), json!("ignored-duplicate"));
-                plan.extra_fields.insert("custom".into(), json!("ok"));
-                Ok(plan)
+                })
             }
         }
 
-        let provider = CollidingProvider(json!({
-            "model": "gpt-test",
-            "stream_options": { "include_usage": false },
-            "user": "stale-user",
-            "prompt_cache_key": "stale-key"
-        }));
+        let mut extra = Map::new();
+        extra.insert("user".into(), json!("tenant-17"));
+        extra.insert("custom".into(), json!("ok"));
+        let provider = OverrideProvider {
+            config: json!({
+                "model": "gpt-test",
+                "stream_options": { "include_usage": false },
+                "user": "stale-user",
+                "prompt_cache_key": "stale-key"
+            }),
+            extra,
+        };
         let bytes = build_request_bytes(
             &provider,
             &turn_request(vec![Item::text(ItemKind::User, "hi")], Vec::new()),
@@ -1624,8 +1776,23 @@ mod tests {
         assert_eq!(raw.matches("\"prompt_cache_key\":").count(), 1);
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["stream_options"]["include_usage"], false);
-        assert_eq!(body["user"], "session");
+        assert_eq!(body["user"], "tenant-17");
         assert_eq!(body["prompt_cache_key"], "plan-key");
         assert_eq!(body["custom"], "ok");
+
+        // Colliding with reserved keys like `messages` must error rather than silently discard.
+        let mut bad_extra = Map::new();
+        bad_extra.insert("messages".into(), json!("bad"));
+        let bad_provider = OverrideProvider {
+            config: json!({"model": "gpt-test"}),
+            extra: bad_extra,
+        };
+        assert!(
+            build_request_bytes(
+                &bad_provider,
+                &turn_request(vec![Item::text(ItemKind::User, "hi")], Vec::new()),
+            )
+            .is_err()
+        );
     }
 }
