@@ -152,15 +152,10 @@ impl CompositeReporter {
 }
 
 impl LoopObserver for CompositeReporter {
-    fn handle_event(&self, event: ObservedEvent) {
-        if self.children.is_empty() {
-            return;
+    fn handle_event(&self, event: &ObservedEvent) {
+        for child in &self.children {
+            child.handle_event(event);
         }
-        let last = self.children.len() - 1;
-        for child in &self.children[..last] {
-            child.handle_event(event.clone());
-        }
-        self.children[last].handle_event(event);
     }
 }
 
@@ -284,7 +279,7 @@ impl<W> LoopObserver for JsonlReporter<W>
 where
     W: Write + Send,
 {
-    fn handle_event(&self, event: ObservedEvent) {
+    fn handle_event(&self, event: &ObservedEvent) {
         let result = with_scratch_buf(|buf| -> Result<(), ReportError> {
             let envelope = EventEnvelope {
                 timestamp: SystemTime::now(),
@@ -409,17 +404,16 @@ impl UsageReporter {
 }
 
 impl LoopObserver for UsageReporter {
-    fn handle_event(&self, event: ObservedEvent) {
-        let event = event.event;
+    fn handle_event(&self, event: &ObservedEvent) {
         let mut summary = self.summary.lock().unwrap_or_else(|e| e.into_inner());
         summary.events_seen += 1;
-        match event {
-            AgentEvent::UsageUpdated(usage) => Self::absorb(&mut summary, &usage),
+        match &event.event {
+            AgentEvent::UsageUpdated(usage) => Self::absorb(&mut summary, usage),
             AgentEvent::TurnFinished(TurnResult {
                 usage: Some(usage), ..
             }) => {
                 summary.turn_results_seen += 1;
-                Self::absorb(&mut summary, &usage);
+                Self::absorb(&mut summary, usage);
             }
             AgentEvent::TurnFinished(_) => {
                 summary.turn_results_seen += 1;
@@ -480,15 +474,15 @@ impl TranscriptReporter {
 }
 
 impl LoopObserver for TranscriptReporter {
-    fn handle_event(&self, event: ObservedEvent) {
-        match event.event {
+    fn handle_event(&self, event: &ObservedEvent) {
+        match &event.event {
             AgentEvent::InputAccepted { items, .. } => {
                 let mut transcript = self.transcript.lock().unwrap_or_else(|e| e.into_inner());
-                transcript.items.extend(items);
+                transcript.items.extend(items.iter().cloned());
             }
             AgentEvent::TurnFinished(result) => {
                 let mut transcript = self.transcript.lock().unwrap_or_else(|e| e.into_inner());
-                transcript.items.extend(result.items);
+                transcript.items.extend(result.items.iter().cloned());
             }
             _ => {}
         }
@@ -558,10 +552,9 @@ impl<W> LoopObserver for StdoutReporter<W>
 where
     W: Write + Send,
 {
-    fn handle_event(&self, event: ObservedEvent) {
-        let event = event.event;
+    fn handle_event(&self, event: &ObservedEvent) {
         let result = with_scratch_buf(|buf| -> Result<(), ReportError> {
-            write_stdout_event(buf, &event, self.show_usage)?;
+            write_stdout_event(buf, &event.event, self.show_usage)?;
             let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
             if !buf.is_empty() {
                 writer.write_all(buf)?;
@@ -779,7 +772,7 @@ mod tests {
     fn usage_reporter_accumulates_usage_events_and_turn_results() {
         let reporter = UsageReporter::new();
 
-        reporter.handle_event(observed(AgentEvent::UsageUpdated(Usage {
+        reporter.handle_event(&observed(AgentEvent::UsageUpdated(Usage {
             tokens: Some(TokenUsage {
                 input_tokens: 10,
                 output_tokens: 5,
@@ -791,7 +784,7 @@ mod tests {
             metadata: MetadataMap::new(),
         })));
 
-        reporter.handle_event(observed(AgentEvent::TurnFinished(TurnResult {
+        reporter.handle_event(&observed(AgentEvent::TurnFinished(TurnResult {
             turn_id: "turn-1".into(),
             finish_reason: FinishReason::Completed,
             items: Vec::new(),
@@ -824,7 +817,7 @@ mod tests {
     fn transcript_reporter_tracks_inputs_and_outputs() {
         let reporter = TranscriptReporter::new();
 
-        reporter.handle_event(observed(AgentEvent::InputAccepted {
+        reporter.handle_event(&observed(AgentEvent::InputAccepted {
             session_id: SessionId::new("session-1"),
             items: vec![Item {
                 id: None,
@@ -840,7 +833,7 @@ mod tests {
             }],
         }));
 
-        reporter.handle_event(observed(AgentEvent::TurnFinished(TurnResult {
+        reporter.handle_event(&observed(AgentEvent::TurnFinished(TurnResult {
             turn_id: "turn-1".into(),
             finish_reason: FinishReason::Completed,
             items: vec![Item {
@@ -867,7 +860,7 @@ mod tests {
     #[test]
     fn jsonl_reporter_serializes_event_envelopes() {
         let reporter = JsonlReporter::new(Vec::new());
-        reporter.handle_event(observed(AgentEvent::RunStarted {
+        reporter.handle_event(&observed(AgentEvent::RunStarted {
             session_id: SessionId::new("session-1"),
         }));
 
@@ -880,7 +873,7 @@ mod tests {
     #[test]
     fn jsonl_reporter_can_include_observed_session_id() {
         let reporter = JsonlReporter::new(Vec::new()).with_session_id(true);
-        reporter.handle_event(observed(AgentEvent::ContentDelta(
+        reporter.handle_event(&observed(AgentEvent::ContentDelta(
             agentkit_core::Delta::AppendText {
                 part_id: "part-1".into(),
                 chunk: "hello".into(),
@@ -907,11 +900,11 @@ mod tests {
     #[test]
     fn buffered_reporter_flushes_at_capacity() {
         let reporter = BufferedReporter::new(UsageReporter::new(), 2);
-        reporter.handle_event(observed(run_started_event()));
+        reporter.handle_event(&observed(run_started_event()));
         assert_eq!(reporter.pending(), 1);
         assert_eq!(reporter.inner().summary().events_seen, 0);
 
-        reporter.handle_event(observed(run_started_event()));
+        reporter.handle_event(&observed(run_started_event()));
         assert_eq!(reporter.pending(), 0);
         assert_eq!(reporter.inner().summary().events_seen, 2);
     }
@@ -919,8 +912,8 @@ mod tests {
     #[test]
     fn buffered_reporter_manual_flush() {
         let reporter = BufferedReporter::new(UsageReporter::new(), 0);
-        reporter.handle_event(observed(run_started_event()));
-        reporter.handle_event(observed(run_started_event()));
+        reporter.handle_event(&observed(run_started_event()));
+        reporter.handle_event(&observed(run_started_event()));
         assert_eq!(reporter.pending(), 2);
 
         reporter.flush();
@@ -932,8 +925,8 @@ mod tests {
     fn buffered_reporter_flushes_on_drop() {
         let inner = {
             let reporter = BufferedReporter::new(UsageReporter::new(), 100);
-            reporter.handle_event(observed(run_started_event()));
-            reporter.handle_event(observed(run_started_event()));
+            reporter.handle_event(&observed(run_started_event()));
+            reporter.handle_event(&observed(run_started_event()));
             assert_eq!(reporter.inner().summary().events_seen, 0);
             // Drop will flush — but we can't inspect after drop.
             // Instead, verify flush works by checking pending before drop.
@@ -951,8 +944,8 @@ mod tests {
     #[test]
     fn channel_reporter_delivers_events() {
         let (reporter, rx) = ChannelReporter::pair();
-        reporter.handle_event(observed(run_started_event()));
-        reporter.handle_event(observed(run_started_event()));
+        reporter.handle_event(&observed(run_started_event()));
+        reporter.handle_event(&observed(run_started_event()));
 
         let events: Vec<_> = rx.try_iter().collect();
         assert_eq!(events.len(), 2);
@@ -964,7 +957,7 @@ mod tests {
         let (reporter, rx) = ChannelReporter::pair();
         drop(rx);
         // Should not panic — errors are silently dropped.
-        reporter.handle_event(observed(run_started_event()));
+        reporter.handle_event(&observed(run_started_event()));
     }
 
     #[test]
@@ -981,7 +974,7 @@ mod tests {
         let (reporter, rx) = ChannelReporter::pair();
         drop(rx);
         let policy = PolicyReporter::new(reporter, FailurePolicy::Ignore);
-        policy.handle_event(observed(run_started_event()));
+        policy.handle_event(&observed(run_started_event()));
         assert!(policy.take_errors().is_empty());
     }
 
@@ -990,8 +983,8 @@ mod tests {
         let (reporter, rx) = ChannelReporter::pair();
         drop(rx);
         let policy = PolicyReporter::new(reporter, FailurePolicy::Accumulate);
-        policy.handle_event(observed(run_started_event()));
-        policy.handle_event(observed(run_started_event()));
+        policy.handle_event(&observed(run_started_event()));
+        policy.handle_event(&observed(run_started_event()));
 
         let errors = policy.take_errors();
         assert_eq!(errors.len(), 2);
@@ -1004,7 +997,7 @@ mod tests {
         let (reporter, rx) = ChannelReporter::pair();
         drop(rx);
         let policy = PolicyReporter::new(reporter, FailurePolicy::FailFast);
-        policy.handle_event(observed(run_started_event()));
+        policy.handle_event(&observed(run_started_event()));
     }
 
     #[test]
@@ -1018,7 +1011,7 @@ mod tests {
 
         impl Write for ForwardingWriter {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.inner.handle_event(observed(run_started_event()));
+                self.inner.handle_event(&observed(run_started_event()));
                 self.out.lock().unwrap().extend_from_slice(buf);
                 Ok(buf.len())
             }
@@ -1034,7 +1027,7 @@ mod tests {
             out: Arc::clone(&outer_buf),
         });
 
-        outer.handle_event(observed(run_started_event()));
+        outer.handle_event(&observed(run_started_event()));
         assert!(outer.take_errors().is_empty());
         assert!(inner.take_errors().is_empty());
         drop(outer);
@@ -1077,11 +1070,11 @@ mod tests {
         })
         .with_usage(false);
 
-        reporter.handle_event(observed(run_started_event()));
+        reporter.handle_event(&observed(run_started_event()));
         assert!(flushed.lock().unwrap().is_empty());
         assert_eq!(reporter.take_errors().len(), 1);
 
-        reporter.handle_event(observed(AgentEvent::UsageUpdated(Usage {
+        reporter.handle_event(&observed(AgentEvent::UsageUpdated(Usage {
             tokens: Some(TokenUsage {
                 input_tokens: 1,
                 output_tokens: 2,

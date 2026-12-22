@@ -124,8 +124,8 @@ pub struct ObservedEvent {
 }
 
 impl agentkit_loop::LoopObserver for AcpIntegration {
-    fn handle_event(&self, event: ObservedEvent) {
-        self.route_event(&event.session_id, event.event);
+    fn handle_event(&self, event: &ObservedEvent) {
+        self.route_event(&event.session_id, &event.event);
     }
 }
 ```
@@ -216,7 +216,7 @@ impl AcpIntegration {
 }
 
 impl agentkit_loop::LoopObserver for AcpIntegration {
-    fn handle_event(&self, event: agentkit_loop::ObservedEvent) {
+    fn handle_event(&self, event: &agentkit_loop::ObservedEvent) {
         // Routes by event.session_id into per-session ACP state.
     }
 }

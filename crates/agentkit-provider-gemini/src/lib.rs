@@ -51,6 +51,7 @@ use agentkit_loop::{
     LoopError, ModelAdapter, ModelSession, ModelTurn, ModelTurnEvent, ProviderFailureReason,
     RetryObserver, SessionConfig, TurnRequest, UpstreamErrorKind,
 };
+#[cfg(test)]
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use futures_util::future::{BoxFuture, Either, select};
@@ -650,7 +651,6 @@ fn map_http_error(error: &HttpError, fallback: ProviderFailureReason) -> LoopErr
     }
 }
 
-#[async_trait]
 impl ModelAdapter for GeminiAdapter {
     type Session = GeminiSession;
 
@@ -671,7 +671,6 @@ impl ModelAdapter for GeminiAdapter {
     }
 }
 
-#[async_trait]
 impl ModelSession for GeminiSession {
     type Turn = GeminiTurn;
 
@@ -686,16 +685,13 @@ impl ModelSession for GeminiSession {
     async fn begin_turn(
         &mut self,
         turn_request: TurnRequest,
-        cancellation: Option<TurnCancellation>,
+        cancellation: Option<&TurnCancellation>,
     ) -> Result<GeminiTurn, LoopError> {
         self.retry_after = None;
         let tracker = Arc::new(Mutex::new(RetryTracker::new(self.retry_observer.clone())));
         let config = self.config.clone();
 
-        if cancellation
-            .as_ref()
-            .is_some_and(TurnCancellation::is_cancelled)
-        {
+        if cancellation.is_some_and(TurnCancellation::is_cancelled) {
             if let Ok(mut guard) = tracker.lock() {
                 return Err(guard.finish(LoopError::Cancelled));
             }
@@ -856,7 +852,6 @@ impl ModelSession for GeminiSession {
     }
 }
 
-#[async_trait]
 impl ModelTurn for GeminiTurn {
     fn retry_after(&self) -> Option<Duration> {
         self.tracker.lock().ok()?.retry_after
@@ -870,12 +865,9 @@ impl ModelTurn for GeminiTurn {
 
     async fn next_event(
         &mut self,
-        cancellation: Option<TurnCancellation>,
+        cancellation: Option<&TurnCancellation>,
     ) -> Result<Option<ModelTurnEvent>, LoopError> {
-        if cancellation
-            .as_ref()
-            .is_some_and(TurnCancellation::is_cancelled)
-        {
+        if cancellation.is_some_and(TurnCancellation::is_cancelled) {
             self.on_cancelled();
             return Err(LoopError::Cancelled);
         }
@@ -909,6 +901,40 @@ impl ModelTurn for GeminiTurn {
             }
         }
     }
+
+    fn drain_ready(&mut self, out: &mut VecDeque<ModelTurnEvent>) {
+        match &mut self.inner {
+            TurnInner::Buffered { events } => {
+                while let Some(front) = events.front() {
+                    if matches!(
+                        front,
+                        ModelTurnEvent::Finished(_) | ModelTurnEvent::ResponseAttemptSuperseded
+                    ) {
+                        break;
+                    }
+                    if let Some(ev) = events.pop_front() {
+                        out.push_back(ev);
+                    }
+                }
+            }
+            TurnInner::Streaming(state) if state.pending_replay.is_none() => {
+                while let Some(front) = state.pending.front() {
+                    if matches!(
+                        front,
+                        ModelTurnEvent::Finished(_) | ModelTurnEvent::ResponseAttemptSuperseded
+                    ) {
+                        break;
+                    }
+                    if let Some(ev) = state.pending.pop_front() {
+                        state.waiting_since = None;
+                        state.visible_output = true;
+                        out.push_back(ev);
+                    }
+                }
+            }
+            TurnInner::Streaming(_) => {}
+        }
+    }
 }
 
 async fn next_stream_chunk(
@@ -934,7 +960,7 @@ async fn next_stream_chunk(
 
 async fn next_streaming_event(
     state: &mut StreamingState,
-    cancellation: Option<TurnCancellation>,
+    cancellation: Option<&TurnCancellation>,
 ) -> Result<Option<ModelTurnEvent>, LoopError> {
     loop {
         // A consumer can drop next_event during backoff or while opening the
@@ -994,7 +1020,7 @@ async fn next_streaming_event(
                 &mut state.idle_timer,
                 remaining,
                 state.deadline.as_ref(),
-                cancellation.as_ref(),
+                cancellation,
             )
             .await?
         };
@@ -1504,7 +1530,7 @@ mod tests {
                 agentkit_core::Delta::AppendText { .. }
             ))
         ));
-        let result = turn.next_event(Some(checkpoint)).await;
+        let result = turn.next_event(Some(&checkpoint)).await;
         assert!(matches!(result, Err(LoopError::Cancelled)));
         assert_eq!(client.calls.load(Ordering::SeqCst), 2);
     }
@@ -1815,7 +1841,7 @@ mod tests {
         })));
         assert!(matches!(
             session
-                .begin_turn(sample_turn_request(), Some(checkpoint))
+                .begin_turn(sample_turn_request(), Some(&checkpoint))
                 .await,
             Err(LoopError::Cancelled)
         ));
@@ -2012,7 +2038,7 @@ mod tests {
         })));
 
         let err = match session
-            .begin_turn(sample_turn_request(), Some(checkpoint))
+            .begin_turn(sample_turn_request(), Some(&checkpoint))
             .await
         {
             Err(e) => e,

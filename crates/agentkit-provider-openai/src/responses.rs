@@ -25,7 +25,6 @@ use agentkit_loop::{
     ProviderFailureReason, ProviderRetryEvent, ProviderRoute, RetryAccounting, RetryObserver,
     RetryProgress, SessionConfig, TurnRequest, UpstreamErrorKind, set_provider_finish_reasons,
 };
-use async_trait::async_trait;
 use futures_util::future::{Either, select};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
@@ -427,7 +426,6 @@ impl OpenAIResponsesAdapter {
     }
 }
 
-#[async_trait]
 impl ModelAdapter for OpenAIResponsesAdapter {
     type Session = OpenAIResponsesSession;
 
@@ -461,7 +459,6 @@ pub struct OpenAIResponsesSession {
     turn_scope: Option<(Option<String>, agentkit_core::TurnId)>,
 }
 
-#[async_trait]
 impl ModelSession for OpenAIResponsesSession {
     type Turn = OpenAIResponsesTurn;
 
@@ -472,7 +469,7 @@ impl ModelSession for OpenAIResponsesSession {
     async fn begin_turn(
         &mut self,
         request: TurnRequest,
-        cancellation: Option<TurnCancellation>,
+        cancellation: Option<&TurnCancellation>,
     ) -> Result<Self::Turn, LoopError> {
         let websocket = if self.config.transport != OpenAIResponsesTransport::Http {
             Some(websocket::Lease::checkout(self.websocket.clone())?)
@@ -481,7 +478,7 @@ impl ModelSession for OpenAIResponsesSession {
         };
         let mut tracker = RetryTracker::new(self.config.profile, self.retry_observer.clone());
         let prepared = async {
-            if cancelled(cancellation.as_ref()) {
+            if cancelled(cancellation) {
                 return Err(LoopError::Cancelled);
             }
             // One logical deadline starts before encoding and initial authentication.
@@ -507,7 +504,7 @@ impl ModelSession for OpenAIResponsesSession {
                     deadline.as_ref(),
                     "OpenAI authentication",
                 ),
-                cancellation.as_ref(),
+                cancellation,
             )
             .await?
             .map_err(|error| match error {
@@ -572,7 +569,7 @@ impl ModelSession for OpenAIResponsesSession {
                 websocket_sent: false,
             },
             supersession_enabled,
-            cancellation.as_ref(),
+            cancellation,
         )
         .await
     }
@@ -598,7 +595,6 @@ pub struct OpenAIResponsesTurn {
     finished: bool,
 }
 
-#[async_trait]
 impl ModelTurn for OpenAIResponsesTurn {
     fn on_cancelled(&mut self) {
         if !self.finished {
@@ -611,12 +607,12 @@ impl ModelTurn for OpenAIResponsesTurn {
 
     async fn next_event(
         &mut self,
-        cancellation: Option<TurnCancellation>,
+        cancellation: Option<&TurnCancellation>,
     ) -> Result<Option<ModelTurnEvent>, LoopError> {
         if self.finished {
             return Ok(None);
         }
-        match self.next_event_inner(cancellation.as_ref()).await {
+        match self.next_event_inner(cancellation).await {
             Ok(event) => {
                 if matches!(event, Some(ModelTurnEvent::Finished(_))) {
                     self.context.tracker.succeed();
@@ -634,6 +630,38 @@ impl ModelTurn for OpenAIResponsesTurn {
                 self.attempt = None;
                 self.context.websocket = None;
                 Err(self.context.tracker.finish(error))
+            }
+        }
+    }
+
+    fn drain_ready(&mut self, out: &mut VecDeque<ModelTurnEvent>) {
+        if self.finished
+            || self.pending_reopen
+            || self.interrupted_operation.is_some()
+            || deadline_remaining(self.context.deadline.as_ref()).is_err()
+        {
+            return;
+        }
+        let Some(attempt) = self.attempt.as_mut() else {
+            return;
+        };
+        if attempt
+            .deadline
+            .as_ref()
+            .is_some_and(|deadline| deadline.started_at.elapsed() >= deadline.budget)
+        {
+            return;
+        }
+        while let Some(front) = attempt.decoder.peek_event() {
+            if matches!(
+                front,
+                ModelTurnEvent::Finished(_) | ModelTurnEvent::ResponseAttemptSuperseded
+            ) {
+                break;
+            }
+            if let Some(event) = attempt.pop_event() {
+                self.attempt_output_emitted = true;
+                out.push_back(event);
             }
         }
     }

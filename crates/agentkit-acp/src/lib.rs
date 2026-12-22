@@ -475,7 +475,7 @@ impl AcpIntegration {
         Ok(decision)
     }
 
-    fn route_event(&self, session_id: &AgentkitSessionId, event: AgentEvent) {
+    fn route_event(&self, session_id: &AgentkitSessionId, event: &AgentEvent) {
         let notification = {
             let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
             let Some(acp_session_id) = inner.by_agentkit.get(session_id) else {
@@ -486,7 +486,7 @@ impl AcpIntegration {
                 return;
             };
             let mut part_kinds = state.part_kinds.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(update) = event_to_update(event, &mut part_kinds) else {
+            let Some(update) = event_to_update(event.clone(), &mut part_kinds) else {
                 return;
             };
             let notification = acp::SessionNotification::new(state.acp_session_id.clone(), update);
@@ -500,8 +500,8 @@ impl AcpIntegration {
 }
 
 impl LoopObserver for AcpIntegration {
-    fn handle_event(&self, event: ObservedEvent) {
-        self.route_event(&event.session_id, event.event);
+    fn handle_event(&self, event: &ObservedEvent) {
+        self.route_event(&event.session_id, &event.event);
     }
 }
 

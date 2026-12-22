@@ -45,7 +45,6 @@ use agentkit_loop::{
     LoopError, ModelAdapter, PromptCacheMode, PromptCacheRetention, PromptCacheStrategy,
     SessionConfig, TurnRequest,
 };
-use async_trait::async_trait;
 use serde::Serialize;
 use serde_json::Value;
 use thiserror::Error;
@@ -462,7 +461,6 @@ impl OpenAIChatCompletionsAdapter {
     }
 }
 
-#[async_trait]
 impl ModelAdapter for OpenAIChatCompletionsAdapter {
     type Session = OpenAIChatCompletionsSession;
 

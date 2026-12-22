@@ -789,9 +789,8 @@ impl DecoratedObserver {
 }
 
 impl LoopObserver for DecoratedObserver {
-    fn handle_event(&self, event: ObservedEvent) {
-        let session_id = event.session_id.clone();
-        match event.event {
+    fn handle_event(&self, event: &ObservedEvent) {
+        match &event.event {
             AgentEvent::ToolCallRequested(call) => {
                 self.finish_stream();
                 println!(
@@ -846,21 +845,21 @@ impl LoopObserver for DecoratedObserver {
                 );
             }
             AgentEvent::ContentDelta(Delta::BeginPart { part_id, kind }) => {
-                self.note_part(part_id, kind);
+                self.note_part(part_id.clone(), *kind);
             }
             AgentEvent::ContentDelta(Delta::AppendText { part_id, chunk }) => {
                 if matches!(
-                    self.part_kind(&part_id),
+                    self.part_kind(part_id),
                     Some(PartKind::Text | PartKind::Reasoning) | None
                 ) {
-                    self.print_text_chunk(&chunk);
+                    self.print_text_chunk(chunk);
                 }
             }
             AgentEvent::ContentDelta(Delta::CommitPart { .. }) => self.clear_parts(),
-            AgentEvent::UsageUpdated(usage) => self.remember_usage(usage),
+            AgentEvent::UsageUpdated(usage) => self.remember_usage(usage.clone()),
             AgentEvent::TurnFinished(result) => {
                 self.finish_stream();
-                self.commit_usage(&session_id, result.usage.clone());
+                self.commit_usage(&event.session_id, result.usage.clone());
                 println!(
                     "{}[{}]{} done {:?}",
                     self.role.color(),

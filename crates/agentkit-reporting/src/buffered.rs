@@ -48,7 +48,7 @@ impl<T: LoopObserver> BufferedReporter<T> {
             }
             std::mem::replace(&mut *buffer, Vec::with_capacity(self.capacity))
         };
-        for event in drained {
+        for event in &drained {
             self.inner.handle_event(event);
         }
     }
@@ -65,10 +65,10 @@ impl<T: LoopObserver> BufferedReporter<T> {
 }
 
 impl<T: LoopObserver> LoopObserver for BufferedReporter<T> {
-    fn handle_event(&self, event: ObservedEvent) {
+    fn handle_event(&self, event: &ObservedEvent) {
         let drained = {
             let mut buffer = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
-            buffer.push(event);
+            buffer.push(event.clone());
             if self.capacity > 0 && buffer.len() >= self.capacity {
                 Some(std::mem::replace(
                     &mut *buffer,
@@ -79,7 +79,7 @@ impl<T: LoopObserver> LoopObserver for BufferedReporter<T> {
             }
         };
         if let Some(drained) = drained {
-            for event in drained {
+            for event in &drained {
                 self.inner.handle_event(event);
             }
         }
@@ -89,7 +89,7 @@ impl<T: LoopObserver> LoopObserver for BufferedReporter<T> {
 impl<T: LoopObserver> Drop for BufferedReporter<T> {
     fn drop(&mut self) {
         let drained = std::mem::take(&mut *self.buffer.lock().unwrap_or_else(|e| e.into_inner()));
-        for event in drained {
+        for event in &drained {
             self.inner.handle_event(event);
         }
     }

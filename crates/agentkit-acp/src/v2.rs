@@ -707,7 +707,7 @@ impl AcpIntegration {
         }
     }
 
-    fn route_event(&self, session_id: &AgentkitSessionId, event: AgentEvent) {
+    fn route_event(&self, session_id: &AgentkitSessionId, event: &AgentEvent) {
         let session = {
             let inner = self.inner.read().unwrap_or_else(|error| error.into_inner());
             let Some(acp_session_id) = inner.by_agentkit.get(session_id) else {
@@ -723,7 +723,7 @@ impl AcpIntegration {
             event,
             AgentEvent::ContentDelta(_) | AgentEvent::ToolCallRequested(_)
         );
-        match &event {
+        match event {
             AgentEvent::TurnStarted { turn_id, .. } => {
                 let prompt_owned = session
                     .prompt_state
@@ -798,7 +798,7 @@ impl AcpIntegration {
             });
             part_kinds.clear();
         }
-        let update = event_to_update(event, current_messages.as_ref(), &mut part_kinds);
+        let update = event_to_update(event.clone(), current_messages.as_ref(), &mut part_kinds);
         drop(current_messages);
         let Some(update) = update else {
             return;
@@ -841,8 +841,8 @@ fn finish_model_message(session: &IntegrationSession) {
 }
 
 impl LoopObserver for AcpIntegration {
-    fn handle_event(&self, event: ObservedEvent) {
-        self.route_event(&event.session_id, event.event);
+    fn handle_event(&self, event: &ObservedEvent) {
+        self.route_event(&event.session_id, &event.event);
     }
 }
 
@@ -2479,7 +2479,6 @@ mod tests {
         blocked: bool,
     }
 
-    #[async_trait]
     impl ModelAdapter for BlockingInferenceAdapter {
         type Session = BlockingInferenceSession;
 
@@ -2490,14 +2489,13 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl ModelSession for BlockingInferenceSession {
         type Turn = BlockingInferenceTurn;
 
         async fn begin_turn(
             &mut self,
             _request: TurnRequest,
-            _cancellation: Option<TurnCancellation>,
+            _cancellation: Option<&TurnCancellation>,
         ) -> Result<Self::Turn, LoopError> {
             let turn = self.state.next_turn.fetch_add(1, Ordering::AcqRel);
             let script = self
@@ -2515,11 +2513,10 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl ModelTurn for BlockingInferenceTurn {
         async fn next_event(
             &mut self,
-            cancellation: Option<TurnCancellation>,
+            cancellation: Option<&TurnCancellation>,
         ) -> Result<Option<ModelTurnEvent>, LoopError> {
             if self.blocked {
                 self.blocked = false;
@@ -3535,7 +3532,7 @@ mod tests {
         integration.begin_prompt(&acp_id).unwrap();
         integration.route_event(
             &agentkit_id,
-            AgentEvent::ContentDelta(Delta::AppendText {
+            &AgentEvent::ContentDelta(Delta::AppendText {
                 part_id: PartId::new("part"),
                 chunk: "response".into(),
             }),
@@ -3588,7 +3585,7 @@ mod tests {
                 chunk: "after".into(),
             }),
         ] {
-            integration.route_event(&agentkit_id, event);
+            integration.route_event(&agentkit_id, &event);
         }
 
         let message_ids = std::iter::from_fn(|| messages.try_recv().ok())
@@ -3676,7 +3673,7 @@ mod tests {
 
         integration.route_event(
             &agentkit_id,
-            AgentEvent::TurnStarted {
+            &AgentEvent::TurnStarted {
                 session_id: agentkit_id.clone(),
                 turn_id: TurnId::new("turn-1"),
             },
@@ -3684,7 +3681,7 @@ mod tests {
         integration.mark_unsupported_approval(&acp_id, cancellation.handle(), generation);
         integration.route_event(
             &agentkit_id,
-            AgentEvent::TurnFinished(TurnResult {
+            &AgentEvent::TurnFinished(TurnResult {
                 turn_id: TurnId::new("turn-1"),
                 finish_reason: FinishReason::Cancelled,
                 items: Vec::new(),
@@ -3740,7 +3737,7 @@ mod tests {
             let turn_id = TurnId::new(format!("turn-{index}"));
             integration.route_event(
                 &agentkit_id,
-                AgentEvent::TurnStarted {
+                &AgentEvent::TurnStarted {
                     session_id: agentkit_id.clone(),
                     turn_id: turn_id.clone(),
                 },
@@ -3751,7 +3748,7 @@ mod tests {
             cancellation.interrupt();
             integration.route_event(
                 &agentkit_id,
-                AgentEvent::TurnFinished(agentkit_loop::TurnResult {
+                &AgentEvent::TurnFinished(agentkit_loop::TurnResult {
                     turn_id,
                     finish_reason,
                     items: Vec::new(),
@@ -3888,14 +3885,14 @@ mod tests {
         let turn_id = TurnId::new("turn-1");
         integration.route_event(
             &agentkit_id,
-            AgentEvent::TurnStarted {
+            &AgentEvent::TurnStarted {
                 session_id: agentkit_id.clone(),
                 turn_id: turn_id.clone(),
             },
         );
         integration.route_event(
             &agentkit_id,
-            AgentEvent::TurnFinished(agentkit_loop::TurnResult {
+            &AgentEvent::TurnFinished(agentkit_loop::TurnResult {
                 turn_id,
                 finish_reason: FinishReason::Completed,
                 items: Vec::new(),
@@ -3950,7 +3947,7 @@ mod tests {
         let turn_id = TurnId::new("turn-race");
         integration.route_event(
             &agentkit_id,
-            AgentEvent::TurnStarted {
+            &AgentEvent::TurnStarted {
                 session_id: agentkit_id.clone(),
                 turn_id: turn_id.clone(),
             },
@@ -3965,7 +3962,7 @@ mod tests {
             finish_ready.wait();
             finish_integration.route_event(
                 &finish_session,
-                AgentEvent::TurnFinished(agentkit_loop::TurnResult {
+                &AgentEvent::TurnFinished(agentkit_loop::TurnResult {
                     turn_id,
                     finish_reason: FinishReason::Completed,
                     items: Vec::new(),
@@ -4182,7 +4179,6 @@ mod tests {
         finished: bool,
     }
 
-    #[async_trait]
     impl ModelAdapter for BlockingAdapter {
         type Session = BlockingSession;
 
@@ -4191,24 +4187,22 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl ModelSession for BlockingSession {
         type Turn = BlockingTurn;
 
         async fn begin_turn(
             &mut self,
             _request: TurnRequest,
-            _cancellation: Option<TurnCancellation>,
+            _cancellation: Option<&TurnCancellation>,
         ) -> Result<Self::Turn, LoopError> {
             Ok(BlockingTurn { finished: false })
         }
     }
 
-    #[async_trait]
     impl ModelTurn for BlockingTurn {
         async fn next_event(
             &mut self,
-            cancellation: Option<TurnCancellation>,
+            cancellation: Option<&TurnCancellation>,
         ) -> Result<Option<ModelTurnEvent>, LoopError> {
             if self.finished {
                 return Ok(None);
@@ -4513,7 +4507,7 @@ mod tests {
                 chunk: "after".into(),
             }),
         ] {
-            integration.route_event(&agentkit_id, event);
+            integration.route_event(&agentkit_id, &event);
         }
 
         let message_ids = std::iter::from_fn(|| messages.try_recv().ok())

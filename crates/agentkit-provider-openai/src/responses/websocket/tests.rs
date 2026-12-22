@@ -2,6 +2,7 @@
 use super::*;
 use agentkit_core::{SessionId, TurnId};
 use agentkit_loop::PromptCacheRequest;
+use async_trait::async_trait;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
@@ -384,7 +385,7 @@ async fn dropped_and_cancelled_turns_discard_late_frames_and_release_claim() {
             let handle = agentkit_core::CancellationController::new();
             let cancellation = handle.handle().checkpoint();
             handle.interrupt();
-            assert!(turn.next_event(Some(cancellation)).await.is_err());
+            assert!(turn.next_event(Some(&cancellation)).await.is_err());
         } else {
             drop(turn);
         }
@@ -644,12 +645,12 @@ async fn uncorrelated_overload_stops_on_budget_or_cancellation() {
         })));
         let cancellation = controller.handle().checkpoint();
         let mut turn = session
-            .begin_turn(request(), Some(cancellation.clone()))
+            .begin_turn(request(), Some(&cancellation))
             .await
             .unwrap();
         let error = tokio::time::timeout(WAIT, async {
             loop {
-                match turn.next_event(Some(cancellation.clone())).await {
+                match turn.next_event(Some(&cancellation)).await {
                     Err(error) => break error,
                     Ok(Some(_)) => {}
                     Ok(None) => panic!("overload unexpectedly completed"),
@@ -2013,7 +2014,7 @@ async fn interrupted_missing_previous_backoff_releases_session_without_replay() 
         let controller = agentkit_core::CancellationController::new();
         let cancellation = controller.handle().checkpoint();
         let mut interrupted = session.begin_turn(history.clone(), None).await.unwrap();
-        let mut pending = Box::pin(interrupted.next_event(Some(cancellation.clone())));
+        let mut pending = Box::pin(interrupted.next_event(Some(&cancellation)));
         tokio::time::timeout(
             WAIT,
             futures_util::future::poll_fn(|cx| {
@@ -2647,7 +2648,7 @@ async fn opt_in_rejections_honor_private_delays_on_both_transports() {
                 }
             })));
             let result =
-                tokio::time::timeout(WAIT, session.begin_turn(request(), Some(cancellation)))
+                tokio::time::timeout(WAIT, session.begin_turn(request(), Some(&cancellation)))
                     .await
                     .unwrap();
             assert!(matches!(result, Err(LoopError::Cancelled)));

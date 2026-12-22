@@ -59,9 +59,8 @@ impl TracingReporter {
 }
 
 impl LoopObserver for TracingReporter {
-    fn handle_event(&self, event: ObservedEvent) {
-        let event = event.event;
-        match &event {
+    fn handle_event(&self, event: &ObservedEvent) {
+        match &event.event {
             AgentEvent::RunStarted { session_id } => {
                 tracing::info!(target: "agentkit_reporting", session_id = %session_id, "agent run started");
             }

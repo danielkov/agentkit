@@ -425,10 +425,9 @@ impl StreamPrinterState {
 }
 
 impl LoopObserver for StreamPrinter {
-    fn handle_event(&self, event: ObservedEvent) {
-        let event = event.event;
+    fn handle_event(&self, event: &ObservedEvent) {
         let mut state = self.state.lock().unwrap();
-        match event {
+        match &event.event {
             AgentEvent::TurnStarted { .. } => {
                 state.in_assistant_turn = false;
             }
@@ -472,7 +471,7 @@ impl LoopObserver for StreamPrinter {
             AgentEvent::UsageUpdated(usage) => {
                 drop(state);
                 if let Ok(mut slot) = self.usage_slot.lock() {
-                    *slot = Some(usage);
+                    *slot = Some(usage.clone());
                 }
             }
             AgentEvent::TurnFinished(_) => {

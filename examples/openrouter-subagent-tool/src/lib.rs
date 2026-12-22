@@ -91,10 +91,9 @@ impl RecordingObserver {
 }
 
 impl LoopObserver for RecordingObserver {
-    fn handle_event(&self, event: ObservedEvent) {
-        let event = event.event;
-        if let AgentEvent::ToolCallRequested(call) = event {
-            self.tool_calls.lock().unwrap().push(call.name);
+    fn handle_event(&self, event: &ObservedEvent) {
+        if let AgentEvent::ToolCallRequested(call) = &event.event {
+            self.tool_calls.lock().unwrap().push(call.name.clone());
         }
     }
 }

@@ -55,6 +55,7 @@ use agentkit_loop::{
     LoopError, ModelAdapter, ModelSession, ModelTurn, ModelTurnEvent, ProviderClassification,
     ProviderFailure, ProviderFailureReason, SessionConfig, TurnRequest,
 };
+#[cfg(test)]
 use async_trait::async_trait;
 use futures_util::future::{BoxFuture, Either, select};
 
@@ -785,7 +786,6 @@ impl InferenceRequest {
     }
 }
 
-#[async_trait]
 impl ModelAdapter for CerebrasAdapter {
     type Session = CerebrasSession;
 
@@ -804,7 +804,6 @@ impl ModelAdapter for CerebrasAdapter {
     }
 }
 
-#[async_trait]
 impl ModelSession for CerebrasSession {
     type Turn = CerebrasTurn;
 
@@ -815,7 +814,7 @@ impl ModelSession for CerebrasSession {
     async fn begin_turn(
         &mut self,
         turn_request: TurnRequest,
-        cancellation: Option<TurnCancellation>,
+        cancellation: Option<&TurnCancellation>,
     ) -> Result<CerebrasTurn, LoopError> {
         self.retry_after = None;
         let config = self.config.clone();
@@ -982,21 +981,51 @@ impl ModelSession for CerebrasSession {
     }
 }
 
-#[async_trait]
 impl ModelTurn for CerebrasTurn {
     async fn next_event(
         &mut self,
-        cancellation: Option<TurnCancellation>,
+        cancellation: Option<&TurnCancellation>,
     ) -> Result<Option<ModelTurnEvent>, LoopError> {
-        if cancellation
-            .as_ref()
-            .is_some_and(TurnCancellation::is_cancelled)
-        {
+        if cancellation.is_some_and(TurnCancellation::is_cancelled) {
             return Err(LoopError::Cancelled);
         }
         match &mut self.inner {
             TurnInner::Buffered { events } => Ok(events.pop_front()),
             TurnInner::Streaming(state) => next_streaming_event(state, cancellation).await,
+        }
+    }
+
+    fn drain_ready(&mut self, out: &mut VecDeque<ModelTurnEvent>) {
+        match &mut self.inner {
+            TurnInner::Buffered { events } => {
+                while let Some(front) = events.front() {
+                    if matches!(
+                        front,
+                        ModelTurnEvent::Finished(_) | ModelTurnEvent::ResponseAttemptSuperseded
+                    ) {
+                        break;
+                    }
+                    if let Some(ev) = events.pop_front() {
+                        out.push_back(ev);
+                    }
+                }
+            }
+            TurnInner::Streaming(state) if state.reopening.is_none() => {
+                while let Some(front) = state.pending.front() {
+                    if matches!(
+                        front,
+                        ModelTurnEvent::Finished(_) | ModelTurnEvent::ResponseAttemptSuperseded
+                    ) {
+                        break;
+                    }
+                    if let Some(ev) = state.pending.pop_front() {
+                        state.progress_started = None;
+                        state.visible_output = true;
+                        out.push_back(ev);
+                    }
+                }
+            }
+            TurnInner::Streaming(_) => {}
         }
     }
 }
@@ -1024,7 +1053,7 @@ async fn next_stream_chunk(
 
 async fn next_streaming_event(
     state: &mut StreamingState,
-    cancellation: Option<TurnCancellation>,
+    cancellation: Option<&TurnCancellation>,
 ) -> Result<Option<ModelTurnEvent>, LoopError> {
     let StreamingState {
         body,
@@ -1088,14 +1117,7 @@ async fn next_streaming_event(
                 timeout,
             })
         } else {
-            next_stream_chunk(
-                body,
-                idle_timer,
-                remaining,
-                deadline.as_ref(),
-                cancellation.as_ref(),
-            )
-            .await?
+            next_stream_chunk(body, idle_timer, remaining, deadline.as_ref(), cancellation).await?
         };
         let failure = match chunk {
             Ok(Some(bytes)) => {
@@ -1751,7 +1773,11 @@ mod tests {
                 Ok((body, TruncatedStreamDetector::default()))
             })
         }));
-        assert!(futures_util::poll!(turn.next_event(None)).is_pending());
+        {
+            let first = turn.next_event(None);
+            futures_util::pin_mut!(first);
+            assert!(futures_util::poll!(first).is_pending());
+        }
         assert!(matches!(
             turn.next_event(None).await.unwrap(),
             Some(ModelTurnEvent::ResponseAttemptSuperseded)
@@ -1799,7 +1825,8 @@ mod tests {
             }
         }
         let controller = CancellationController::new();
-        let next = turn.next_event(Some(TurnCancellation::new(controller.handle())));
+        let cancellation = TurnCancellation::new(controller.handle());
+        let next = turn.next_event(Some(&cancellation));
         futures_util::pin_mut!(next);
         assert!(futures_util::poll!(&mut next).is_pending());
         controller.interrupt();
@@ -1940,7 +1967,7 @@ mod tests {
         let controller = CancellationController::new();
         let checkpoint = TurnCancellation::new(controller.handle());
         controller.interrupt();
-        let err = turn.next_event(Some(checkpoint)).await.unwrap_err();
+        let err = turn.next_event(Some(&checkpoint)).await.unwrap_err();
         assert!(matches!(err, LoopError::Cancelled));
     }
 

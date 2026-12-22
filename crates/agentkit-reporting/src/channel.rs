@@ -55,12 +55,12 @@ impl ChannelReporter {
 }
 
 impl LoopObserver for ChannelReporter {
-    fn handle_event(&self, event: ObservedEvent) {
+    fn handle_event(&self, event: &ObservedEvent) {
         let _ = self
             .sender
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .send(event);
+            .send(event.clone());
     }
 }
 

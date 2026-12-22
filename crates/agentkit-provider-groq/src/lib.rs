@@ -32,7 +32,6 @@ use agentkit_adapter_completions::{
 };
 use agentkit_http::{Authentication, AuthenticationProvider, ResilienceConfig};
 use agentkit_loop::{LoopError, ModelAdapter, SessionConfig};
-use async_trait::async_trait;
 use serde::Serialize;
 use thiserror::Error;
 
@@ -316,7 +315,6 @@ impl GroqAdapter {
     }
 }
 
-#[async_trait]
 impl ModelAdapter for GroqAdapter {
     type Session = GroqSession;
 

@@ -88,8 +88,8 @@ impl<T: FallibleObserver> PolicyReporter<T> {
 }
 
 impl<T: FallibleObserver> LoopObserver for PolicyReporter<T> {
-    fn handle_event(&self, event: ObservedEvent) {
-        if let Err(e) = self.inner.try_handle_event(&event) {
+    fn handle_event(&self, event: &ObservedEvent) {
+        if let Err(e) = self.inner.try_handle_event(event) {
             match self.policy {
                 FailurePolicy::Ignore => {}
                 FailurePolicy::Log => {

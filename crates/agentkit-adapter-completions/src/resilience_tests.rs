@@ -532,7 +532,8 @@ fn unbounded_recovery_is_cancellable() {
             Ok(Box::pin(stream::pending())),
         ])
         .await;
-        let next = turn.next_event(Some(controller.handle().checkpoint()));
+        let cancellation = controller.handle().checkpoint();
+        let next = turn.next_event(Some(&cancellation));
         futures_util::pin_mut!(next);
         assert!(futures_util::poll!(&mut next).is_pending());
         controller.interrupt();

@@ -75,7 +75,7 @@ async fn initial_retries_are_live_before_begin_turn_returns_and_cancelled_wait_i
     .await;
     let controller = CancellationController::new();
     let cancellation = TurnCancellation::new(controller.handle());
-    let future = session.begin_turn(request(), Some(cancellation));
+    let future = session.begin_turn(request(), Some(&cancellation));
     futures_util::pin_mut!(future);
     assert!(futures_util::poll!(future.as_mut()).is_pending());
     {
@@ -191,7 +191,7 @@ async fn already_cancelled_and_invalid_preflight_have_zero_sends() {
         if cancel {
             controller.interrupt();
         }
-        let result = session.begin_turn(request(), Some(cancellation)).await;
+        let result = session.begin_turn(request(), Some(&cancellation)).await;
         assert!(result.is_err());
         let events = events.lock().unwrap();
         let ProviderRetryEvent::Stopped(failure) = events[0] else {
@@ -252,11 +252,11 @@ async fn cancellation_of_deferred_stream_retry_preserves_supersession_order() {
         }
     })));
     let mut turn = session
-        .begin_turn(request(), Some(cancellation.clone()))
+        .begin_turn(request(), Some(&cancellation))
         .await
         .unwrap();
     loop {
-        match turn.next_event(Some(cancellation.clone())).await {
+        match turn.next_event(Some(&cancellation)).await {
             Err(LoopError::Cancelled) => break,
             Ok(Some(ModelTurnEvent::ResponseAttemptSuperseded)) => {
                 panic!("cancelled retry must not escape as an event")
@@ -302,8 +302,8 @@ async fn cancellation_wins_when_request_and_cancellation_become_ready_together()
 struct Capture(Arc<Mutex<Vec<agentkit_loop::ObservedEvent>>>);
 
 impl agentkit_loop::LoopObserver for Capture {
-    fn handle_event(&self, event: agentkit_loop::ObservedEvent) {
-        self.0.lock().unwrap().push(event);
+    fn handle_event(&self, event: &agentkit_loop::ObservedEvent) {
+        self.0.lock().unwrap().push(event.clone());
     }
 }
 
@@ -458,7 +458,7 @@ struct InterruptRetry {
 }
 
 impl agentkit_loop::LoopObserver for InterruptRetry {
-    fn handle_event(&self, event: agentkit_loop::ObservedEvent) {
+    fn handle_event(&self, event: &agentkit_loop::ObservedEvent) {
         if let agentkit_loop::AgentEvent::ProviderRetry(event) = event.event {
             self.events.lock().unwrap().push(event);
             if matches!(event, ProviderRetryEvent::Scheduled(_)) {
@@ -547,7 +547,8 @@ async fn completed_http_wait_survives_a_later_interrupted_wait() {
     )
     .await;
     let controller = CancellationController::new();
-    let future = session.begin_turn(request(), Some(TurnCancellation::new(controller.handle())));
+    let cancellation = TurnCancellation::new(controller.handle());
+    let future = session.begin_turn(request(), Some(&cancellation));
     futures_util::pin_mut!(future);
     // Poll the real HTTP retry path until the second wait starts. The only real
     // completed sleep is a server-directed 1ms; no elapsed-time equality is used.
@@ -608,7 +609,8 @@ async fn completed_deferred_stream_wait_survives_a_later_interrupted_wait() {
     superseded(&mut turn).await;
     turn.pending_delay = Duration::from_secs(60);
     let controller = CancellationController::new();
-    let future = turn.next_event(Some(TurnCancellation::new(controller.handle())));
+    let cancellation = TurnCancellation::new(controller.handle());
+    let future = turn.next_event(Some(&cancellation));
     futures_util::pin_mut!(future);
     assert!(futures_util::poll!(future.as_mut()).is_pending());
     controller.interrupt();
@@ -657,8 +659,8 @@ async fn cancellation_during_initial_auth_and_refresh_preserves_phase_accounting
         )
         .await;
         let controller = CancellationController::new();
-        let future =
-            session.begin_turn(request(), Some(TurnCancellation::new(controller.handle())));
+        let cancellation = TurnCancellation::new(controller.handle());
+        let future = session.begin_turn(request(), Some(&cancellation));
         futures_util::pin_mut!(future);
         assert!(futures_util::poll!(future.as_mut()).is_pending());
         controller.interrupt();
@@ -706,7 +708,8 @@ async fn cancellation_during_send_counts_the_started_attempt() {
         capture.lock().unwrap().push(event)
     })));
     let controller = CancellationController::new();
-    let future = session.begin_turn(request(), Some(TurnCancellation::new(controller.handle())));
+    let cancellation = TurnCancellation::new(controller.handle());
+    let future = session.begin_turn(request(), Some(&cancellation));
     futures_util::pin_mut!(future);
     assert!(futures_util::poll!(future.as_mut()).is_pending());
     controller.interrupt();
@@ -1069,7 +1072,7 @@ async fn unbounded_backoff_with_extreme_timeouts_remains_cancellable() {
     let mut turn = session.begin_turn(request(), None).await.unwrap();
     let controller = CancellationController::new();
     let cancellation = TurnCancellation::new(controller.handle());
-    let next = turn.next_event(Some(cancellation));
+    let next = turn.next_event(Some(&cancellation));
     futures_util::pin_mut!(next);
     assert!(futures_util::poll!(next.as_mut()).is_pending());
     assert_eq!(client.requests.lock().unwrap().len(), 2);
@@ -1121,7 +1124,7 @@ async fn stalled_rejection_keeps_retry_after_when_opening_deadline_expires() {
     })));
     let result = tokio::time::timeout(
         Duration::from_secs(1),
-        session.begin_turn(request(), Some(cancellation)),
+        session.begin_turn(request(), Some(&cancellation)),
     )
     .await
     .unwrap();

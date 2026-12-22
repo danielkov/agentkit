@@ -104,7 +104,7 @@ use agentkit_tools_core::ToolRegistry;
 struct PrintObserver;
 
 impl LoopObserver for PrintObserver {
-    fn handle_event(&self, event: ObservedEvent) {
+    fn handle_event(&self, event: &ObservedEvent) {
         println!("[event] {:?}", event.event);
     }
 }
