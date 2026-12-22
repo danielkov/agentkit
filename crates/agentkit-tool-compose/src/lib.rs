@@ -664,7 +664,7 @@ impl ComposeTool {
         sources: Vec<Arc<dyn ToolSource>>,
     ) -> Self {
         let mut tool = Self {
-            spec: Self::base_spec(&config, backend.as_ref(), None),
+            spec: ToolSpec::new(COMPOSE_TOOL_NAME, "", Value::Null),
             config,
             backend,
             states: Arc::new(Mutex::new(BTreeMap::new())),
@@ -761,13 +761,27 @@ impl ComposeTool {
 
 impl ToolSource for ComposeTool {
     fn specs(&self) -> Vec<ToolSpec> {
-        let mut seen = BTreeSet::new();
-        let mut specs = Vec::new();
-        let compose_spec = self.cached_compose_spec();
-        seen.insert(compose_spec.name.clone());
+        let child_specs = self.child_specs();
+        let compose_spec = {
+            let mut slot = self
+                .spec_cache
+                .spec
+                .lock()
+                .expect("compose spec cache poisoned");
+            if self.spec_cache.dirty.swap(false, Ordering::AcqRel) || slot.is_none() {
+                *slot = Some(Self::base_spec(
+                    &self.config,
+                    self.backend.as_ref(),
+                    Some(&child_specs),
+                ));
+            }
+            slot.clone().expect("compose spec cache filled above")
+        };
+        let mut specs = Vec::with_capacity(child_specs.len() + 1);
+        let compose_name = compose_spec.name.clone();
         specs.push(compose_spec);
-        for spec in self.child_specs() {
-            if seen.insert(spec.name.clone()) {
+        for spec in child_specs {
+            if spec.name != compose_name {
                 specs.push(spec);
             }
         }
@@ -850,7 +864,7 @@ impl ComposeTool {
         request: ToolRequest,
         ctx: &mut ToolContext<'_>,
     ) -> Result<ToolResult, ComposeOutcome> {
-        let input: ComposeInput = serde_json::from_value(request.input.clone())
+        let input: ComposeInput = serde_json::from_value(request.input)
             .map_err(|error| ComposeOutcome::Failed(ToolError::InvalidInput(error.to_string())))?;
         if input.script.len() > self.config.max_script_bytes {
             return Err(ComposeOutcome::Failed(ToolError::InvalidInput(format!(
@@ -914,10 +928,9 @@ impl ComposeTool {
         run: BackendRun,
     ) -> Result<ToolResult, ComposeOutcome> {
         let json_result = self.backend.execute(run).await?;
-        let result_bytes = serde_json::to_vec(&json_result)
-            .map_err(|error| ComposeOutcome::Failed(ToolError::Internal(error.to_string())))?
-            .len();
-        if result_bytes > self.config.max_result_bytes {
+        let exceeds_limit = json_serialized_exceeds(&json_result, self.config.max_result_bytes)
+            .map_err(|error| ComposeOutcome::Failed(ToolError::Internal(error.to_string())))?;
+        if exceeds_limit {
             return Err(ComposeOutcome::Failed(ToolError::ExecutionFailed(format!(
                 "compose result exceeds {} bytes",
                 self.config.max_result_bytes
@@ -932,6 +945,40 @@ impl ComposeTool {
             },
         };
         Ok(ToolResult::new(ToolResultPart::success(call_id, output)))
+    }
+}
+
+fn json_serialized_exceeds(value: &Value, max_bytes: usize) -> Result<bool, serde_json::Error> {
+    struct BoundedCounter {
+        count: usize,
+        limit: usize,
+        exceeded: bool,
+    }
+
+    impl std::io::Write for BoundedCounter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.count = self.count.saturating_add(buf.len());
+            if self.count > self.limit {
+                self.exceeded = true;
+                return Err(std::io::Error::other("limit exceeded"));
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut counter = BoundedCounter {
+        count: 0,
+        limit: max_bytes,
+        exceeded: false,
+    };
+    match serde_json::to_writer(&mut counter, value) {
+        Ok(()) => Ok(false),
+        Err(_) if counter.exceeded => Ok(true),
+        Err(err) => Err(err),
     }
 }
 

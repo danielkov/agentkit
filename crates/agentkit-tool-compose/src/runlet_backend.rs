@@ -393,13 +393,10 @@ impl ComposeBackend for RunletBackend {
                 description.push_str(&render_catalog_shapes(catalog));
                 let renames: Vec<String> = catalog
                     .iter()
-                    .filter(|spec| sanitize_name(spec.name.0.as_str()) != spec.name.0.as_str())
-                    .map(|spec| {
-                        format!(
-                            "{} → call as `{}`",
-                            spec.name.0,
-                            sanitize_name(spec.name.0.as_str())
-                        )
+                    .filter_map(|spec| {
+                        let sanitized = sanitize_name(spec.name.0.as_str());
+                        (sanitized != spec.name.0.as_str())
+                            .then(|| format!("{} → call as `{sanitized}`", spec.name.0))
                     })
                     .collect();
                 if !renames.is_empty() {
@@ -461,9 +458,11 @@ impl RunletBackend {
         });
 
         let mut registry = RunletRegistry::new();
-        let mut names: Vec<(String, ToolName)> = Vec::new();
+        let mut taken: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(run.visible_specs.len());
+        let mut names: Vec<(String, ToolName)> = Vec::with_capacity(run.visible_specs.len());
         for spec in &run.visible_specs {
-            let runlet_name = unique_name(&names, spec.name.0.as_str());
+            let runlet_name = unique_name(&mut taken, spec.name.0.as_str());
             let descriptor = ToolDescriptor {
                 name: runlet_name.clone(),
                 summary: spec.description.chars().take(200).collect(),
@@ -778,15 +777,15 @@ fn sanitize_name(name: &str) -> String {
     out
 }
 
-fn unique_name(taken: &[(String, ToolName)], name: &str) -> String {
+fn unique_name(taken: &mut std::collections::HashSet<String>, name: &str) -> String {
     let base = sanitize_name(name);
-    if !taken.iter().any(|(existing, _)| *existing == base) {
+    if taken.insert(base.clone()) {
         return base;
     }
     let mut suffix = 2;
     loop {
         let candidate = format!("{base}_{suffix}");
-        if !taken.iter().any(|(existing, _)| *existing == candidate) {
+        if taken.insert(candidate.clone()) {
             return candidate;
         }
         suffix += 1;
@@ -919,10 +918,34 @@ fn schema_from_json(value: &Value) -> Schema {
             variants: kinds
                 .iter()
                 .filter_map(Value::as_str)
-                .map(|kind| {
-                    schema_from_json(&serde_json::json!({
-                        "type": kind
-                    }))
+                .map(|kind| match kind {
+                    "object" => Schema::Object {
+                        properties: BTreeMap::new(),
+                        required: Default::default(),
+                        additional: true,
+                    },
+                    "array" => Schema::List {
+                        items: Box::new(Schema::Any),
+                        min_len: None,
+                        max_len: None,
+                    },
+                    "string" => Schema::String {
+                        format: None,
+                        enumeration: vec![],
+                        min_len: None,
+                        max_len: None,
+                    },
+                    "integer" => Schema::Integer {
+                        min: None,
+                        max: None,
+                    },
+                    "number" => Schema::Number {
+                        min: None,
+                        max: None,
+                    },
+                    "boolean" => Schema::Boolean,
+                    "null" => Schema::Null,
+                    _ => Schema::Any,
                 })
                 .collect(),
             discriminator: None,

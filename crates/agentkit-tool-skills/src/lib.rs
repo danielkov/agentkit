@@ -368,6 +368,10 @@ impl Tool for SkillTool {
     }
 
     fn current_spec(&self) -> Option<ToolSpec> {
+        if self.filters.is_empty() {
+            let summaries = discover_skill_summaries(&self.source);
+            return (!summaries.is_empty()).then(|| build_skill_spec_from_summaries(&summaries));
+        }
         let skills = discover_filtered_skills(&self.source, &self.filters);
         (!skills.is_empty()).then(|| build_skill_spec(&skills))
     }
@@ -380,9 +384,7 @@ impl Tool for SkillTool {
         let input: SkillInput = serde_json::from_value(request.input)
             .map_err(|e| ToolError::InvalidInput(format!("invalid input: {e}")))?;
 
-        let skills = discover_filtered_skills(&self.source, &self.filters);
-        let skill = skills
-            .get(&input.name)
+        let skill = find_filtered_skill(&self.source, &self.filters, &input.name)
             .ok_or_else(|| ToolError::InvalidInput(format!("unknown skill: {}", input.name)))?;
 
         // Build the response with body + directory + resources.
@@ -394,9 +396,10 @@ impl Tool for SkillTool {
         );
 
         if !skill.resources.is_empty() {
+            use std::fmt::Write as _;
             response.push_str("\n\nresources:\n");
             for resource in &skill.resources {
-                response.push_str(&format!("  - {}\n", resource.display()));
+                let _ = writeln!(response, "  - {}", resource.display());
             }
         }
 
@@ -418,17 +421,56 @@ impl Tool for SkillTool {
 // ---------------------------------------------------------------------------
 
 fn build_skill_spec(skills: &BTreeMap<String, Skill>) -> ToolSpec {
-    let catalog = build_catalog_yaml(skills);
+    build_skill_spec_iter(
+        skills
+            .values()
+            .map(|skill| (skill.name.as_str(), skill.description.as_str())),
+    )
+}
+
+fn build_skill_spec_from_summaries(summaries: &BTreeMap<String, String>) -> ToolSpec {
+    build_skill_spec_iter(
+        summaries
+            .iter()
+            .map(|(name, desc)| (name.as_str(), desc.as_str())),
+    )
+}
+
+fn build_skill_spec_iter<'a>(skills: impl Iterator<Item = (&'a str, &'a str)>) -> ToolSpec {
+    let mut enum_values: Vec<Value> = Vec::new();
+    let mut catalog = String::new();
+    for (name, description) in skills {
+        if !catalog.is_empty() {
+            catalog.push('\n');
+        }
+        catalog.push_str("- name: ");
+        catalog.push_str(name);
+        catalog.push_str("\n  description: \"");
+        if description.contains('"') {
+            for ch in description.chars() {
+                if ch == '"' {
+                    catalog.push_str("\\\"");
+                } else {
+                    catalog.push(ch);
+                }
+            }
+        } else {
+            catalog.push_str(description);
+        }
+        catalog.push('"');
+        enum_values.push(Value::String(name.to_owned()));
+    }
+
     let mut name_schema = json!({
         "type": "string",
         "description": "Name of the skill to load."
     });
-    if !skills.is_empty() {
-        let enum_values: Vec<Value> = skills.keys().map(|n| Value::String(n.clone())).collect();
+    let is_empty = enum_values.is_empty();
+    if !is_empty {
         name_schema["enum"] = Value::Array(enum_values);
     }
 
-    let description = if skills.is_empty() {
+    let description = if is_empty {
         "Load a skill's full instructions into the conversation. Available skills are discovered before each turn, but none are available right now.".into()
     } else {
         format!(
@@ -463,17 +505,6 @@ fn skill_output_schema() -> Value {
         "type": "string",
         "description": "Full skill instructions, skill directory, and resource paths."
     })
-}
-
-fn build_catalog_yaml(skills: &BTreeMap<String, Skill>) -> String {
-    let mut lines = Vec::new();
-    for skill in skills.values() {
-        lines.push(format!("- name: {}", skill.name));
-        // Quote description to avoid YAML parsing ambiguity.
-        let desc = skill.description.replace('"', "\\\"");
-        lines.push(format!("  description: \"{desc}\""));
-    }
-    lines.join("\n")
 }
 
 // ---------------------------------------------------------------------------
@@ -520,10 +551,20 @@ fn discover_filtered_skills(
     filters: &[Arc<dyn SkillFilter>],
 ) -> BTreeMap<String, Skill> {
     let mut skills = BTreeMap::new();
+    let cwd = std::env::current_dir().ok();
 
     for paths in source.groups() {
         for path in paths {
-            let Some(skill) = parse_skill(&path) else {
+            if filters.is_empty()
+                && let Some(parent_dir) = path
+                    .parent()
+                    .and_then(|parent| parent.file_name())
+                    .and_then(|name| name.to_str())
+                && skills.contains_key(parent_dir)
+            {
+                continue;
+            }
+            let Some(skill) = parse_skill_with_cwd(&path, cwd.as_deref()) else {
                 continue;
             };
             if !filters.iter().all(|filter| filter.keep(&skill)) {
@@ -536,6 +577,61 @@ fn discover_filtered_skills(
     }
 
     skills
+}
+
+fn discover_skill_summaries(source: &SkillDiscoverySource) -> BTreeMap<String, String> {
+    let mut summaries = BTreeMap::new();
+
+    for paths in source.groups() {
+        for path in paths {
+            let Some(parent_dir) = path
+                .parent()
+                .and_then(|parent| parent.file_name())
+                .and_then(|name| name.to_str())
+            else {
+                continue;
+            };
+            if summaries.contains_key(parent_dir) {
+                continue;
+            }
+            let Some((name, description)) = parse_skill_summary(&path, parent_dir) else {
+                continue;
+            };
+            summaries.entry(name).or_insert(description);
+        }
+    }
+
+    summaries
+}
+
+fn find_filtered_skill(
+    source: &SkillDiscoverySource,
+    filters: &[Arc<dyn SkillFilter>],
+    target_name: &str,
+) -> Option<Skill> {
+    let cwd = std::env::current_dir().ok();
+    for paths in source.groups() {
+        for path in paths {
+            // Every valid skill must have `name == parent_dir`.
+            let Some(parent_dir) = path
+                .parent()
+                .and_then(|parent| parent.file_name())
+                .and_then(|name| name.to_str())
+            else {
+                continue;
+            };
+            if parent_dir != target_name {
+                continue;
+            }
+            let Some(skill) = parse_skill_with_cwd(&path, cwd.as_deref()) else {
+                continue;
+            };
+            if filters.iter().all(|filter| filter.keep(&skill)) {
+                return Some(skill);
+            }
+        }
+    }
+    None
 }
 
 // Agent Skills name requirements come from the public specification:
@@ -568,12 +664,61 @@ struct RawFrontmatter {
     allowed_tools: Option<String>,
 }
 
+/// Read only the YAML frontmatter of `SKILL.md` without reading the markdown body.
+fn read_frontmatter_only(path: &Path) -> Option<String> {
+    use std::io::{BufRead, BufReader};
+
+    let file = fs::File::open(path).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+
+    if reader.read_line(&mut line).ok()? == 0 {
+        return None;
+    }
+    if line != "---\n" && line != "---\r\n" {
+        return None;
+    }
+
+    let mut yaml = String::new();
+    let mut first_content_line = true;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        if first_content_line {
+            if line.starts_with("---") {
+                return None;
+            }
+            first_content_line = false;
+        } else if (line == "---\n" && yaml.ends_with('\n') && !yaml.ends_with("\r\n"))
+            || (line == "---\r\n" && yaml.ends_with("\r\n"))
+        {
+            let trim_len = if line == "---\r\n" { 2 } else { 1 };
+            yaml.truncate(yaml.len() - trim_len);
+            return Some(yaml);
+        }
+        yaml.push_str(&line);
+    }
+}
+
+fn parse_skill_summary(path: &Path, parent_dir: &str) -> Option<(String, String)> {
+    let raw_fm = read_frontmatter_only(path)?;
+    let fm: RawFrontmatter = parse_yaml_lenient(&raw_fm)?;
+    let name = fm.name?.trim().to_string();
+    let description = fm.description?.trim().to_string();
+    if !is_valid_skill_name(&name, parent_dir) || !is_valid_description(&description) {
+        return None;
+    }
+    Some((name, description))
+}
+
 /// Parse a `SKILL.md` file into a [`Skill`], returning `None` if validation
 /// fails.
-fn parse_skill(path: &Path) -> Option<Skill> {
+fn parse_skill_with_cwd(path: &Path, cwd: Option<&Path>) -> Option<Skill> {
     let content = fs::read_to_string(path).ok()?;
     let (raw_fm, body) = split_frontmatter(&content)?;
-    let fm: RawFrontmatter = parse_yaml_lenient(&raw_fm)?;
+    let fm: RawFrontmatter = parse_yaml_lenient(raw_fm)?;
 
     let name = fm.name?.trim().to_string();
     let description = fm.description?.trim().to_string();
@@ -583,16 +728,16 @@ fn parse_skill(path: &Path) -> Option<Skill> {
         return None;
     }
 
-    let base_dir = path.parent()?.to_path_buf();
+    let base_dir = path.parent()?;
     let abs_path = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        std::env::current_dir().ok()?.join(path)
+        cwd?.join(path)
     };
     let abs_base = if base_dir.is_absolute() {
-        base_dir.clone()
+        base_dir.to_path_buf()
     } else {
-        std::env::current_dir().ok()?.join(&base_dir)
+        cwd?.join(base_dir)
     };
 
     let resources = collect_resources(&abs_base);
@@ -615,7 +760,7 @@ fn parse_skill(path: &Path) -> Option<Skill> {
 
 /// Split content into (frontmatter_yaml, body). Returns `None` if no valid
 /// frontmatter delimiters are found.
-fn split_frontmatter(content: &str) -> Option<(String, String)> {
+fn split_frontmatter(content: &str) -> Option<(&str, &str)> {
     let stripped = content
         .strip_prefix("---\n")
         .or_else(|| content.strip_prefix("---\r\n"))?;
@@ -624,10 +769,10 @@ fn split_frontmatter(content: &str) -> Option<(String, String)> {
     }
 
     if let Some((yaml, body)) = stripped.split_once("\n---\n") {
-        return Some((yaml.to_string(), body.to_string()));
+        return Some((yaml, body));
     }
     if let Some((yaml, body)) = stripped.split_once("\r\n---\r\n") {
-        return Some((yaml.to_string(), body.to_string()));
+        return Some((yaml, body));
     }
     None
 }

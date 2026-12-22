@@ -27,11 +27,15 @@
 //!     );
 //! ```
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
+
+use futures_lite::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
 
 use agentkit_core::{MetadataMap, SessionId, ToolOutput, ToolResultPart};
 use agentkit_tools_core::{
@@ -131,27 +135,115 @@ impl ToolOutputArtifactStore for FileToolOutputArtifactStore {
         offset: usize,
         max_bytes: usize,
     ) -> Result<ToolOutputArtifactSlice, ToolError> {
-        let body = async_fs::read_to_string(self.artifact_path(id)?)
+        let mut file = async_fs::File::open(self.artifact_path(id)?)
             .await
             .map_err(|error| {
                 ToolError::ExecutionFailed(format!(
                     "failed to read tool result artifact {id}: {error}"
                 ))
             })?;
-        if offset > body.len() || !body.is_char_boundary(offset) {
+        let file_len = file
+            .metadata()
+            .await
+            .map_err(|error| {
+                ToolError::ExecutionFailed(format!(
+                    "failed to read tool result artifact {id}: {error}"
+                ))
+            })?
+            .len();
+        let file_len = usize::try_from(file_len).unwrap_or(usize::MAX);
+        if offset > file_len {
             return Err(ToolError::InvalidInput(format!(
                 "offset {offset} is not a UTF-8 boundary in tool result artifact {id}"
             )));
         }
-        let requested_end = offset.saturating_add(max_bytes).min(body.len());
-        let end = body.floor_char_boundary(requested_end);
+        if offset == file_len {
+            return Ok(ToolOutputArtifactSlice {
+                id: id.clone(),
+                offset,
+                next_offset: offset,
+                original_bytes: file_len,
+                eof: true,
+                content: String::new(),
+            });
+        }
+        if offset > 0 {
+            file.seek(SeekFrom::Start(offset as u64))
+                .await
+                .map_err(|error| {
+                    ToolError::ExecutionFailed(format!(
+                        "failed to read tool result artifact {id}: {error}"
+                    ))
+                })?;
+        }
+        let to_read = if max_bytes == 0 {
+            1
+        } else {
+            max_bytes.min(file_len - offset)
+        };
+        let mut buf = vec![0u8; to_read];
+        let mut read_len = 0usize;
+        while read_len < to_read {
+            let n = file.read(&mut buf[read_len..]).await.map_err(|error| {
+                ToolError::ExecutionFailed(format!(
+                    "failed to read tool result artifact {id}: {error}"
+                ))
+            })?;
+            if n == 0 {
+                break;
+            }
+            read_len += n;
+        }
+        buf.truncate(read_len);
+        if read_len == 0 {
+            return Ok(ToolOutputArtifactSlice {
+                id: id.clone(),
+                offset,
+                next_offset: offset,
+                original_bytes: file_len,
+                eof: true,
+                content: String::new(),
+            });
+        }
+        if (buf[0] & 0xC0) == 0x80 {
+            return Err(ToolError::InvalidInput(format!(
+                "offset {offset} is not a UTF-8 boundary in tool result artifact {id}"
+            )));
+        }
+        if max_bytes == 0 {
+            return Ok(ToolOutputArtifactSlice {
+                id: id.clone(),
+                offset,
+                next_offset: offset,
+                original_bytes: file_len,
+                eof: false,
+                content: String::new(),
+            });
+        }
+        let content = match String::from_utf8(buf) {
+            Ok(s) => s,
+            Err(err) => {
+                let utf8_err = err.utf8_error();
+                if utf8_err.error_len().is_none() && offset + read_len < file_len {
+                    let valid = utf8_err.valid_up_to();
+                    let mut bytes = err.into_bytes();
+                    bytes.truncate(valid);
+                    String::from_utf8(bytes).expect("prefix up to valid_up_to is valid UTF-8")
+                } else {
+                    return Err(ToolError::ExecutionFailed(format!(
+                        "failed to read tool result artifact {id}: {utf8_err}"
+                    )));
+                }
+            }
+        };
+        let end = offset + content.len();
         Ok(ToolOutputArtifactSlice {
             id: id.clone(),
             offset,
             next_offset: end,
-            original_bytes: body.len(),
-            eof: end == body.len(),
-            content: body[offset..end].to_string(),
+            original_bytes: file_len,
+            eof: end == file_len,
+            content,
         })
     }
 }
@@ -332,7 +424,11 @@ impl FileSystemToolResources {
     /// added.
     pub fn record_moved(&self, session_id: &SessionId, from: &Path, to: &Path) {
         let mut sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
-        let state = sessions.entry(session_id.clone()).or_default();
+        let state = if let Some(state) = sessions.get_mut(session_id) {
+            state
+        } else {
+            sessions.entry(session_id.clone()).or_default()
+        };
         state.inspected_paths.remove(from);
         state.inspected_paths.insert(to.to_path_buf());
     }
@@ -357,10 +453,9 @@ impl FileSystemToolResources {
             return Err(read_before_write_denial(action, path));
         };
 
-        if state
-            .inspected_paths
-            .iter()
-            .any(|inspected| path == inspected || path.starts_with(inspected))
+        if path
+            .ancestors()
+            .any(|ancestor| state.inspected_paths.contains(ancestor))
         {
             Ok(())
         } else {
@@ -369,13 +464,13 @@ impl FileSystemToolResources {
     }
 
     fn record_inspected_path(&self, session_id: &SessionId, path: &Path) {
-        self.sessions
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .entry(session_id.clone())
-            .or_default()
-            .inspected_paths
-            .insert(path.to_path_buf());
+        let mut sessions = self.sessions.lock().unwrap_or_else(|err| err.into_inner());
+        let state = if let Some(state) = sessions.get_mut(session_id) {
+            state
+        } else {
+            sessions.entry(session_id.clone()).or_default()
+        };
+        state.inspected_paths.insert(path.to_path_buf());
     }
 }
 
@@ -480,13 +575,18 @@ impl Tool for ReadFileTool {
         ctx: &mut ToolContext<'_>,
     ) -> Result<ToolResult, ToolError> {
         let started = Instant::now();
-        let input: ReadFileInput = parse_input(&request.input)?;
+        let input: ReadFileInput = parse_input_owned(request.input)?;
         validate_line_range(input.from, input.to)?;
 
-        let contents = async_fs::read_to_string(&input.path)
-            .await
-            .map_err(|error| ToolError::ExecutionFailed(format!("failed to read file: {error}")))?;
-        let sliced = slice_lines(&contents, input.from, input.to)?;
+        let sliced = if input.from.is_none() && input.to.is_none() {
+            async_fs::read_to_string(&input.path)
+                .await
+                .map_err(|error| {
+                    ToolError::ExecutionFailed(format!("failed to read file: {error}"))
+                })?
+        } else {
+            read_file_line_range(&input.path, input.from, input.to).await?
+        };
 
         if let (Some(session_id), Some(resources)) = (
             ctx.capability.session_id,
@@ -568,6 +668,15 @@ impl Default for WriteFileTool {
 }
 
 #[derive(Deserialize)]
+struct WriteFilePermissionInput<'a> {
+    path: PathBuf,
+    #[serde(borrow)]
+    contents: Cow<'a, str>,
+    #[serde(default = "default_true")]
+    create_parents: bool,
+}
+
+#[derive(Deserialize)]
 struct WriteFileInput {
     path: PathBuf,
     contents: String,
@@ -585,7 +694,8 @@ impl Tool for WriteFileTool {
         &self,
         request: &ToolRequest,
     ) -> Result<Vec<Box<dyn PermissionRequest>>, ToolError> {
-        let input: WriteFileInput = parse_input(&request.input)?;
+        let input: WriteFilePermissionInput<'_> = parse_input_borrowed(&request.input)?;
+        let _ = (&input.contents, input.create_parents);
         Ok(vec![Box::new(FileSystemPermissionRequest::Write {
             path: input.path,
             metadata: request.metadata.clone(),
@@ -598,7 +708,7 @@ impl Tool for WriteFileTool {
         ctx: &mut ToolContext<'_>,
     ) -> Result<ToolResult, ToolError> {
         let started = Instant::now();
-        let input: WriteFileInput = parse_input(&request.input)?;
+        let input: WriteFileInput = parse_input_owned(request.input)?;
         let existed = path_exists(&input.path).await?;
         enforce_mutation_policy(ctx, "write", &input.path, existed)?;
 
@@ -745,30 +855,44 @@ impl Tool for ReplaceInFileTool {
         ctx: &mut ToolContext<'_>,
     ) -> Result<ToolResult, ToolError> {
         let started = Instant::now();
-        let input: ReplaceInFileInput = parse_input(&request.input)?;
+        let input: ReplaceInFileInput = parse_input_owned(request.input)?;
         enforce_mutation_policy(ctx, "edit", &input.path, true)?;
 
         let contents = async_fs::read_to_string(&input.path)
             .await
             .map_err(|error| ToolError::ExecutionFailed(format!("failed to read file: {error}")))?;
 
-        let replacement_count = contents.matches(&input.find).count();
-        if replacement_count == 0 {
-            return Err(ToolError::ExecutionFailed(format!(
-                "search text not found in {}",
-                input.path.display()
-            )));
-        }
-
-        let updated = if input.replace_all {
-            contents.replace(&input.find, &input.replace)
+        let (updated, applied) = if input.replace_all {
+            let mut updated = String::with_capacity(contents.len());
+            let mut last_end = 0usize;
+            let mut count = 0usize;
+            for (start, matched) in contents.match_indices(&input.find) {
+                updated.push_str(&contents[last_end..start]);
+                updated.push_str(&input.replace);
+                last_end = start + matched.len();
+                count += 1;
+            }
+            if count == 0 {
+                return Err(ToolError::ExecutionFailed(format!(
+                    "search text not found in {}",
+                    input.path.display()
+                )));
+            }
+            updated.push_str(&contents[last_end..]);
+            (updated, count)
         } else {
-            contents.replacen(&input.find, &input.replace, 1)
-        };
-        let applied = if input.replace_all {
-            replacement_count
-        } else {
-            1
+            let Some(pos) = contents.find(&input.find) else {
+                return Err(ToolError::ExecutionFailed(format!(
+                    "search text not found in {}",
+                    input.path.display()
+                )));
+            };
+            let mut updated =
+                String::with_capacity(contents.len() - input.find.len() + input.replace.len());
+            updated.push_str(&contents[..pos]);
+            updated.push_str(&input.replace);
+            updated.push_str(&contents[pos + input.find.len()..]);
+            (updated, 1)
         };
 
         async_fs::write(&input.path, updated.as_bytes())
@@ -893,7 +1017,7 @@ impl Tool for MoveTool {
         ctx: &mut ToolContext<'_>,
     ) -> Result<ToolResult, ToolError> {
         let started = Instant::now();
-        let input: MoveInput = parse_input(&request.input)?;
+        let input: MoveInput = parse_input_owned(request.input)?;
         enforce_mutation_policy(ctx, "move", &input.from, true)?;
 
         if path_exists(&input.to).await? {
@@ -1041,7 +1165,7 @@ impl Tool for DeleteTool {
         ctx: &mut ToolContext<'_>,
     ) -> Result<ToolResult, ToolError> {
         let started = Instant::now();
-        let input: DeleteInput = parse_input(&request.input)?;
+        let input: DeleteInput = parse_input_owned(request.input)?;
         let existed = path_exists(&input.path).await?;
         if !existed && input.missing_ok {
             return Ok(ToolResult {
@@ -1168,7 +1292,7 @@ impl Tool for ListDirectoryTool {
         ctx: &mut ToolContext<'_>,
     ) -> Result<ToolResult, ToolError> {
         let started = Instant::now();
-        let input: ListDirectoryInput = parse_input(&request.input)?;
+        let input: ListDirectoryInput = parse_input_owned(request.input)?;
         let mut entries = Vec::new();
         let mut dir = async_fs::read_dir(&input.path).await.map_err(|error| {
             ToolError::ExecutionFailed(format!(
@@ -1190,9 +1314,10 @@ impl Tool for ListDirectoryTool {
                     input.path.display()
                 ))
             })?;
+            let path = entry.path();
             entries.push(json!({
-                "name": path_name(entry.path())?,
-                "path": entry.path().display().to_string(),
+                "name": path_name(&path)?,
+                "path": path.display().to_string(),
                 "kind": file_kind_label(&file_type),
             }));
         }
@@ -1299,7 +1424,7 @@ impl Tool for CreateDirectoryTool {
         _ctx: &mut ToolContext<'_>,
     ) -> Result<ToolResult, ToolError> {
         let started = Instant::now();
-        let input: CreateDirectoryInput = parse_input(&request.input)?;
+        let input: CreateDirectoryInput = parse_input_owned(request.input)?;
         async_fs::create_dir_all(&input.path)
             .await
             .map_err(|error| {
@@ -1329,7 +1454,23 @@ fn parse_input<T>(value: &Value) -> Result<T, ToolError>
 where
     T: for<'de> Deserialize<'de>,
 {
-    serde_json::from_value(value.clone())
+    T::deserialize(value)
+        .map_err(|error| ToolError::InvalidInput(format!("invalid tool input: {error}")))
+}
+
+fn parse_input_borrowed<'de, T>(value: &'de Value) -> Result<T, ToolError>
+where
+    T: Deserialize<'de>,
+{
+    T::deserialize(value)
+        .map_err(|error| ToolError::InvalidInput(format!("invalid tool input: {error}")))
+}
+
+fn parse_input_owned<T>(value: Value) -> Result<T, ToolError>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    serde_json::from_value(value)
         .map_err(|error| ToolError::InvalidInput(format!("invalid tool input: {error}")))
 }
 
@@ -1346,28 +1487,53 @@ fn validate_line_range(from: Option<usize>, to: Option<usize>) -> Result<(), Too
     Ok(())
 }
 
-fn slice_lines(
-    contents: &str,
+async fn read_file_line_range(
+    path: &Path,
     from: Option<usize>,
     to: Option<usize>,
 ) -> Result<String, ToolError> {
     validate_line_range(from, to)?;
-    if from.is_none() && to.is_none() {
-        return Ok(contents.to_string());
-    }
-
+    let file = async_fs::File::open(path)
+        .await
+        .map_err(|error| ToolError::ExecutionFailed(format!("failed to read file: {error}")))?;
     let start = from.unwrap_or(1);
     let end = to.unwrap_or(usize::MAX);
-    let selected = contents
-        .lines()
-        .enumerate()
-        .filter_map(|(index, line)| {
-            let line_number = index + 1;
-            (line_number >= start && line_number <= end).then_some(line)
-        })
-        .collect::<Vec<_>>();
-
-    Ok(selected.join("\n"))
+    if end == 0 {
+        return Ok(String::new());
+    }
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let mut out = String::new();
+    let mut line_number = 0usize;
+    let mut wrote_any = false;
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .await
+            .map_err(|error| ToolError::ExecutionFailed(format!("failed to read file: {error}")))?;
+        if read == 0 {
+            break;
+        }
+        line_number += 1;
+        if line_number < start {
+            continue;
+        }
+        if line_number > end {
+            break;
+        }
+        let trimmed = line.strip_suffix('\n').unwrap_or(&line);
+        let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+        if wrote_any {
+            out.push('\n');
+        }
+        out.push_str(trimmed);
+        wrote_any = true;
+        if line_number == end {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 fn file_system_resources(resources: &dyn ToolResources) -> Option<&FileSystemToolResources> {
@@ -1755,5 +1921,50 @@ mod tests {
         assert!(!path_exists(&destination).await.unwrap());
 
         let _ = async_fs::remove_dir_all(root).await;
+    }
+
+    #[tokio::test]
+    async fn file_artifact_store_handles_multibyte_boundaries_and_corrupt_eof() {
+        let root = temp_dir("artifact-utf8");
+        let store = FileToolOutputArtifactStore::new(root.join("artifacts"));
+        let tctx = agentkit_tools_core::ToolOutputTruncationContext {
+            tool_name: ToolName::new("fs_read_file"),
+            tool_spec: ToolSpec::new("fs_read_file", "read", json!({})),
+            call_id: agentkit_core::ToolCallId::new("call-1"),
+            session_id: SessionId::new("sess-1"),
+            turn_id: TurnId::new("turn-1"),
+        };
+        let artifact = store.put(&tctx, "ab😀cd".to_string(), 8).await.unwrap();
+
+        let s1 = store.read(&artifact.id, 0, 4).await.unwrap();
+        assert_eq!(s1.content, "ab");
+        assert_eq!(s1.next_offset, 2);
+        assert!(!s1.eof);
+
+        assert!(matches!(
+            store.read(&artifact.id, 3, 4).await,
+            Err(ToolError::InvalidInput(_))
+        ));
+
+        let s2 = store.read(&artifact.id, 2, 4).await.unwrap();
+        assert_eq!(s2.content, "😀");
+        assert_eq!(s2.next_offset, 6);
+        assert!(!s2.eof);
+
+        let s3 = store.read(&artifact.id, 6, 4).await.unwrap();
+        assert_eq!(s3.content, "cd");
+        assert!(s3.eof);
+
+        // Corrupt incomplete UTF-8 at actual EOF must fail rather than loop forever.
+        let corrupt_path = store.artifact_path(&artifact.id).unwrap();
+        async_fs::write(&corrupt_path, [b'a', b'b', 0xF0, 0x9F])
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.read(&artifact.id, 0, 100).await,
+            Err(ToolError::ExecutionFailed(_))
+        ));
+
+        let _ = async_fs::remove_dir_all(&root).await;
     }
 }
