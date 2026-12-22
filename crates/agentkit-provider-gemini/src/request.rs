@@ -1,5 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
+use std::io::Write as _;
+use std::sync::{Arc, Weak};
 
 use agentkit_core::{Item, ItemKind, Part, PartKind, ToolOutput};
 use agentkit_loop::{LoopError, PromptCacheMode, PromptCacheStrategy, TurnRequest};
@@ -45,11 +47,13 @@ struct SystemTextPart<'a> {
     text: Cow<'a, str>,
 }
 
+#[cfg(test)]
 #[derive(Serialize)]
 struct SystemInstructionWire<'a> {
     parts: Vec<SystemTextPart<'a>>,
 }
 
+#[cfg(test)]
 #[derive(Serialize)]
 #[serde(untagged)]
 enum GeminiToolEntry<'a> {
@@ -167,12 +171,14 @@ impl<'a> GeminiPart<'a> {
     }
 }
 
+#[cfg(test)]
 #[derive(Serialize)]
 struct ContentMessageWire<'a> {
     role: &'static str,
     parts: Vec<GeminiPart<'a>>,
 }
 
+#[cfg(test)]
 #[derive(Serialize)]
 struct GeminiWireRequest<'a> {
     #[serde(rename = "cachedContent", skip_serializing_if = "Option::is_none")]
@@ -190,6 +196,7 @@ struct GeminiWireRequest<'a> {
     generation_config: Option<Map<String, Value>>,
 }
 
+#[cfg(test)]
 fn build_wire_request<'a>(
     config: &'a GeminiConfig,
     request: &'a TurnRequest,
@@ -430,6 +437,7 @@ pub(crate) enum EncodeBytesError {
 
 /// Encodes the Gemini request directly to JSON bytes while enforcing
 /// `max_request_bytes` without building an intermediate `serde_json::Value` tree.
+#[cfg(test)]
 pub(crate) fn encode_request_bytes(
     config: &GeminiConfig,
     request: &TurnRequest,
@@ -446,6 +454,973 @@ pub(crate) fn encode_request_bytes(
         Err(_) if writer.exceeded => Err(EncodeBytesError::TooLarge),
         Err(err) => Err(EncodeBytesError::Build(BuildError::Serialize(err))),
     }
+}
+
+const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone)]
+struct CachedPlainItem {
+    weak: Weak<Item>,
+    /// Comma-joined JSON representations of `SystemTextPart` (for system
+    /// items) or `GeminiPart` (for user/notification/assistant items).
+    bytes: Arc<[u8]>,
+}
+
+#[derive(Clone)]
+struct CachedToolPart {
+    resolved_name: Box<str>,
+    resolved_has_id: bool,
+    bytes: Arc<[u8]>,
+}
+
+#[derive(Clone)]
+struct CachedToolItem {
+    weak: Weak<Item>,
+    parts: Vec<CachedToolPart>,
+    total_bytes: usize,
+}
+
+#[derive(Clone)]
+struct CachedTool {
+    weak: Weak<ToolSpec>,
+    bytes: Arc<[u8]>,
+}
+
+#[derive(Clone)]
+struct CachedToolset {
+    weak: Weak<[Arc<ToolSpec>]>,
+    /// Complete JSON object bytes: `{"functionDeclarations":[...]}`.
+    bytes: Arc<[u8]>,
+}
+
+#[derive(Clone)]
+enum CachedGeminiItem {
+    Plain(CachedPlainItem),
+    Tool(CachedToolItem),
+}
+
+impl CachedGeminiItem {
+    fn weak(&self) -> &Weak<Item> {
+        match self {
+            Self::Plain(p) => &p.weak,
+            Self::Tool(t) => &t.weak,
+        }
+    }
+
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Plain(p) => p.bytes.len(),
+            Self::Tool(t) => t.total_bytes,
+        }
+    }
+}
+
+/// Session-scoped bounded cache of pre-encoded Gemini UTF-8 JSON wire
+/// fragments keyed by live `Arc` identity (`Weak` + pointer equality).
+#[derive(Default)]
+pub(crate) struct WireFragmentCache {
+    items: Vec<CachedGeminiItem>,
+    items_by_ptr: HashMap<usize, usize>,
+    items_bytes: usize,
+    tools: HashMap<usize, CachedTool>,
+    tools_bytes: usize,
+    toolset: Option<CachedToolset>,
+}
+
+impl WireFragmentCache {
+    #[cfg(test)]
+    fn cached_item_count(&self) -> usize {
+        self.items_by_ptr.len()
+    }
+}
+
+fn weak_matches<T: ?Sized>(weak: &Weak<T>, arc: &Arc<T>) -> bool {
+    std::ptr::eq(weak.as_ptr(), Arc::as_ptr(arc)) && weak.strong_count() > 0
+}
+
+struct ContentPartBytes {
+    bytes: Arc<[u8]>,
+    tool_order: Option<(usize, usize)>,
+}
+
+struct ContentMessageCached {
+    role: &'static str,
+    parts: Vec<ContentPartBytes>,
+}
+
+impl ContentMessageCached {
+    fn sort_tool_runs(&mut self) {
+        let mut i = 0;
+        while i < self.parts.len() {
+            if self.parts[i].tool_order.is_some() {
+                let start = i;
+                while i < self.parts.len() && self.parts[i].tool_order.is_some() {
+                    i += 1;
+                }
+                self.parts[start..i].sort_by_key(|p| p.tool_order.unwrap());
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+fn append_cached_single(
+    contents: &mut Vec<ContentMessageCached>,
+    role: &'static str,
+    part: ContentPartBytes,
+) {
+    if let Some(last) = contents.last_mut()
+        && last.role == role
+    {
+        last.parts.push(part);
+        return;
+    }
+    contents.push(ContentMessageCached {
+        role,
+        parts: vec![part],
+    });
+}
+
+enum RawBytes {
+    Shared(Arc<[u8]>),
+    Owned(Vec<u8>),
+}
+
+impl RawBytes {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Shared(b) => b,
+            Self::Owned(b) => b,
+        }
+    }
+}
+
+fn write_raw(writer: &mut BoundedRequestWriter, data: &[u8]) -> Result<(), EncodeBytesError> {
+    match writer.write_all(data) {
+        Ok(()) => Ok(()),
+        Err(_) if writer.exceeded => Err(EncodeBytesError::TooLarge),
+        Err(err) => Err(EncodeBytesError::Build(BuildError::Serialize(
+            serde_json::Error::io(err),
+        ))),
+    }
+}
+
+fn write_key(
+    writer: &mut BoundedRequestWriter,
+    first: &mut bool,
+    key: &str,
+) -> Result<(), EncodeBytesError> {
+    if !*first {
+        write_raw(writer, b",")?;
+    }
+    *first = false;
+    write_raw(writer, b"\"")?;
+    write_raw(writer, key.as_bytes())?;
+    write_raw(writer, b"\":")
+}
+
+fn write_entry<V: Serialize + ?Sized>(
+    writer: &mut BoundedRequestWriter,
+    first: &mut bool,
+    key: &str,
+    value: &V,
+) -> Result<(), EncodeBytesError> {
+    write_key(writer, first, key)?;
+    match serde_json::to_writer(&mut *writer, value) {
+        Ok(()) => Ok(()),
+        Err(_) if writer.exceeded => Err(EncodeBytesError::TooLarge),
+        Err(err) => Err(EncodeBytesError::Build(BuildError::Serialize(err))),
+    }
+}
+
+fn encode_parts_fragment<T: Serialize>(parts: &[T]) -> Result<Vec<u8>, BuildError> {
+    if parts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut buf = Vec::new();
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            buf.push(b',');
+        }
+        serde_json::to_writer(&mut buf, part)?;
+    }
+    Ok(buf)
+}
+
+/// Encodes the Gemini request directly to JSON bytes while reusing cached
+/// per-item part fragments and tool declarations across turns of the same
+/// session, enforcing `max_request_bytes` incrementally.
+///
+/// Output is byte-for-byte identical to [`encode_request_bytes`].
+pub(crate) fn encode_request_bytes_cached(
+    config: &GeminiConfig,
+    request: &TurnRequest,
+    max_request_bytes: usize,
+    cache: &mut WireFragmentCache,
+) -> Result<Vec<u8>, EncodeBytesError> {
+    validate_prompt_cache(request).map_err(EncodeBytesError::Build)?;
+
+    let cache_disabled = matches!(
+        request.cache.as_ref().map(|c| c.mode),
+        Some(PromptCacheMode::Disabled)
+    );
+    let active_cached_content = if cache_disabled {
+        None
+    } else {
+        config.cached_content.as_deref()
+    };
+
+    if active_cached_content.is_some()
+        && (!config.server_tools.is_empty() || config.tool_choice.is_some())
+    {
+        return Err(EncodeBytesError::Build(BuildError::CacheViolation(
+            "cannot combine cachedContent with live server_tools or tool_choice; define tool declarations and toolConfig in the cached content resource".into(),
+        )));
+    }
+
+    // Match unchanged append-only prefix directly in O(prefix_len) pointer
+    // comparisons; note Tool items still verify resolved (name, has_id) below.
+    let mut prefix_len = 0usize;
+    if active_cached_content.is_none() {
+        let max_prefix = cache.items.len().min(request.transcript.len());
+        while prefix_len < max_prefix
+            && weak_matches(
+                cache.items[prefix_len].weak(),
+                &request.transcript[prefix_len],
+            )
+        {
+            prefix_len += 1;
+        }
+    }
+    let mut append_only = active_cached_content.is_none() && prefix_len == cache.items.len();
+
+    let mut tail_entries: Vec<CachedGeminiItem> =
+        Vec::with_capacity(request.transcript.len().saturating_sub(prefix_len));
+    let mut tail_by_ptr: HashMap<usize, usize> = HashMap::new();
+    // Tracks surviving/new entries when `!append_only` so generational pruning
+    // drops compacted items cleanly on commit.
+    let mut rebuilt_items: Vec<CachedGeminiItem> = Vec::new();
+    let mut rebuilt_by_ptr: HashMap<usize, usize> = HashMap::new();
+    let mut rebuilt_bytes = 0usize;
+
+    type ResolvedToolCall<'a> = (&'a str, bool, Option<(usize, usize)>);
+    let mut call_lookup: HashMap<&str, CallOrigin<'_>> =
+        HashMap::with_capacity(request.transcript.len() / 2);
+    let mut resolved: Vec<ResolvedToolCall<'_>> = Vec::new();
+    let mut next_batch_id: usize = 0;
+    let mut system_parts_raw: Vec<Arc<[u8]>> = Vec::new();
+    let mut system_parts_check: Vec<SystemTextPart<'_>> = Vec::new();
+    let mut contents: Vec<ContentMessageCached> = Vec::with_capacity(request.transcript.len());
+    let mut content_bytes_est = 0usize;
+
+    fn find_plain<'a>(
+        cache: &'a WireFragmentCache,
+        prefix_len: usize,
+        tx_idx: usize,
+        key: usize,
+        item: &Arc<Item>,
+        tail_entries: &'a [CachedGeminiItem],
+        tail_by_ptr: &HashMap<usize, usize>,
+    ) -> Option<&'a CachedPlainItem> {
+        if tx_idx < prefix_len
+            && let CachedGeminiItem::Plain(p) = &cache.items[tx_idx]
+        {
+            return Some(p);
+        }
+        if let Some(&idx) = cache.items_by_ptr.get(&key)
+            && let CachedGeminiItem::Plain(p) = &cache.items[idx]
+            && weak_matches(&p.weak, item)
+        {
+            return Some(p);
+        }
+        if let Some(&t_idx) = tail_by_ptr.get(&key)
+            && let CachedGeminiItem::Plain(p) = &tail_entries[t_idx]
+            && weak_matches(&p.weak, item)
+        {
+            return Some(p);
+        }
+        None
+    }
+
+    for (tx_idx, item) in request.transcript.iter().enumerate() {
+        let key = Arc::as_ptr(item) as usize;
+        match item.kind {
+            ItemKind::System | ItemKind::Developer | ItemKind::Context => {
+                if active_cached_content.is_some() {
+                    extend_system_parts(&mut system_parts_check, item)
+                        .map_err(EncodeBytesError::Build)?;
+                } else {
+                    let bytes = if let Some(hit) = find_plain(
+                        cache,
+                        prefix_len,
+                        tx_idx,
+                        key,
+                        item,
+                        &tail_entries,
+                        &tail_by_ptr,
+                    ) {
+                        if !append_only
+                            && !rebuilt_by_ptr.contains_key(&key)
+                            && rebuilt_bytes.saturating_add(hit.bytes.len()) <= MAX_CACHE_BYTES
+                        {
+                            let idx = rebuilt_items.len();
+                            rebuilt_bytes = rebuilt_bytes.saturating_add(hit.bytes.len());
+                            rebuilt_items.push(CachedGeminiItem::Plain(hit.clone()));
+                            rebuilt_by_ptr.insert(key, idx);
+                        }
+                        Arc::clone(&hit.bytes)
+                    } else {
+                        let mut parts = Vec::new();
+                        extend_system_parts(&mut parts, item).map_err(EncodeBytesError::Build)?;
+                        let encoded =
+                            encode_parts_fragment(&parts).map_err(EncodeBytesError::Build)?;
+                        let entry = CachedPlainItem {
+                            weak: Arc::downgrade(item),
+                            bytes: Arc::from(encoded),
+                        };
+                        let out_bytes = Arc::clone(&entry.bytes);
+                        if append_only {
+                            let t_idx = tail_entries.len();
+                            tail_entries.push(CachedGeminiItem::Plain(entry));
+                            tail_by_ptr.insert(key, t_idx);
+                        } else if !rebuilt_by_ptr.contains_key(&key)
+                            && rebuilt_bytes.saturating_add(entry.bytes.len()) <= MAX_CACHE_BYTES
+                        {
+                            let idx = rebuilt_items.len();
+                            rebuilt_bytes = rebuilt_bytes.saturating_add(entry.bytes.len());
+                            rebuilt_items.push(CachedGeminiItem::Plain(entry));
+                            rebuilt_by_ptr.insert(key, idx);
+                        }
+                        out_bytes
+                    };
+                    if !bytes.is_empty() {
+                        content_bytes_est = content_bytes_est.saturating_add(bytes.len() + 1);
+                        system_parts_raw.push(bytes);
+                    }
+                }
+            }
+            ItemKind::User | ItemKind::Notification => {
+                let bytes = if let Some(hit) = find_plain(
+                    cache,
+                    prefix_len,
+                    tx_idx,
+                    key,
+                    item,
+                    &tail_entries,
+                    &tail_by_ptr,
+                ) {
+                    if !append_only
+                        && !rebuilt_by_ptr.contains_key(&key)
+                        && rebuilt_bytes.saturating_add(hit.bytes.len()) <= MAX_CACHE_BYTES
+                    {
+                        let idx = rebuilt_items.len();
+                        rebuilt_bytes = rebuilt_bytes.saturating_add(hit.bytes.len());
+                        rebuilt_items.push(CachedGeminiItem::Plain(hit.clone()));
+                        rebuilt_by_ptr.insert(key, idx);
+                    }
+                    Arc::clone(&hit.bytes)
+                } else {
+                    let encoded = if item.kind == ItemKind::User {
+                        let parts =
+                            build_user_parts(&item.parts).map_err(EncodeBytesError::Build)?;
+                        encode_parts_fragment(&parts).map_err(EncodeBytesError::Build)?
+                    } else {
+                        let part = build_notification_part(&item.parts)
+                            .map_err(EncodeBytesError::Build)?;
+                        serde_json::to_vec(&part)
+                            .map_err(|e| EncodeBytesError::Build(BuildError::Serialize(e)))?
+                    };
+                    let entry = CachedPlainItem {
+                        weak: Arc::downgrade(item),
+                        bytes: Arc::from(encoded),
+                    };
+                    let out_bytes = Arc::clone(&entry.bytes);
+                    if append_only {
+                        let t_idx = tail_entries.len();
+                        tail_entries.push(CachedGeminiItem::Plain(entry));
+                        tail_by_ptr.insert(key, t_idx);
+                    } else if !rebuilt_by_ptr.contains_key(&key)
+                        && rebuilt_bytes.saturating_add(entry.bytes.len()) <= MAX_CACHE_BYTES
+                    {
+                        let idx = rebuilt_items.len();
+                        rebuilt_bytes = rebuilt_bytes.saturating_add(entry.bytes.len());
+                        rebuilt_items.push(CachedGeminiItem::Plain(entry));
+                        rebuilt_by_ptr.insert(key, idx);
+                    }
+                    out_bytes
+                };
+                if !bytes.is_empty() {
+                    content_bytes_est = content_bytes_est.saturating_add(bytes.len() + 1);
+                    append_cached_single(
+                        &mut contents,
+                        "user",
+                        ContentPartBytes {
+                            bytes,
+                            tool_order: None,
+                        },
+                    );
+                }
+            }
+            ItemKind::Assistant => {
+                let mut call_index: usize = 0;
+                let batch_id = next_batch_id;
+                for part in &item.parts {
+                    if let Part::ToolCall(call) = part {
+                        let has_provider_id = call
+                            .metadata
+                            .get("gemini.has_call_id")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        call_lookup.insert(
+                            call.id.as_str(),
+                            CallOrigin {
+                                name: call.name.as_str(),
+                                has_provider_id,
+                                batch_id,
+                                call_index,
+                            },
+                        );
+                        call_index += 1;
+                    }
+                }
+                if call_index > 0 {
+                    next_batch_id += 1;
+                }
+
+                let bytes = if let Some(hit) = find_plain(
+                    cache,
+                    prefix_len,
+                    tx_idx,
+                    key,
+                    item,
+                    &tail_entries,
+                    &tail_by_ptr,
+                ) {
+                    if !append_only
+                        && !rebuilt_by_ptr.contains_key(&key)
+                        && rebuilt_bytes.saturating_add(hit.bytes.len()) <= MAX_CACHE_BYTES
+                    {
+                        let idx = rebuilt_items.len();
+                        rebuilt_bytes = rebuilt_bytes.saturating_add(hit.bytes.len());
+                        rebuilt_items.push(CachedGeminiItem::Plain(hit.clone()));
+                        rebuilt_by_ptr.insert(key, idx);
+                    }
+                    Arc::clone(&hit.bytes)
+                } else {
+                    let parts = build_model_parts(&item.parts).map_err(EncodeBytesError::Build)?;
+                    let encoded = encode_parts_fragment(&parts).map_err(EncodeBytesError::Build)?;
+                    let entry = CachedPlainItem {
+                        weak: Arc::downgrade(item),
+                        bytes: Arc::from(encoded),
+                    };
+                    let out_bytes = Arc::clone(&entry.bytes);
+                    if append_only {
+                        let t_idx = tail_entries.len();
+                        tail_entries.push(CachedGeminiItem::Plain(entry));
+                        tail_by_ptr.insert(key, t_idx);
+                    } else if !rebuilt_by_ptr.contains_key(&key)
+                        && rebuilt_bytes.saturating_add(entry.bytes.len()) <= MAX_CACHE_BYTES
+                    {
+                        let idx = rebuilt_items.len();
+                        rebuilt_bytes = rebuilt_bytes.saturating_add(entry.bytes.len());
+                        rebuilt_items.push(CachedGeminiItem::Plain(entry));
+                        rebuilt_by_ptr.insert(key, idx);
+                    }
+                    out_bytes
+                };
+                if !bytes.is_empty() {
+                    content_bytes_est = content_bytes_est.saturating_add(bytes.len() + 1);
+                    append_cached_single(
+                        &mut contents,
+                        "model",
+                        ContentPartBytes {
+                            bytes,
+                            tool_order: None,
+                        },
+                    );
+                }
+            }
+            ItemKind::Tool => {
+                resolved.clear();
+                for part in &item.parts {
+                    let Part::ToolResult(result) = part else {
+                        return Err(EncodeBytesError::Build(BuildError::UnsupportedPart {
+                            role: ItemKind::Tool,
+                            part_kind: part_kind(part),
+                        }));
+                    };
+                    let info = match call_lookup.get(result.call_id.as_str()) {
+                        Some(origin) => (
+                            origin.name,
+                            origin.has_provider_id,
+                            Some((origin.batch_id, origin.call_index)),
+                        ),
+                        None => {
+                            let name = result
+                                .metadata
+                                .get("gemini.tool_name")
+                                .or_else(|| result.metadata.get("tool_name"))
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| {
+                                    EncodeBytesError::Build(BuildError::MissingToolName(
+                                        result.call_id.as_str().to_owned(),
+                                    ))
+                                })?;
+                            (name, false, None)
+                        }
+                    };
+                    resolved.push(info);
+                }
+
+                let matches_resolved = |cached: &CachedToolItem| {
+                    weak_matches(&cached.weak, item)
+                        && cached.parts.len() == resolved.len()
+                        && cached
+                            .parts
+                            .iter()
+                            .zip(&resolved)
+                            .all(|(p, &(name, has_id, _))| {
+                                p.resolved_name.as_ref() == name && p.resolved_has_id == has_id
+                            })
+                };
+
+                let cached_hit: Option<&CachedToolItem> = if tx_idx < prefix_len
+                    && let CachedGeminiItem::Tool(t) = &cache.items[tx_idx]
+                    && matches_resolved(t)
+                {
+                    Some(t)
+                } else if let Some(&idx) = cache.items_by_ptr.get(&key)
+                    && let CachedGeminiItem::Tool(t) = &cache.items[idx]
+                    && matches_resolved(t)
+                {
+                    Some(t)
+                } else if let Some(&t_idx) = tail_by_ptr.get(&key)
+                    && let CachedGeminiItem::Tool(t) = &tail_entries[t_idx]
+                    && matches_resolved(t)
+                {
+                    Some(t)
+                } else {
+                    None
+                };
+
+                if let Some(hit) = cached_hit {
+                    for (part, &(_, _, order)) in hit.parts.iter().zip(&resolved) {
+                        content_bytes_est = content_bytes_est.saturating_add(part.bytes.len() + 1);
+                        append_cached_single(
+                            &mut contents,
+                            "user",
+                            ContentPartBytes {
+                                bytes: Arc::clone(&part.bytes),
+                                tool_order: order,
+                            },
+                        );
+                    }
+                    if !append_only
+                        && !rebuilt_by_ptr.contains_key(&key)
+                        && rebuilt_bytes.saturating_add(hit.total_bytes) <= MAX_CACHE_BYTES
+                    {
+                        let idx = rebuilt_items.len();
+                        rebuilt_bytes = rebuilt_bytes.saturating_add(hit.total_bytes);
+                        rebuilt_items.push(CachedGeminiItem::Tool(hit.clone()));
+                        rebuilt_by_ptr.insert(key, idx);
+                    }
+                } else {
+                    // If a prefix tool item's resolved call origin changed,
+                    // fall back from append-only so the old entry is replaced.
+                    if tx_idx < prefix_len && append_only {
+                        append_only = false;
+                        for prev in &cache.items[..tx_idx] {
+                            let prev_key = prev.weak().as_ptr() as usize;
+                            rebuilt_by_ptr.entry(prev_key).or_insert_with(|| {
+                                let idx = rebuilt_items.len();
+                                rebuilt_bytes = rebuilt_bytes.saturating_add(prev.byte_len());
+                                rebuilt_items.push(prev.clone());
+                                idx
+                            });
+                        }
+                    }
+                    let mut cached_parts = Vec::with_capacity(item.parts.len());
+                    let mut total_bytes = 0usize;
+                    for (part, &(name, has_id, order)) in item.parts.iter().zip(&resolved) {
+                        let Part::ToolResult(result) = part else {
+                            unreachable!("validated above");
+                        };
+                        let (response_payload, multimodal_parts) =
+                            tool_output_to_gemini(&result.output, result.is_error)
+                                .map_err(EncodeBytesError::Build)?;
+                        let wire_part = GeminiPart::FunctionResponse {
+                            function_response: FunctionResponseBody {
+                                name,
+                                response: response_payload,
+                                id: has_id.then_some(result.call_id.as_str()),
+                                parts: multimodal_parts,
+                            },
+                        };
+                        let bytes: Arc<[u8]> = Arc::from(
+                            serde_json::to_vec(&wire_part)
+                                .map_err(|e| EncodeBytesError::Build(BuildError::Serialize(e)))?,
+                        );
+                        total_bytes = total_bytes.saturating_add(bytes.len());
+                        content_bytes_est = content_bytes_est.saturating_add(bytes.len() + 1);
+                        append_cached_single(
+                            &mut contents,
+                            "user",
+                            ContentPartBytes {
+                                bytes: Arc::clone(&bytes),
+                                tool_order: order,
+                            },
+                        );
+                        cached_parts.push(CachedToolPart {
+                            resolved_name: name.into(),
+                            resolved_has_id: has_id,
+                            bytes,
+                        });
+                    }
+                    let entry = CachedToolItem {
+                        weak: Arc::downgrade(item),
+                        parts: cached_parts,
+                        total_bytes,
+                    };
+                    if append_only {
+                        let t_idx = tail_entries.len();
+                        tail_entries.push(CachedGeminiItem::Tool(entry));
+                        tail_by_ptr.insert(key, t_idx);
+                    } else if !rebuilt_by_ptr.contains_key(&key)
+                        && rebuilt_bytes.saturating_add(entry.total_bytes) <= MAX_CACHE_BYTES
+                    {
+                        let idx = rebuilt_items.len();
+                        rebuilt_bytes = rebuilt_bytes.saturating_add(entry.total_bytes);
+                        rebuilt_items.push(CachedGeminiItem::Tool(entry));
+                        rebuilt_by_ptr.insert(key, idx);
+                    }
+                }
+            }
+        }
+    }
+
+    let next_bytes = if append_only {
+        cache
+            .items_bytes
+            .saturating_add(
+                tail_entries
+                    .iter()
+                    .map(CachedGeminiItem::byte_len)
+                    .sum::<usize>(),
+            )
+            .min(MAX_CACHE_BYTES)
+    } else {
+        rebuilt_bytes
+    };
+
+    // Validate explicit cachedContent or resolve/encode tools.
+    let mut cached_content = None;
+    let mut fn_decls_bytes: Option<RawBytes> = None;
+    let mut server_tools: Vec<Value> = Vec::new();
+    let mut tool_config_out = None;
+
+    let mut toolset_hit = false;
+    let mut next_tools: HashMap<usize, CachedTool> = HashMap::new();
+    let mut next_tools_bytes = 0usize;
+    let mut next_toolset: Option<CachedToolset> = None;
+    let mut has_fn_tools = false;
+
+    if let Some(cached) = active_cached_content {
+        let system_matches = system_parts_check.len() == config.cached_system_instructions.len()
+            && system_parts_check
+                .iter()
+                .zip(&config.cached_system_instructions)
+                .all(|(part, expected)| part.text.as_ref() == expected.as_str());
+        if !system_matches {
+            return Err(EncodeBytesError::Build(BuildError::CacheViolation(
+                "transcript system/developer/context instructions do not match cached_system_instructions; update cached_system_instructions or disable caching for this turn".into(),
+            )));
+        }
+        let live_tools: BTreeSet<&str> = request
+            .available_tools
+            .iter()
+            .map(|spec| spec.name.0.as_str())
+            .collect();
+        let mut uncovered = Vec::new();
+        let mut schema_mismatches = Vec::new();
+        for spec in request.available_tools.iter() {
+            let name = spec.name.0.as_str();
+            match config.cached_tools.get(name) {
+                None => uncovered.push(name),
+                Some(cached_spec)
+                    if FunctionDeclaration::from_spec(spec)
+                        != FunctionDeclaration::from_spec(cached_spec) =>
+                {
+                    schema_mismatches.push(name);
+                }
+                Some(_) => {}
+            }
+        }
+        if !uncovered.is_empty() {
+            return Err(EncodeBytesError::Build(BuildError::CacheViolation(
+                format!(
+                    "cannot attach cachedContent with live tools not declared in cached_tools: {}",
+                    uncovered.join(", ")
+                ),
+            )));
+        }
+        if !schema_mismatches.is_empty() {
+            return Err(EncodeBytesError::Build(BuildError::CacheViolation(
+                format!(
+                    "cannot attach cachedContent because tool declarations differ from cached_tools: {}",
+                    schema_mismatches.join(", ")
+                ),
+            )));
+        }
+        if !config.allow_unadvertised_cached_tools {
+            let unavailable: Vec<&str> = config
+                .cached_tools
+                .keys()
+                .map(String::as_str)
+                .filter(|name| !live_tools.contains(name))
+                .collect();
+            if !unavailable.is_empty() {
+                return Err(EncodeBytesError::Build(BuildError::CacheViolation(
+                    format!(
+                        "cannot attach cachedContent advertising functions unavailable in this turn: {} (set with_unadvertised_cached_tools(true) if backed by dispatch-only tools)",
+                        unavailable.join(", ")
+                    ),
+                )));
+            }
+        }
+        cached_content = Some(cached);
+    } else {
+        has_fn_tools = !request.available_tools.is_empty();
+        if has_fn_tools {
+            if let Some(ts) = cache
+                .toolset
+                .as_ref()
+                .filter(|ts| weak_matches(&ts.weak, &request.available_tools))
+            {
+                toolset_hit = true;
+                fn_decls_bytes = Some(RawBytes::Shared(Arc::clone(&ts.bytes)));
+            } else {
+                let mut decl_slices: Vec<Arc<[u8]>> =
+                    Vec::with_capacity(request.available_tools.len());
+                let mut total_len = 26usize; // `{"functionDeclarations":[]}`
+                for spec in request.available_tools.iter() {
+                    let key = Arc::as_ptr(spec) as usize;
+                    let entry = if let Some(hit) = cache
+                        .tools
+                        .get(&key)
+                        .filter(|t| weak_matches(&t.weak, spec))
+                    {
+                        hit.clone()
+                    } else if let Some(hit) =
+                        next_tools.get(&key).filter(|t| weak_matches(&t.weak, spec))
+                    {
+                        hit.clone()
+                    } else {
+                        let decl = FunctionDeclaration::from_spec(spec);
+                        let bytes = serde_json::to_vec(&decl)
+                            .map_err(|e| EncodeBytesError::Build(BuildError::Serialize(e)))?;
+                        CachedTool {
+                            weak: Arc::downgrade(spec),
+                            bytes: Arc::from(bytes),
+                        }
+                    };
+                    if !next_tools.contains_key(&key)
+                        && next_bytes
+                            .saturating_add(next_tools_bytes)
+                            .saturating_add(entry.bytes.len())
+                            <= MAX_CACHE_BYTES
+                    {
+                        next_tools_bytes = next_tools_bytes.saturating_add(entry.bytes.len());
+                        next_tools.insert(key, entry.clone());
+                    }
+                    total_len = total_len.saturating_add(entry.bytes.len() + 1);
+                    decl_slices.push(entry.bytes);
+                }
+
+                let mut obj = Vec::with_capacity(total_len);
+                obj.extend_from_slice(b"{\"functionDeclarations\":[");
+                for (i, decl) in decl_slices.iter().enumerate() {
+                    if i > 0 {
+                        obj.push(b',');
+                    }
+                    obj.extend_from_slice(decl);
+                }
+                obj.extend_from_slice(b"]}");
+
+                if next_bytes
+                    .saturating_add(next_tools_bytes)
+                    .saturating_add(obj.len())
+                    <= MAX_CACHE_BYTES
+                {
+                    let shared: Arc<[u8]> = Arc::from(obj);
+                    next_toolset = Some(CachedToolset {
+                        weak: Arc::downgrade(&request.available_tools),
+                        bytes: Arc::clone(&shared),
+                    });
+                    fn_decls_bytes = Some(RawBytes::Shared(shared));
+                } else {
+                    fn_decls_bytes = Some(RawBytes::Owned(obj));
+                }
+            }
+        }
+
+        for server_tool in &config.server_tools {
+            server_tools.push(server_tool.to_json());
+        }
+
+        let mixed_tools = has_fn_tools && !config.server_tools.is_empty();
+        let mut tool_config = match &config.tool_choice {
+            Some(choice) => choice.to_json().as_object().cloned().unwrap_or_default(),
+            None => Map::new(),
+        };
+        if mixed_tools {
+            tool_config.insert("includeServerSideToolInvocations".into(), Value::Bool(true));
+        }
+        if !tool_config.is_empty() {
+            tool_config_out = Some(tool_config);
+        }
+    }
+
+    for msg in &mut contents {
+        msg.sort_tool_runs();
+    }
+
+    let safety_settings: Vec<Value> = config.safety_settings.iter().map(|s| s.to_json()).collect();
+    let generation_config = build_generation_config(config);
+
+    let tools_est = fn_decls_bytes.as_ref().map_or(0, |b| b.as_slice().len());
+    let initial_cap = content_bytes_est
+        .saturating_add(tools_est)
+        .saturating_add(contents.len().saturating_mul(32))
+        .saturating_add(512)
+        .min(max_request_bytes)
+        .min(16 * 1024 * 1024);
+
+    let mut writer = BoundedRequestWriter {
+        buf: Vec::with_capacity(initial_cap),
+        limit: max_request_bytes,
+        exceeded: false,
+    };
+
+    // Write fields in exact `GeminiWireRequest` struct order.
+    write_raw(&mut writer, b"{")?;
+    let mut first = true;
+
+    if let Some(cached) = cached_content {
+        write_entry(&mut writer, &mut first, "cachedContent", cached)?;
+    }
+    if active_cached_content.is_none() && !system_parts_raw.is_empty() {
+        write_key(&mut writer, &mut first, "systemInstruction")?;
+        write_raw(&mut writer, b"{\"parts\":[")?;
+        for (i, part) in system_parts_raw.iter().enumerate() {
+            if i > 0 {
+                write_raw(&mut writer, b",")?;
+            }
+            write_raw(&mut writer, part)?;
+        }
+        write_raw(&mut writer, b"]}")?;
+    }
+    if fn_decls_bytes.is_some() || !server_tools.is_empty() {
+        write_key(&mut writer, &mut first, "tools")?;
+        write_raw(&mut writer, b"[")?;
+        let mut first_tool = true;
+        if let Some(decls) = &fn_decls_bytes {
+            write_raw(&mut writer, decls.as_slice())?;
+            first_tool = false;
+        }
+        for tool in &server_tools {
+            if !first_tool {
+                write_raw(&mut writer, b",")?;
+            }
+            first_tool = false;
+            match serde_json::to_writer(&mut writer, tool) {
+                Ok(()) => {}
+                Err(_) if writer.exceeded => return Err(EncodeBytesError::TooLarge),
+                Err(err) => return Err(EncodeBytesError::Build(BuildError::Serialize(err))),
+            }
+        }
+        write_raw(&mut writer, b"]")?;
+    }
+    if let Some(tc) = &tool_config_out {
+        write_entry(&mut writer, &mut first, "toolConfig", tc)?;
+    }
+    write_key(&mut writer, &mut first, "contents")?;
+    write_raw(&mut writer, b"[")?;
+    for (msg_idx, msg) in contents.iter().enumerate() {
+        if msg_idx > 0 {
+            write_raw(&mut writer, b",")?;
+        }
+        write_raw(&mut writer, b"{\"role\":\"")?;
+        write_raw(&mut writer, msg.role.as_bytes())?;
+        write_raw(&mut writer, b"\",\"parts\":[")?;
+        for (p_idx, part) in msg.parts.iter().enumerate() {
+            if p_idx > 0 {
+                write_raw(&mut writer, b",")?;
+            }
+            write_raw(&mut writer, &part.bytes)?;
+        }
+        write_raw(&mut writer, b"]}")?;
+    }
+    write_raw(&mut writer, b"]")?;
+
+    if !safety_settings.is_empty() {
+        write_entry(&mut writer, &mut first, "safetySettings", &safety_settings)?;
+    }
+    if !generation_config.is_empty() {
+        write_entry(
+            &mut writer,
+            &mut first,
+            "generationConfig",
+            &generation_config,
+        )?;
+    }
+    write_raw(&mut writer, b"}")?;
+
+    // Commit generational cache state only after encoding succeeds.
+    if append_only {
+        for entry in tail_entries {
+            let key = entry.weak().as_ptr() as usize;
+            let len = entry.byte_len();
+            if !cache.items_by_ptr.contains_key(&key)
+                && cache.items_bytes.saturating_add(len) <= MAX_CACHE_BYTES
+            {
+                let idx = cache.items.len();
+                cache.items_bytes = cache.items_bytes.saturating_add(len);
+                cache.items.push(entry);
+                cache.items_by_ptr.insert(key, idx);
+            }
+        }
+    } else {
+        cache.items = rebuilt_items;
+        cache.items_by_ptr = rebuilt_by_ptr;
+        cache.items_bytes = rebuilt_bytes;
+    }
+
+    if !has_fn_tools {
+        cache.tools.clear();
+        cache.tools_bytes = 0;
+        cache.toolset = None;
+    } else if !toolset_hit {
+        cache.tools = next_tools;
+        cache.tools_bytes = next_tools_bytes;
+        cache.toolset = next_toolset;
+    } else {
+        let toolset_len = cache.toolset.as_ref().map_or(0, |t| t.bytes.len());
+        if cache
+            .items_bytes
+            .saturating_add(cache.tools_bytes)
+            .saturating_add(toolset_len)
+            > MAX_CACHE_BYTES
+        {
+            cache.tools.clear();
+            cache.tools_bytes = 0;
+            if cache.items_bytes.saturating_add(toolset_len) > MAX_CACHE_BYTES {
+                cache.toolset = None;
+            }
+        }
+    }
+
+    Ok(writer.buf)
 }
 
 /// Builds the Gemini `generateContent` / `streamGenerateContent` JSON request body (used by unit tests).
@@ -528,6 +1503,7 @@ fn json_number(n: f64) -> Value {
     serde_json::Number::from_f64(n).map_or(Value::Null, Value::Number)
 }
 
+#[cfg(test)]
 struct ContentPart<'a> {
     part: GeminiPart<'a>,
     /// Optional `(batch_id, call_index)` for `functionResponse` parts so
@@ -535,6 +1511,7 @@ struct ContentPart<'a> {
     tool_order: Option<(usize, usize)>,
 }
 
+#[cfg(test)]
 impl<'a> ContentPart<'a> {
     fn plain(part: GeminiPart<'a>) -> Self {
         Self {
@@ -551,11 +1528,13 @@ impl<'a> ContentPart<'a> {
     }
 }
 
+#[cfg(test)]
 struct ContentMessage<'a> {
     role: &'static str,
     parts: Vec<ContentPart<'a>>,
 }
 
+#[cfg(test)]
 impl<'a> ContentMessage<'a> {
     fn into_wire(mut self) -> ContentMessageWire<'a> {
         // Reorder contiguous runs of keyed `functionResponse` parts so parallel
@@ -579,6 +1558,7 @@ impl<'a> ContentMessage<'a> {
     }
 }
 
+#[cfg(test)]
 fn append_content<'a>(
     contents: &mut Vec<ContentMessage<'a>>,
     role: &'static str,
@@ -786,6 +1766,7 @@ fn build_model_parts<'a>(parts: &'a [Part]) -> Result<Vec<GeminiPart<'a>>, Build
     Ok(out)
 }
 
+#[cfg(test)]
 fn build_tool_response_parts<'a>(
     parts: &'a [Part],
     call_lookup: &HashMap<&'a str, CallOrigin<'a>>,
@@ -1355,5 +2336,127 @@ mod tests {
             encode_request_bytes(&cfg, &req, bytes.len().saturating_sub(1)),
             Err(EncodeBytesError::TooLarge)
         ));
+    }
+
+    #[test]
+    fn cached_encoding_matches_uncached_including_parallel_tool_reorder_and_limits() {
+        let tool_a = Arc::new(ToolSpec::new(
+            agentkit_tools_core::ToolName::new("alpha"),
+            "Alpha tool",
+            json!({"type": "object", "properties": {"x": {"type": "integer"}}}),
+        ));
+        let tool_b = Arc::new(ToolSpec::new(
+            agentkit_tools_core::ToolName::new("beta"),
+            "Beta tool",
+            json!({"type": "object", "properties": {"y": {"type": "string"}}}),
+        ));
+        let tools_one: Arc<[Arc<ToolSpec>]> = Arc::from([Arc::clone(&tool_a)]);
+        let tools_two: Arc<[Arc<ToolSpec>]> = Arc::from([Arc::clone(&tool_a), Arc::clone(&tool_b)]);
+
+        let cfg = GeminiConfig::new("k", "gemini-2.5-flash").unwrap();
+        let mut cache = WireFragmentCache::default();
+
+        let mut call_a = ToolCallPart::new("c1", "alpha", json!({"x": 1}));
+        call_a
+            .metadata
+            .insert("gemini.has_call_id".into(), Value::Bool(true));
+        let call_b = ToolCallPart::new("c2", "beta", json!({"y": "hi"}));
+
+        let mut tx: Vec<Arc<Item>> = vec![
+            Arc::new(Item::text(ItemKind::System, "Be helpful.")),
+            Arc::new(Item::text(ItemKind::User, "Run both tools.")),
+            Arc::new(Item::new(
+                ItemKind::Assistant,
+                vec![Part::ToolCall(call_a), Part::ToolCall(call_b)],
+            )),
+            // Tool results arrive in reverse order (c2 then c1) and must be
+            // reordered to match invocation order (c1 then c2).
+            Arc::new(Item::new(
+                ItemKind::Tool,
+                vec![Part::ToolResult(ToolResultPart::success(
+                    "c2",
+                    ToolOutput::text("beta-out"),
+                ))],
+            )),
+            Arc::new(Item::new(
+                ItemKind::Tool,
+                vec![Part::ToolResult(ToolResultPart::success(
+                    "c1",
+                    ToolOutput::text("alpha-out"),
+                ))],
+            )),
+        ];
+
+        let req1 = TurnRequest {
+            session_id: SessionId::new("s"),
+            turn_id: TurnId::new("t1"),
+            transcript: tx.clone(),
+            available_tools: Arc::clone(&tools_one),
+            cache: None,
+            metadata: MetadataMap::new(),
+        };
+        let bytes1 =
+            encode_request_bytes_cached(&cfg, &req1, cfg.limits.max_request_bytes, &mut cache)
+                .ok()
+                .unwrap();
+        let uncached1 = encode_request_bytes(&cfg, &req1, cfg.limits.max_request_bytes)
+            .ok()
+            .unwrap();
+        assert_eq!(bytes1, uncached1);
+        assert_eq!(cache.cached_item_count(), 5);
+
+        // Enforce max_request_bytes incrementally without corrupting cache.
+        assert!(matches!(
+            encode_request_bytes_cached(&cfg, &req1, bytes1.len().saturating_sub(1), &mut cache),
+            Err(EncodeBytesError::TooLarge)
+        ));
+        assert_eq!(cache.cached_item_count(), 5);
+
+        // Turn 2: append notification + user and expand tools.
+        tx.push(Arc::new(Item::text(ItemKind::Notification, "context note")));
+        tx.push(Arc::new(Item::text(ItemKind::User, "Next step")));
+        let req2 = TurnRequest {
+            session_id: SessionId::new("s"),
+            turn_id: TurnId::new("t2"),
+            transcript: tx.clone(),
+            available_tools: Arc::clone(&tools_two),
+            cache: None,
+            metadata: MetadataMap::new(),
+        };
+        assert_eq!(
+            encode_request_bytes_cached(&cfg, &req2, cfg.limits.max_request_bytes, &mut cache)
+                .ok()
+                .unwrap(),
+            encode_request_bytes(&cfg, &req2, cfg.limits.max_request_bytes)
+                .ok()
+                .unwrap()
+        );
+        assert_eq!(cache.cached_item_count(), 7);
+
+        // Turn 3: mutate assistant call_a's `gemini.has_call_id` to false ->
+        // downstream cached Tool item for c1 must notice the changed resolved
+        // origin and re-encode without `id`, and compaction drops removed items.
+        if let Part::ToolCall(call) = &mut Arc::make_mut(&mut tx[2]).parts[0] {
+            call.metadata
+                .insert("gemini.has_call_id".into(), Value::Bool(false));
+        }
+        tx.truncate(5);
+        let req3 = TurnRequest {
+            session_id: SessionId::new("s"),
+            turn_id: TurnId::new("t3"),
+            transcript: tx,
+            available_tools: Arc::clone(&tools_two),
+            cache: None,
+            metadata: MetadataMap::new(),
+        };
+        assert_eq!(
+            encode_request_bytes_cached(&cfg, &req3, cfg.limits.max_request_bytes, &mut cache)
+                .ok()
+                .unwrap(),
+            encode_request_bytes(&cfg, &req3, cfg.limits.max_request_bytes)
+                .ok()
+                .unwrap()
+        );
+        assert_eq!(cache.cached_item_count(), 5);
     }
 }

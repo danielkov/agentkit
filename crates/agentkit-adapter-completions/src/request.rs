@@ -1,5 +1,6 @@
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 
 use agentkit_core::{Item, ItemKind, Part, PartKind};
 use agentkit_loop::{PromptCacheBreakpoint, TurnRequest};
@@ -14,6 +15,60 @@ use crate::{
     CompletionsCacheControl, CompletionsExplicitPromptCache, CompletionsProvider,
     CompletionsStreamOptions,
 };
+
+const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone)]
+struct CachedItem {
+    weak: Weak<Item>,
+    /// Comma-joined JSON representations of the 0, 1, or N `ChatMessage`s
+    /// emitted by this `Item` without `cache_control` and without user-role
+    /// merging.
+    bytes: Arc<[u8]>,
+    emitted_messages: usize,
+    is_user_role: bool,
+    ends_with_tool_calls: bool,
+    parts: PartBlockMap,
+}
+
+#[derive(Clone)]
+struct CachedTool {
+    weak: Weak<ToolSpec>,
+    bytes: Arc<[u8]>,
+}
+
+#[derive(Clone)]
+struct CachedToolset {
+    weak: Weak<[Arc<ToolSpec>]>,
+    /// Complete JSON array bytes (`[...]`) for `available_tools` without
+    /// `cache_control`.
+    bytes: Arc<[u8]>,
+}
+
+/// Session-scoped bounded cache of pre-encoded UTF-8 JSON wire fragments keyed
+/// by live `Arc` identity (`Weak` + pointer equality).
+#[derive(Default)]
+pub(crate) struct WireFragmentCache {
+    /// Cached transcript items in previous turn's order for O(1)-per-item
+    /// append-only prefix matching without HashMap lookups or refcount churn.
+    items: Vec<CachedItem>,
+    items_by_ptr: HashMap<usize, usize>,
+    items_bytes: usize,
+    tools: HashMap<usize, CachedTool>,
+    tools_bytes: usize,
+    toolset: Option<CachedToolset>,
+}
+
+impl WireFragmentCache {
+    #[cfg(test)]
+    fn cached_item_count(&self) -> usize {
+        self.items_by_ptr.len()
+    }
+}
+
+fn weak_matches<T: ?Sized>(weak: &Weak<T>, arc: &Arc<T>) -> bool {
+    std::ptr::eq(weak.as_ptr(), Arc::as_ptr(arc)) && weak.strong_count() > 0
+}
 
 pub(crate) fn build_request_bytes<P: CompletionsProvider>(
     provider: &P,
@@ -111,6 +166,803 @@ pub(crate) fn build_request_bytes<P: CompletionsProvider>(
     let mut bytes = Vec::with_capacity(estimated);
     serde_json::to_writer(&mut bytes, &wire).map_err(CompletionsError::Serialize)?;
     Ok(bytes)
+}
+
+enum RawBytes {
+    Shared(Arc<[u8]>),
+    Owned(Vec<u8>),
+}
+
+impl RawBytes {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Shared(b) => b,
+            Self::Owned(b) => b,
+        }
+    }
+}
+
+enum MessageSegment {
+    SingleItem(usize),
+    MergedUserRun(Vec<usize>),
+}
+
+/// Encodes a [`TurnRequest`] to UTF-8 JSON bytes while reusing cached wire
+/// fragments for unchanged `Arc<Item>` transcript entries and `Arc<ToolSpec>`
+/// tool definitions across turns of the same session.
+///
+/// Output is byte-for-byte identical to [`build_request_bytes`].
+pub(crate) fn build_request_bytes_cached<P: CompletionsProvider>(
+    provider: &P,
+    request: &TurnRequest,
+    cache: &mut WireFragmentCache,
+) -> Result<Vec<u8>, CompletionsError> {
+    let cache_plan = provider
+        .prompt_cache_plan(request)
+        .map_err(|error| CompletionsError::Protocol(error.to_string()))?;
+
+    let mut config_fields =
+        match serde_json::to_value(provider.config()).map_err(CompletionsError::Serialize)? {
+            Value::Object(fields) => fields,
+            _ => Map::new(),
+        };
+
+    let streaming = provider.streaming();
+    let stream_options = if streaming
+        && !config_fields.contains_key("stream_options")
+        && !cache_plan.extra_fields.contains_key("stream_options")
+    {
+        provider.stream_options()
+    } else {
+        None
+    };
+
+    let has_tools = !request.available_tools.is_empty();
+    let mut extra_fields = cache_plan.extra_fields;
+
+    for key in extra_fields.keys() {
+        let collision = match key.as_str() {
+            "messages" | "stream" => true,
+            "tools" => has_tools,
+            "prompt_cache_key" => cache_plan.prompt_cache_key.is_some(),
+            "prompt_cache_retention" => cache_plan.prompt_cache_retention.is_some(),
+            _ => false,
+        };
+        if collision {
+            return Err(CompletionsError::Protocol(format!(
+                "prompt_cache_plan.extra_fields cannot override reserved field `{key}`"
+            )));
+        }
+    }
+
+    config_fields.remove("messages");
+    config_fields.remove("stream");
+    if has_tools {
+        config_fields.remove("tools");
+    }
+    config_fields.remove("user");
+    if cache_plan.prompt_cache_key.is_some() {
+        config_fields.remove("prompt_cache_key");
+    }
+    if cache_plan.prompt_cache_retention.is_some() {
+        config_fields.remove("prompt_cache_retention");
+    }
+    for key in extra_fields.keys() {
+        config_fields.remove(key);
+    }
+
+    // 1. Match unchanged append-only prefix directly in O(prefix_len) pointer
+    //    comparisons (zero HashMap lookups, zero Arc/Weak clones), then resolve
+    //    only the trailing / reordered items.
+    let mut prefix_len = 0usize;
+    let max_prefix = cache.items.len().min(request.transcript.len());
+    while prefix_len < max_prefix
+        && weak_matches(
+            &cache.items[prefix_len].weak,
+            &request.transcript[prefix_len],
+        )
+    {
+        prefix_len += 1;
+    }
+
+    let append_only = prefix_len == cache.items.len();
+    enum ResolvedItem {
+        Prefix(usize),
+        Tail(usize),
+    }
+
+    let mut tail_entries: Vec<CachedItem> =
+        Vec::with_capacity(request.transcript.len().saturating_sub(prefix_len));
+    let mut tail_by_ptr: HashMap<usize, usize> = HashMap::new();
+    let mut resolved_tail: Vec<ResolvedItem> =
+        Vec::with_capacity(request.transcript.len().saturating_sub(prefix_len));
+
+    for item in &request.transcript[prefix_len..] {
+        let key = Arc::as_ptr(item) as usize;
+        if let Some(&idx) = cache.items_by_ptr.get(&key)
+            && weak_matches(&cache.items[idx].weak, item)
+        {
+            resolved_tail.push(ResolvedItem::Prefix(idx));
+            continue;
+        }
+        if let Some(&t_idx) = tail_by_ptr.get(&key)
+            && weak_matches(&tail_entries[t_idx].weak, item)
+        {
+            resolved_tail.push(ResolvedItem::Tail(t_idx));
+            continue;
+        }
+        let (msgs, is_user_role, ends_with_tool_calls, parts) = build_single_item(item, true)?;
+        let encoded = encode_messages_fragment(&msgs)?;
+        let t_idx = tail_entries.len();
+        tail_entries.push(CachedItem {
+            weak: Arc::downgrade(item),
+            bytes: Arc::from(encoded),
+            emitted_messages: msgs.len(),
+            is_user_role,
+            ends_with_tool_calls,
+            parts,
+        });
+        tail_by_ptr.insert(key, t_idx);
+        resolved_tail.push(ResolvedItem::Tail(t_idx));
+    }
+
+    let get_item_entry = |tx_idx: usize| -> &CachedItem {
+        if tx_idx < prefix_len {
+            &cache.items[tx_idx]
+        } else {
+            match resolved_tail[tx_idx - prefix_len] {
+                ResolvedItem::Prefix(idx) => &cache.items[idx],
+                ResolvedItem::Tail(t_idx) => &tail_entries[t_idx],
+            }
+        }
+    };
+
+    // Estimate bytes that will live in the item cache after commit so tools
+    // respect the shared MAX_CACHE_BYTES budget.
+    let next_item_bytes_est: usize = if append_only {
+        cache
+            .items_bytes
+            .saturating_add(tail_entries.iter().map(|e| e.bytes.len()).sum::<usize>())
+            .min(MAX_CACHE_BYTES)
+    } else {
+        (0..request.transcript.len())
+            .map(|i| get_item_entry(i).bytes.len())
+            .sum::<usize>()
+            .min(MAX_CACHE_BYTES)
+    };
+
+    // 2. Group into segments (handling strict user-role alternation and
+    //    explicit prompt cache breakpoints when enabled).
+    let requires_alternation = provider.requires_alternating_roles();
+    let has_explicit = cache_plan.explicit.is_some();
+    let mut mark_last_tool = false;
+    let mut segments: Vec<MessageSegment> = Vec::new();
+    let mut segment_overrides: HashMap<usize, Vec<u8>> = HashMap::new();
+
+    if requires_alternation || has_explicit {
+        let mut segment_msg_start: Vec<usize> = Vec::with_capacity(request.transcript.len());
+        let mut item_map: Vec<ItemMapping> = if has_explicit {
+            Vec::with_capacity(request.transcript.len())
+        } else {
+            Vec::new()
+        };
+        let mut next_msg_idx = 0usize;
+        let mut last_merged_blocks = 0usize;
+
+        for (idx, item) in request.transcript.iter().enumerate() {
+            let entry = get_item_entry(idx);
+            if entry.emitted_messages == 0 {
+                if has_explicit {
+                    if item.kind == ItemKind::Tool {
+                        item_map.push(ItemMapping::ToolResults {
+                            results: Vec::new(),
+                        });
+                    } else {
+                        item_map.push(ItemMapping::Skipped);
+                    }
+                }
+                continue;
+            }
+
+            if requires_alternation && entry.is_user_role {
+                let can_merge = match segments.last() {
+                    Some(MessageSegment::SingleItem(prev_idx)) => {
+                        get_item_entry(*prev_idx).is_user_role
+                    }
+                    Some(MessageSegment::MergedUserRun(_)) => true,
+                    None => false,
+                };
+                if can_merge {
+                    let prev_msg_idx = *segment_msg_start.last().expect("segment exists");
+                    match segments.last_mut().expect("segment exists") {
+                        seg @ MessageSegment::SingleItem(_) => {
+                            let MessageSegment::SingleItem(prev_idx) = *seg else {
+                                unreachable!();
+                            };
+                            last_merged_blocks = get_item_entry(prev_idx).parts.block_count();
+                            *seg = MessageSegment::MergedUserRun(vec![prev_idx, idx]);
+                        }
+                        MessageSegment::MergedUserRun(run) => {
+                            run.push(idx);
+                        }
+                    }
+                    let block_offset = last_merged_blocks;
+                    last_merged_blocks =
+                        last_merged_blocks.saturating_add(entry.parts.block_count());
+                    if has_explicit {
+                        item_map.push(ItemMapping::Single {
+                            message_index: prev_msg_idx,
+                            block_offset,
+                            ends_with_tool_calls: false,
+                            parts: entry.parts.clone(),
+                        });
+                    }
+                    continue;
+                }
+            }
+
+            let msg_idx = next_msg_idx;
+            segment_msg_start.push(msg_idx);
+            segments.push(MessageSegment::SingleItem(idx));
+            next_msg_idx += entry.emitted_messages;
+
+            if has_explicit {
+                if item.kind == ItemKind::Tool {
+                    let results = (0..entry.emitted_messages)
+                        .map(|part_idx| (part_idx, msg_idx + part_idx))
+                        .collect();
+                    item_map.push(ItemMapping::ToolResults { results });
+                } else {
+                    item_map.push(ItemMapping::Single {
+                        message_index: msg_idx,
+                        block_offset: 0,
+                        ends_with_tool_calls: entry.ends_with_tool_calls,
+                        parts: entry.parts.clone(),
+                    });
+                }
+            }
+        }
+
+        if let Some(explicit) = &cache_plan.explicit {
+            let max = explicit.max_breakpoints;
+            if max == 0 {
+                if explicit.required && !explicit.breakpoints.is_empty() {
+                    return Err(CompletionsError::Protocol(
+                        "provider does not support explicit prompt cache breakpoints (max_breakpoints = 0)"
+                            .into(),
+                    ));
+                }
+            } else {
+                let selected = if explicit.breakpoints.len() > max {
+                    &explicit.breakpoints[explicit.breakpoints.len() - max..]
+                } else {
+                    &explicit.breakpoints[..]
+                };
+
+                let mut unsupported = Vec::new();
+                let mut targeted: HashMap<usize, Vec<(usize, usize, String)>> = HashMap::new();
+
+                for breakpoint in selected {
+                    match breakpoint {
+                        PromptCacheBreakpoint::ToolsEnd => {
+                            if has_tools {
+                                mark_last_tool = true;
+                            } else if !apply_cache_control_to_fallback_tools(
+                                &mut extra_fields,
+                                &mut config_fields,
+                                &explicit.cache_control,
+                            ) {
+                                unsupported.push(format!("{breakpoint:?}"));
+                            }
+                        }
+                        PromptCacheBreakpoint::TranscriptItemEnd { index } => {
+                            if let Some((msg_idx, block_idx)) =
+                                resolve_item_target(&item_map, *index)
+                            {
+                                let seg_idx = segment_msg_start
+                                    .partition_point(|&start| start <= msg_idx)
+                                    .saturating_sub(1);
+                                let local_msg = msg_idx - segment_msg_start[seg_idx];
+                                targeted.entry(seg_idx).or_default().push((
+                                    local_msg,
+                                    block_idx,
+                                    format!("{breakpoint:?}"),
+                                ));
+                            } else {
+                                unsupported.push(format!("{breakpoint:?}"));
+                            }
+                        }
+                        PromptCacheBreakpoint::TranscriptPartEnd {
+                            item_index,
+                            part_index,
+                        } => {
+                            if let Some((msg_idx, block_idx)) =
+                                resolve_part_target(&item_map, *item_index, *part_index)
+                            {
+                                let seg_idx = segment_msg_start
+                                    .partition_point(|&start| start <= msg_idx)
+                                    .saturating_sub(1);
+                                let local_msg = msg_idx - segment_msg_start[seg_idx];
+                                targeted.entry(seg_idx).or_default().push((
+                                    local_msg,
+                                    block_idx,
+                                    format!("{breakpoint:?}"),
+                                ));
+                            } else {
+                                unsupported.push(format!("{breakpoint:?}"));
+                            }
+                        }
+                    }
+                }
+
+                for (seg_idx, targets) in targeted {
+                    let mut seg_msgs =
+                        build_segment_messages(&segments[seg_idx], &request.transcript)?;
+                    for (local_msg, block_idx, bp_debug) in targets {
+                        if !apply_cache_control_to_message(
+                            &mut seg_msgs,
+                            local_msg,
+                            block_idx,
+                            &explicit.cache_control,
+                        ) {
+                            unsupported.push(bp_debug);
+                        }
+                    }
+                    segment_overrides.insert(seg_idx, encode_messages_fragment(&seg_msgs)?);
+                }
+
+                if !unsupported.is_empty() && explicit.required {
+                    return Err(CompletionsError::Protocol(format!(
+                        "provider could not apply required cache breakpoints: {}",
+                        unsupported.join(", ")
+                    )));
+                }
+            }
+        }
+
+        for (seg_idx, seg) in segments.iter().enumerate() {
+            if matches!(seg, MessageSegment::MergedUserRun(_))
+                && !segment_overrides.contains_key(&seg_idx)
+            {
+                let seg_msgs = build_segment_messages(seg, &request.transcript)?;
+                segment_overrides.insert(seg_idx, encode_messages_fragment(&seg_msgs)?);
+            }
+        }
+    }
+
+    // 3. Resolve or encode tools (O(1) whole-toolset hit when unchanged and
+    //    unmarked; per-tool hit fallback when tools changed or ToolsEnd marks
+    //    the final tool).
+    let mut toolset_hit = false;
+    let mut next_tools: HashMap<usize, CachedTool> = HashMap::new();
+    let mut next_tools_bytes = 0usize;
+    let mut next_toolset: Option<CachedToolset> = None;
+
+    let tools_bytes: Option<RawBytes> = if !has_tools {
+        None
+    } else if !mark_last_tool
+        && let Some(ts) = cache
+            .toolset
+            .as_ref()
+            .filter(|ts| weak_matches(&ts.weak, &request.available_tools))
+    {
+        toolset_hit = true;
+        Some(RawBytes::Shared(Arc::clone(&ts.bytes)))
+    } else {
+        let len = request.available_tools.len();
+        let last_cache_control = mark_last_tool
+            .then(|| {
+                cache_plan
+                    .explicit
+                    .as_ref()
+                    .map(|explicit| &explicit.cache_control)
+            })
+            .flatten();
+
+        let mut encoded_tools: Vec<RawBytes> = Vec::with_capacity(len);
+        let mut total_tools_len = 2usize; // `[` + `]`
+
+        for (idx, spec) in request.available_tools.iter().enumerate() {
+            let key = Arc::as_ptr(spec) as usize;
+            let cached_plain = cache
+                .tools
+                .get(&key)
+                .filter(|t| weak_matches(&t.weak, spec))
+                .cloned()
+                .or_else(|| {
+                    next_tools
+                        .get(&key)
+                        .filter(|t| weak_matches(&t.weak, spec))
+                        .cloned()
+                });
+
+            if idx + 1 == len
+                && let Some(cc) = last_cache_control
+            {
+                validate_tool_name(&spec.name.0)?;
+                let def = ToolDefinition {
+                    kind: "function",
+                    function: ToolFunction {
+                        name: spec.name.0.as_str(),
+                        description: spec.description.as_str(),
+                        parameters: &spec.input_schema,
+                    },
+                    cache_control: Some(cc),
+                };
+                let bytes = serde_json::to_vec(&def).map_err(CompletionsError::Serialize)?;
+                total_tools_len = total_tools_len.saturating_add(bytes.len() + 1);
+                encoded_tools.push(RawBytes::Owned(bytes));
+                // Retain any existing plain entry so removing ToolsEnd hits later.
+                if let Some(plain) = cached_plain
+                    && !next_tools.contains_key(&key)
+                    && next_item_bytes_est
+                        .saturating_add(next_tools_bytes)
+                        .saturating_add(plain.bytes.len())
+                        <= MAX_CACHE_BYTES
+                {
+                    next_tools_bytes = next_tools_bytes.saturating_add(plain.bytes.len());
+                    next_tools.insert(key, plain);
+                }
+                continue;
+            }
+
+            let entry = if let Some(hit) = cached_plain {
+                hit
+            } else {
+                validate_tool_name(&spec.name.0)?;
+                let def = ToolDefinition {
+                    kind: "function",
+                    function: ToolFunction {
+                        name: spec.name.0.as_str(),
+                        description: spec.description.as_str(),
+                        parameters: &spec.input_schema,
+                    },
+                    cache_control: None,
+                };
+                let bytes = serde_json::to_vec(&def).map_err(CompletionsError::Serialize)?;
+                CachedTool {
+                    weak: Arc::downgrade(spec),
+                    bytes: Arc::from(bytes),
+                }
+            };
+            if !next_tools.contains_key(&key)
+                && next_item_bytes_est
+                    .saturating_add(next_tools_bytes)
+                    .saturating_add(entry.bytes.len())
+                    <= MAX_CACHE_BYTES
+            {
+                next_tools_bytes = next_tools_bytes.saturating_add(entry.bytes.len());
+                next_tools.insert(key, entry.clone());
+            }
+            total_tools_len = total_tools_len.saturating_add(entry.bytes.len() + 1);
+            encoded_tools.push(RawBytes::Shared(entry.bytes));
+        }
+
+        let mut array = Vec::with_capacity(total_tools_len);
+        array.push(b'[');
+        for (i, tool) in encoded_tools.iter().enumerate() {
+            if i > 0 {
+                array.push(b',');
+            }
+            array.extend_from_slice(tool.as_slice());
+        }
+        array.push(b']');
+
+        if !mark_last_tool
+            && next_item_bytes_est
+                .saturating_add(next_tools_bytes)
+                .saturating_add(array.len())
+                <= MAX_CACHE_BYTES
+        {
+            let shared: Arc<[u8]> = Arc::from(array);
+            next_toolset = Some(CachedToolset {
+                weak: Arc::downgrade(&request.available_tools),
+                bytes: Arc::clone(&shared),
+            });
+            Some(RawBytes::Shared(shared))
+        } else {
+            Some(RawBytes::Owned(array))
+        }
+    };
+
+    // 4. Assemble the complete JSON object directly into a pre-sized Vec<u8>
+    //    preserving the exact key order of `CompletionsWireBody::serialize`.
+    let msg_bytes_estimate: usize = if requires_alternation || has_explicit {
+        segments
+            .iter()
+            .enumerate()
+            .map(|(seg_idx, seg)| {
+                if let Some(ov) = segment_overrides.get(&seg_idx) {
+                    ov.len() + 1
+                } else if let MessageSegment::SingleItem(idx) = seg {
+                    get_item_entry(*idx).bytes.len() + 1
+                } else {
+                    0
+                }
+            })
+            .sum()
+    } else {
+        (0..request.transcript.len())
+            .map(|idx| get_item_entry(idx).bytes.len() + 1)
+            .sum()
+    };
+    let tool_bytes_estimate = tools_bytes.as_ref().map_or(0, |b| b.as_slice().len());
+    let mut out = Vec::with_capacity(
+        msg_bytes_estimate
+            .saturating_add(tool_bytes_estimate)
+            .saturating_add(512)
+            .min(16 * 1024 * 1024),
+    );
+    out.push(b'{');
+    let mut first = true;
+
+    for (key, value) in &config_fields {
+        write_json_entry(&mut out, &mut first, key, value)?;
+    }
+
+    write_json_key_prefix(&mut out, &mut first, "messages");
+    out.push(b'[');
+    let mut first_msg = true;
+    if requires_alternation || has_explicit {
+        for (seg_idx, seg) in segments.iter().enumerate() {
+            let slice: &[u8] = if let Some(ov) = segment_overrides.get(&seg_idx) {
+                ov.as_slice()
+            } else if let MessageSegment::SingleItem(idx) = seg {
+                &get_item_entry(*idx).bytes
+            } else {
+                &[]
+            };
+            if !slice.is_empty() {
+                if !first_msg {
+                    out.push(b',');
+                }
+                first_msg = false;
+                out.extend_from_slice(slice);
+            }
+        }
+    } else {
+        for idx in 0..request.transcript.len() {
+            let slice = &get_item_entry(idx).bytes;
+            if !slice.is_empty() {
+                if !first_msg {
+                    out.push(b',');
+                }
+                first_msg = false;
+                out.extend_from_slice(slice);
+            }
+        }
+    }
+    out.push(b']');
+
+    write_json_key_prefix(&mut out, &mut first, "stream");
+    out.extend_from_slice(if streaming { b"true" } else { b"false" });
+
+    if let Some(options) = &stream_options {
+        write_json_entry(&mut out, &mut first, "stream_options", options)?;
+    }
+    if let Some(tools_raw) = &tools_bytes {
+        write_json_key_prefix(&mut out, &mut first, "tools");
+        out.extend_from_slice(tools_raw.as_slice());
+    }
+    if !extra_fields.contains_key("user") {
+        write_json_entry(&mut out, &mut first, "user", request.session_id.as_str())?;
+    }
+    if let Some(key) = cache_plan.prompt_cache_key.as_deref() {
+        write_json_entry(&mut out, &mut first, "prompt_cache_key", key)?;
+    }
+    if let Some(retention) = cache_plan.prompt_cache_retention.as_deref() {
+        write_json_entry(&mut out, &mut first, "prompt_cache_retention", retention)?;
+    }
+    for (key, value) in &extra_fields {
+        write_json_entry(&mut out, &mut first, key, value)?;
+    }
+    out.push(b'}');
+
+    // Commit generational cache state only after encoding succeeds.
+    if append_only {
+        for entry in tail_entries {
+            let key = entry.weak.as_ptr() as usize;
+            if !cache.items_by_ptr.contains_key(&key)
+                && cache.items_bytes.saturating_add(entry.bytes.len()) <= MAX_CACHE_BYTES
+            {
+                let idx = cache.items.len();
+                cache.items_bytes = cache.items_bytes.saturating_add(entry.bytes.len());
+                cache.items.push(entry);
+                cache.items_by_ptr.insert(key, idx);
+            }
+        }
+    } else {
+        let mut next_items = Vec::with_capacity(request.transcript.len());
+        let mut next_by_ptr = HashMap::with_capacity(request.transcript.len());
+        let mut next_bytes = 0usize;
+        for (tx_idx, item) in request.transcript.iter().enumerate() {
+            let key = Arc::as_ptr(item) as usize;
+            if next_by_ptr.contains_key(&key) {
+                continue;
+            }
+            let entry = get_item_entry(tx_idx);
+            if next_bytes.saturating_add(entry.bytes.len()) <= MAX_CACHE_BYTES {
+                let idx = next_items.len();
+                next_bytes = next_bytes.saturating_add(entry.bytes.len());
+                next_items.push(entry.clone());
+                next_by_ptr.insert(key, idx);
+            }
+        }
+        cache.items = next_items;
+        cache.items_by_ptr = next_by_ptr;
+        cache.items_bytes = next_bytes;
+    }
+
+    if !has_tools {
+        cache.tools.clear();
+        cache.tools_bytes = 0;
+        cache.toolset = None;
+    } else if !toolset_hit {
+        cache.tools = next_tools;
+        cache.tools_bytes = next_tools_bytes;
+        cache.toolset = next_toolset;
+    } else {
+        let toolset_len = cache.toolset.as_ref().map_or(0, |t| t.bytes.len());
+        if cache
+            .items_bytes
+            .saturating_add(cache.tools_bytes)
+            .saturating_add(toolset_len)
+            > MAX_CACHE_BYTES
+        {
+            cache.tools.clear();
+            cache.tools_bytes = 0;
+            if cache.items_bytes.saturating_add(toolset_len) > MAX_CACHE_BYTES {
+                cache.toolset = None;
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+fn write_json_key_prefix(out: &mut Vec<u8>, first: &mut bool, key: &str) {
+    if !*first {
+        out.push(b',');
+    }
+    *first = false;
+    serde_json::to_writer(&mut *out, key).expect("serializing &str to Vec<u8> cannot fail");
+    out.push(b':');
+}
+
+fn write_json_entry<V: Serialize + ?Sized>(
+    out: &mut Vec<u8>,
+    first: &mut bool,
+    key: &str,
+    value: &V,
+) -> Result<(), CompletionsError> {
+    write_json_key_prefix(out, first, key);
+    serde_json::to_writer(out, value).map_err(CompletionsError::Serialize)
+}
+
+fn encode_messages_fragment(messages: &[ChatMessage<'_>]) -> Result<Vec<u8>, CompletionsError> {
+    if messages.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut buf = Vec::new();
+    for (i, msg) in messages.iter().enumerate() {
+        if i > 0 {
+            buf.push(b',');
+        }
+        serde_json::to_writer(&mut buf, msg).map_err(CompletionsError::Serialize)?;
+    }
+    Ok(buf)
+}
+
+fn build_single_item<'a>(
+    item: &'a Item,
+    track_parts: bool,
+) -> Result<(Vec<ChatMessage<'a>>, bool, bool, PartBlockMap), CompletionsError> {
+    match item.kind {
+        ItemKind::Tool => {
+            let mut msgs = Vec::with_capacity(item.parts.len());
+            for part in &item.parts {
+                let Part::ToolResult(result) = part else {
+                    return Err(CompletionsError::UnsupportedPart {
+                        role: item.kind,
+                        part_kind: part_kind(part),
+                    });
+                };
+                msgs.push(ChatMessage::Tool {
+                    tool_call_id: result.call_id.as_str(),
+                    content: TextOrParts::Text(tool_output_to_cow(&result.output)),
+                });
+            }
+            Ok((msgs, false, false, PartBlockMap::Empty))
+        }
+        ItemKind::System | ItemKind::Context => {
+            let (content, last_emitted_part) = stringify_parts(&item.parts, item.kind)?;
+            Ok((
+                vec![ChatMessage::System {
+                    content: TextOrParts::Text(content),
+                }],
+                false,
+                false,
+                PartBlockMap::Single { last_emitted_part },
+            ))
+        }
+        ItemKind::Developer => {
+            let (content, last_emitted_part) = stringify_parts(&item.parts, item.kind)?;
+            Ok((
+                vec![ChatMessage::Developer {
+                    content: TextOrParts::Text(content),
+                }],
+                false,
+                false,
+                PartBlockMap::Single { last_emitted_part },
+            ))
+        }
+        ItemKind::User => {
+            let (content, parts) = build_user_content(&item.parts, track_parts)?;
+            Ok((vec![ChatMessage::User { content }], true, false, parts))
+        }
+        ItemKind::Notification => {
+            let (content, last_emitted_part) = stringify_parts(&item.parts, item.kind)?;
+            Ok((
+                vec![ChatMessage::User {
+                    content: UserContent::Text(Cow::Owned(wrap_notification(&content))),
+                }],
+                true,
+                false,
+                PartBlockMap::Single { last_emitted_part },
+            ))
+        }
+        ItemKind::Assistant => {
+            if let Some((message, parts)) = build_assistant_message(item, track_parts)? {
+                let ends_with_tool_calls = matches!(
+                    &message,
+                    ChatMessage::Assistant { tool_calls, .. } if !tool_calls.is_empty()
+                );
+                Ok((vec![message], false, ends_with_tool_calls, parts))
+            } else {
+                Ok((Vec::new(), false, false, PartBlockMap::Empty))
+            }
+        }
+    }
+}
+
+fn build_segment_messages<'a>(
+    segment: &MessageSegment,
+    transcript: &'a [Arc<Item>],
+) -> Result<Vec<ChatMessage<'a>>, CompletionsError> {
+    match segment {
+        MessageSegment::SingleItem(idx) => {
+            let (msgs, _, _, _) = build_single_item(&transcript[*idx], false)?;
+            Ok(msgs)
+        }
+        MessageSegment::MergedUserRun(indices) => {
+            let mut msgs = Vec::with_capacity(indices.len());
+            for &idx in indices {
+                let (item_msgs, _, _, _) = build_single_item(&transcript[idx], false)?;
+                msgs.extend(item_msgs);
+            }
+            let mut empty_map = Vec::new();
+            merge_consecutive_user_messages(&mut msgs, &mut empty_map);
+            Ok(msgs)
+        }
+    }
+}
+
+fn apply_cache_control_to_fallback_tools(
+    extra_fields: &mut Map<String, Value>,
+    config_fields: &mut Map<String, Value>,
+    cache_control: &CompletionsCacheControl,
+) -> bool {
+    let wire_tools = extra_fields
+        .get_mut("tools")
+        .or_else(|| config_fields.get_mut("tools"));
+    if let Some(Value::Array(raw_tools)) = wire_tools
+        && let Some(Value::Object(last_tool)) = raw_tools.last_mut()
+        && let Ok(value) = serde_json::to_value(cache_control)
+    {
+        last_tool.insert("cache_control".into(), value);
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1849,5 +2701,185 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn cached_encoding_matches_uncached_across_growing_alternating_and_explicit_cache_turns() {
+        #[derive(Clone)]
+        struct FullProvider {
+            alternating: bool,
+            explicit_breakpoints: Vec<PromptCacheBreakpoint>,
+        }
+
+        impl CompletionsProvider for FullProvider {
+            type Config = serde_json::Value;
+
+            fn provider_name(&self) -> &str {
+                "full"
+            }
+
+            fn endpoint_url(&self) -> &str {
+                "https://example.invalid/v1/chat/completions"
+            }
+
+            fn config(&self) -> &Self::Config {
+                static CFG: OnceLock<Value> = OnceLock::new();
+                CFG.get_or_init(|| json!({ "model": "test-model", "temperature": 0.25 }))
+            }
+
+            fn requires_alternating_roles(&self) -> bool {
+                self.alternating
+            }
+
+            fn stream_options(&self) -> Option<CompletionsStreamOptions> {
+                Some(CompletionsStreamOptions::include_usage())
+            }
+
+            fn prompt_cache_plan(
+                &self,
+                _request: &TurnRequest,
+            ) -> Result<crate::CompletionsPromptCachePlan, LoopError> {
+                let mut plan = crate::CompletionsPromptCachePlan {
+                    prompt_cache_key: Some("sess-key".into()),
+                    prompt_cache_retention: Some("24h".into()),
+                    explicit: None,
+                    extra_fields: serde_json::Map::new(),
+                };
+                if !self.explicit_breakpoints.is_empty() {
+                    plan.explicit = Some(CompletionsExplicitPromptCache {
+                        breakpoints: self.explicit_breakpoints.clone(),
+                        cache_control: CompletionsCacheControl::ephemeral_with_ttl("1h"),
+                        required: true,
+                        max_breakpoints: 4,
+                    });
+                }
+                Ok(plan)
+            }
+        }
+
+        let tool_a = Arc::new(ToolSpec::new(
+            ToolName::new("read_file"),
+            "Read a file",
+            json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        ));
+        let tool_b = Arc::new(ToolSpec::new(
+            ToolName::new("write_file"),
+            "Write a file",
+            json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        ));
+        let tools_one: Arc<[Arc<ToolSpec>]> = Arc::from([Arc::clone(&tool_a)]);
+        let tools_two: Arc<[Arc<ToolSpec>]> = Arc::from([Arc::clone(&tool_a), Arc::clone(&tool_b)]);
+
+        let mut transcript: Vec<Arc<Item>> = vec![
+            Arc::new(Item::text(ItemKind::System, "Be concise.")),
+            Arc::new(Item::text(ItemKind::User, "Hello")),
+        ];
+
+        for alternating in [false, true] {
+            let mut cache = WireFragmentCache::default();
+            let mut tx = transcript.clone();
+
+            // Turn 1: cold cache + 1 tool
+            let p1 = FullProvider {
+                alternating,
+                explicit_breakpoints: vec![
+                    PromptCacheBreakpoint::ToolsEnd,
+                    PromptCacheBreakpoint::TranscriptItemEnd { index: 1 },
+                ],
+            };
+            let req1 = TurnRequest {
+                session_id: SessionId::new("s"),
+                turn_id: TurnId::new("t1"),
+                transcript: tx.clone(),
+                available_tools: Arc::clone(&tools_one),
+                cache: None,
+                metadata: MetadataMap::new(),
+            };
+            assert_eq!(
+                build_request_bytes_cached(&p1, &req1, &mut cache).unwrap(),
+                build_request_bytes(&p1, &req1).unwrap(),
+                "turn 1 mismatch (alternating={alternating})"
+            );
+            assert_eq!(cache.cached_item_count(), 2);
+
+            // Turn 2: append assistant (with empty assistant elision + adjacent user/notification
+            // to stress strict alternation) and slide breakpoint forward
+            tx.push(Arc::new(Item::new(
+                ItemKind::Assistant,
+                vec![
+                    Part::Text(CoreTextPart::new("Calling tool")),
+                    Part::ToolCall(ToolCallPart::new(
+                        "call-1",
+                        "read_file",
+                        json!({"path": "lib.rs"}),
+                    )),
+                ],
+            )));
+            tx.push(Arc::new(Item::new(
+                ItemKind::Tool,
+                vec![Part::ToolResult(ToolResultPart::success(
+                    "call-1",
+                    ToolOutput::text("fn main() {}"),
+                ))],
+            )));
+            tx.push(Arc::new(Item::text(ItemKind::Notification, "file changed")));
+            // Empty assistant between Notification and User merges under alternating=true.
+            tx.push(Arc::new(Item::new(
+                ItemKind::Assistant,
+                vec![Part::Reasoning(ReasoningPart {
+                    summary: None,
+                    data: None,
+                    redacted: true,
+                    metadata: MetadataMap::new(),
+                })],
+            )));
+            tx.push(Arc::new(Item::text(ItemKind::User, "Now summarize")));
+
+            let p2 = FullProvider {
+                alternating,
+                explicit_breakpoints: vec![
+                    PromptCacheBreakpoint::ToolsEnd,
+                    PromptCacheBreakpoint::TranscriptItemEnd { index: 3 },
+                    PromptCacheBreakpoint::TranscriptItemEnd { index: 6 },
+                ],
+            };
+            let req2 = TurnRequest {
+                session_id: SessionId::new("s"),
+                turn_id: TurnId::new("t2"),
+                transcript: tx.clone(),
+                available_tools: Arc::clone(&tools_two),
+                cache: None,
+                metadata: MetadataMap::new(),
+            };
+            assert_eq!(
+                build_request_bytes_cached(&p2, &req2, &mut cache).unwrap(),
+                build_request_bytes(&p2, &req2).unwrap(),
+                "turn 2 mismatch (alternating={alternating})"
+            );
+            assert_eq!(cache.cached_item_count(), 7);
+
+            // Turn 3: mutate item via Arc::make_mut and compact transcript -> old entries pruned
+            Arc::make_mut(&mut tx[1]).parts = vec![Part::Text(CoreTextPart::new("Edited hello"))];
+            tx.truncate(3);
+            let p3 = FullProvider {
+                alternating,
+                explicit_breakpoints: Vec::new(),
+            };
+            let req3 = TurnRequest {
+                session_id: SessionId::new("s"),
+                turn_id: TurnId::new("t3"),
+                transcript: tx.clone(),
+                available_tools: Arc::clone(&tools_two),
+                cache: None,
+                metadata: MetadataMap::new(),
+            };
+            assert_eq!(
+                build_request_bytes_cached(&p3, &req3, &mut cache).unwrap(),
+                build_request_bytes(&p3, &req3).unwrap(),
+                "turn 3 mismatch (alternating={alternating})"
+            );
+            assert_eq!(cache.cached_item_count(), 3);
+        }
+        transcript.clear();
     }
 }

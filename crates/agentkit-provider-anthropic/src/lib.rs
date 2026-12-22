@@ -123,6 +123,7 @@ pub struct AnthropicSession {
     authentication: Option<Authentication>,
     resilience: Option<ResilienceConfig>,
     allow_supersession: bool,
+    wire_cache: request::WireFragmentCache,
 }
 
 /// A turn in progress against the Messages API.
@@ -522,6 +523,7 @@ impl ModelAdapter for AnthropicAdapter {
             authentication: Some(self.config.authentication.clone()),
             resilience: self.config.resilience.clone(),
             allow_supersession: config.consumer_capabilities.response_attempt_supersession,
+            wire_cache: request::WireFragmentCache::default(),
         })
     }
 
@@ -541,9 +543,10 @@ impl ModelSession for AnthropicSession {
         let config = self.config.clone();
 
         let request_future = async {
-            let body = request::encode_request_bytes(&config, &turn_request)
-                .map(Bytes::from)
-                .map_err(|e| LoopError::Provider(e.to_string()))?;
+            let body =
+                request::encode_request_bytes_cached(&config, &turn_request, &mut self.wire_cache)
+                    .map(Bytes::from)
+                    .map_err(|e| LoopError::Provider(e.to_string()))?;
             let deadline = self
                 .resilience
                 .as_ref()
