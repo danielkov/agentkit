@@ -3921,7 +3921,7 @@ impl ResponsesState {
                     if streamed.is_some() {
                         push_event(
                             &mut self.events,
-                            ModelTurnEvent::Delta(Delta::CommitPart { part: part.clone() }),
+                            ModelTurnEvent::Delta(Delta::commit_part(part.clone())),
                         )?;
                     }
                     parts.push(part);
@@ -4045,9 +4045,9 @@ impl ResponsesState {
                 )?;
                 push_event(
                     &mut self.events,
-                    ModelTurnEvent::Delta(Delta::CommitPart {
-                        part: Part::Text(TextPart::new(placeholder)),
-                    }),
+                    ModelTurnEvent::Delta(Delta::commit_part(Part::Text(TextPart::new(
+                        placeholder,
+                    )))),
                 )?;
                 self.output.insert(
                     output_index,
@@ -4098,9 +4098,9 @@ impl ResponsesState {
                     if streamed.is_some() {
                         push_event(
                             &mut self.events,
-                            ModelTurnEvent::Delta(Delta::CommitPart {
-                                part: Part::Reasoning(ReasoningPart::summary(text)),
-                            }),
+                            ModelTurnEvent::Delta(Delta::commit_part(Part::Reasoning(
+                                ReasoningPart::summary(text),
+                            ))),
                         )?;
                     }
                     summary_texts.push(text);
@@ -4209,7 +4209,7 @@ impl ResponsesState {
                 let part = Part::Text(TextPart::new(accumulator.text));
                 push_event(
                     &mut self.events,
-                    ModelTurnEvent::Delta(Delta::CommitPart { part: part.clone() }),
+                    ModelTurnEvent::Delta(Delta::commit_part(part.clone())),
                 )?;
                 self.output
                     .insert(item.output_index, provider_item(item_id, vec![part]));
@@ -4230,9 +4230,7 @@ impl ResponsesState {
         {
             push_event(
                 &mut self.events,
-                ModelTurnEvent::Delta(Delta::CommitPart {
-                    part: Part::ToolCall(call.clone()),
-                }),
+                ModelTurnEvent::Delta(Delta::commit_part(Part::ToolCall(call.clone()))),
             )?;
             push_event(&mut self.events, ModelTurnEvent::ToolCall(call))?;
         }
@@ -4246,9 +4244,12 @@ impl ResponsesState {
         set_provider_finish_reasons(&mut metadata, self.provider_finish_reason.iter().cloned());
         push_event(
             &mut self.events,
-            ModelTurnEvent::Finished(ModelTurnResult {
+            ModelTurnEvent::finished(ModelTurnResult {
                 finish_reason: self.finish_reason.clone().expect("terminal reason"),
-                output_items: std::mem::take(&mut self.output).into_values().collect(),
+                output_items: std::mem::take(&mut self.output)
+                    .into_values()
+                    .map(Arc::new)
+                    .collect(),
                 usage: self.usage.clone(),
                 metadata,
                 model: self.response_model.clone(),
@@ -4916,8 +4917,8 @@ mod tests {
         TurnRequest {
             session_id: SessionId::new("session"),
             turn_id: TurnId::new("turn"),
-            transcript: vec![Item::text(ItemKind::User, "hello")],
-            available_tools: Vec::new(),
+            transcript: vec![Arc::new(Item::text(ItemKind::User, "hello"))],
+            available_tools: Arc::from([]),
             cache: None,
             metadata: MetadataMap::new(),
         }
@@ -4991,7 +4992,7 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
     #[test]
     fn public_and_private_profiles_encode_distinct_fields() {
         let mut request = request();
-        request.transcript[0] = Item::text(ItemKind::System, "rules");
+        request.transcript[0] = Arc::new(Item::text(ItemKind::System, "rules"));
 
         let public = OpenAIResponsesConfig::new("secret", "gpt-test")
             .with_max_output_tokens(99)
@@ -5015,7 +5016,7 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
     #[test]
     fn context_content_is_unchanged_and_honors_role_downgrade_policy() {
         let mut request = request();
-        request.transcript[0] = Item::text(ItemKind::Context, "project facts");
+        request.transcript[0] = Arc::new(Item::text(ItemKind::Context, "project facts"));
 
         let public = OpenAIResponsesConfig::new("secret", "gpt-test")
             .encode_request(&request)
@@ -5119,8 +5120,8 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
         );
         assert!(events.iter().any(|event| matches!(
             event,
-            ModelTurnEvent::Delta(Delta::CommitPart { part: Part::ToolCall(call) })
-                if call.name == "lookup"
+            ModelTurnEvent::Delta(Delta::CommitPart { part })
+                if matches!(part.as_ref(), Part::ToolCall(call) if call.name == "lookup")
         )));
         assert!(events.iter().any(|event| matches!(
             event,
@@ -5352,7 +5353,7 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
             let reasoning = malformed
                 .transcript
                 .iter_mut()
-                .flat_map(|item| &mut item.parts)
+                .flat_map(|item| &mut Arc::make_mut(item).parts)
                 .find_map(|part| match part {
                     Part::Reasoning(reasoning) => Some(reasoning),
                     _ => None,
@@ -5435,10 +5436,10 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
     #[test]
     fn role_validation_and_media_encoding_are_strict() {
         let mut invalid = request();
-        invalid.transcript = vec![Item::new(
+        invalid.transcript = vec![Arc::new(Item::new(
             ItemKind::User,
             vec![Part::Reasoning(ReasoningPart::summary("do not expose"))],
-        )];
+        ))];
         assert!(
             OpenAIResponsesConfig::new("secret", "gpt-test")
                 .encode_request(&invalid)
@@ -5446,14 +5447,14 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
         );
 
         let mut request = request();
-        request.transcript = vec![Item::new(
+        request.transcript = vec![Arc::new(Item::new(
             ItemKind::User,
             vec![Part::media(
                 Modality::Image,
                 "image/png",
                 DataRef::InlineBytes(vec![1, 2, 3]),
             )],
-        )];
+        ))];
         let encoded = OpenAIResponsesConfig::new("secret", "gpt-test")
             .encode_request(&request)
             .unwrap();
@@ -5517,10 +5518,12 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
         for _ in 0..2 {
             request
                 .transcript
-                .push(Item::text(ItemKind::Assistant, "tool round"));
+                .push(Arc::new(Item::text(ItemKind::Assistant, "tool round")));
             session.begin_turn(request.clone(), None).await.unwrap();
         }
-        request.transcript.push(Item::text(ItemKind::User, "next"));
+        request
+            .transcript
+            .push(Arc::new(Item::text(ItemKind::User, "next")));
         request.turn_id = TurnId::new("next-turn");
         session.begin_turn(request, None).await.unwrap();
         let requests = client.requests.lock().unwrap();
@@ -5570,29 +5573,29 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
             .unwrap();
         let mut first = request();
         first.transcript = vec![
-            Item::text(ItemKind::User, "old"),
-            Item::text(ItemKind::Assistant, "old answer"),
-            Item::text(ItemKind::User, "current"),
+            Arc::new(Item::text(ItemKind::User, "old")),
+            Arc::new(Item::text(ItemKind::Assistant, "old answer")),
+            Arc::new(Item::text(ItemKind::User, "current")),
         ];
         session.begin_turn(first.clone(), None).await.unwrap();
         // Compaction drops a prefix during a tool round: the user message moves.
         let mut compacted = first.clone();
         compacted.transcript = vec![
-            Item::text(ItemKind::User, "current"),
-            Item::text(ItemKind::Assistant, "tool round"),
+            Arc::new(Item::text(ItemKind::User, "current")),
+            Arc::new(Item::text(ItemKind::Assistant, "tool round")),
         ];
         session.begin_turn(compacted, None).await.unwrap();
         // A rolling window puts the next turn's user message at the old index.
         let mut next = first.clone();
         next.turn_id = TurnId::new("next-turn");
         next.transcript = vec![
-            Item::text(ItemKind::User, "current"),
-            Item::text(ItemKind::Assistant, "answer"),
-            Item::text(ItemKind::User, "next"),
+            Arc::new(Item::text(ItemKind::User, "current")),
+            Arc::new(Item::text(ItemKind::Assistant, "answer")),
+            Arc::new(Item::text(ItemKind::User, "next")),
         ];
         session.begin_turn(next.clone(), None).await.unwrap();
         next.transcript
-            .push(Item::text(ItemKind::Assistant, "tool round"));
+            .push(Arc::new(Item::text(ItemKind::Assistant, "tool round")));
         session.begin_turn(next, None).await.unwrap();
         let requests = client.requests.lock().unwrap();
         assert!(!requests[0].headers.contains_key(X_CODEX_TURN_STATE));
@@ -5690,7 +5693,7 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
         session.begin_turn(request.clone(), None).await.unwrap();
         request
             .transcript
-            .push(Item::text(ItemKind::Assistant, "tool round"));
+            .push(Arc::new(Item::text(ItemKind::Assistant, "tool round")));
         session.begin_turn(request, None).await.unwrap();
         let requests = client.requests.lock().unwrap();
         assert!(!requests[1].headers.contains_key(X_CODEX_TURN_STATE));
@@ -5907,10 +5910,10 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
     #[test]
     fn notifications_are_wrapped_once_and_invalid_tools_and_audio_are_rejected() {
         let mut notification = request();
-        notification.transcript = vec![Item::new(
+        notification.transcript = vec![Arc::new(Item::new(
             ItemKind::Notification,
             vec![Part::text("notice"), Part::structured(json!({"code": 7}))],
-        )];
+        ))];
         let encoded = OpenAIResponsesConfig::new("secret", "gpt-test")
             .encode_request(&notification)
             .unwrap();
@@ -5922,14 +5925,14 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
         );
 
         let mut invalid_tool = request();
-        invalid_tool.transcript = vec![Item::new(
+        invalid_tool.transcript = vec![Arc::new(Item::new(
             ItemKind::Assistant,
             vec![Part::ToolCall(ToolCallPart::new(
                 "call",
                 "not a valid tool",
                 json!({}),
             ))],
-        )];
+        ))];
         assert!(
             OpenAIResponsesConfig::new("secret", "gpt-test")
                 .encode_request(&invalid_tool)
@@ -5937,14 +5940,14 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
         );
 
         let mut audio = request();
-        audio.transcript = vec![Item::new(
+        audio.transcript = vec![Arc::new(Item::new(
             ItemKind::User,
             vec![Part::media(
                 Modality::Audio,
                 "audio/wav",
                 DataRef::InlineBytes(vec![1, 2, 3]),
             )],
-        )];
+        ))];
         assert!(
             OpenAIResponsesConfig::new("secret", "gpt-test")
                 .encode_request(&audio)
@@ -5977,7 +5980,7 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
             })
             .unwrap();
         assert_eq!(
-            result.output_items[0].id.as_ref().unwrap().0,
+            result.output_items[0].id.as_ref().unwrap().as_str(),
             "refusal-item"
         );
         assert!(matches!(
@@ -6148,14 +6151,14 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
         let config =
             OpenAIResponsesConfig::chatgpt_private("gpt-test", Authentication::bearer("secret"));
         let mut audio = request();
-        audio.transcript = vec![Item::new(
+        audio.transcript = vec![Arc::new(Item::new(
             ItemKind::User,
             vec![Part::media(
                 Modality::Audio,
                 "audio/wav",
                 DataRef::InlineBytes(vec![1, 2, 3]),
             )],
-        )];
+        ))];
         let encoded = config.encode_request(&audio).unwrap();
         assert_eq!(encoded["input"][0]["content"][0]["type"], "input_audio");
         assert_eq!(
@@ -6164,7 +6167,7 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
         );
 
         let mut tool = request();
-        tool.transcript = vec![Item::new(
+        tool.transcript = vec![Arc::new(Item::new(
             ItemKind::Tool,
             vec![Part::ToolResult(agentkit_core::ToolResultPart::success(
                 "call-1",
@@ -6177,7 +6180,7 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
                     ),
                 ]),
             ))],
-        )];
+        ))];
         let encoded = config.encode_request(&tool).unwrap();
         let output = encoded["input"][0]["output"].as_array().unwrap();
         assert_eq!(output[0]["type"], "input_text");
@@ -6194,21 +6197,21 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
             DataRef::Uri("data:image/jpeg;base64,AQID".into()),
         ] {
             let mut invalid = request();
-            invalid.transcript = vec![Item::new(
+            invalid.transcript = vec![Arc::new(Item::new(
                 ItemKind::User,
                 vec![Part::media(Modality::Image, "image/png", data)],
-            )];
+            ))];
             assert!(config.encode_request(&invalid).is_err());
         }
         let mut valid = request();
-        valid.transcript = vec![Item::new(
+        valid.transcript = vec![Arc::new(Item::new(
             ItemKind::User,
             vec![Part::media(
                 Modality::Image,
                 "image/png",
                 DataRef::Uri("https://example.com/image.png".into()),
             )],
-        )];
+        ))];
         assert!(config.encode_request(&valid).is_ok());
     }
 
@@ -6249,13 +6252,11 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
                     part_id: append,
                     chunk,
                 },
-                Delta::CommitPart {
-                    part: Part::Text(committed),
-                },
-            ] if begin.0 == "generated-image-0"
+                Delta::CommitPart { part },
+            ] if begin.as_str() == "generated-image-0"
                 && append == begin
                 && chunk == "[Image #1]"
-                && committed.text == "[Image #1]"
+                && matches!(part.as_ref(), Part::Text(committed) if committed.text == "[Image #1]")
         ));
         let result = events
             .iter()
@@ -6365,7 +6366,7 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
         let mut too_many = request();
         too_many
             .transcript
-            .push(Item::text(ItemKind::User, "again"));
+            .push(Arc::new(Item::text(ItemKind::User, "again")));
         let item_bounded =
             OpenAIResponsesConfig::new("secret", "gpt-test").with_limits(OpenAIResponsesLimits {
                 max_items: 1,

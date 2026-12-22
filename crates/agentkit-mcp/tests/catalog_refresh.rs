@@ -293,7 +293,11 @@ async fn cancelled_replacement_has_already_installed_new_catalog_and_handle() {
         manager.connected_server(&id).unwrap().snapshot().tools[0].name,
         "tool9"
     );
-    let names: Vec<_> = source.specs().into_iter().map(|spec| spec.name.0).collect();
+    let names: Vec<_> = source
+        .specs()
+        .iter()
+        .map(|spec| spec.name.0.clone())
+        .collect();
     assert_eq!(names, ["mcp_replace-cancel_tool9"]);
     state.resource_release.notify_one();
     pending.await.unwrap();

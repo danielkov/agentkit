@@ -162,7 +162,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 /// tool calls (esp. the compose Lua script) and tool results (esp. the
 /// structured summary) inline — those are the artifacts a compose demo
 /// actually exists to surface.
-fn render_transcript(transcript: &[Item], cursor: &mut usize) {
+fn render_transcript(transcript: &[std::sync::Arc<Item>], cursor: &mut usize) {
     for item in &transcript[*cursor..] {
         for part in &item.parts {
             match part {
@@ -172,7 +172,7 @@ fn render_transcript(transcript: &[Item], cursor: &mut usize) {
                     println!("\nassistant> {}", text.text.trim_end());
                 }
                 Part::ToolCall(call) => {
-                    println!("\n[tool call] {} (id={})", call.name, call.id.0.as_str());
+                    println!("\n[tool call] {} (id={})", call.name, call.id.as_str());
                     if call.name == agentkit_tool_compose::COMPOSE_TOOL_NAME {
                         if let Some(script) = call.input.get("script").and_then(|v| v.as_str()) {
                             println!("--- lua script ---");
@@ -192,7 +192,7 @@ fn render_transcript(transcript: &[Item], cursor: &mut usize) {
                     } else {
                         "tool result"
                     };
-                    println!("\n[{label}] call_id={}", result.call_id.0.as_str());
+                    println!("\n[{label}] call_id={}", result.call_id.as_str());
                     match &result.output {
                         ToolOutput::Text(text) => println!("{}", text.trim_end()),
                         ToolOutput::Structured(value) => {

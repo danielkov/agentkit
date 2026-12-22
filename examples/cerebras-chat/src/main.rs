@@ -1126,7 +1126,7 @@ impl LoopObserver for StreamPrinter {
                 }
                 state.write(chunk.as_bytes());
             }
-            AgentEvent::ContentDelta(Delta::CommitPart { part }) => match part {
+            AgentEvent::ContentDelta(Delta::CommitPart { part }) => match part.as_ref() {
                 Part::Text(_) | Part::Reasoning(_) if self.streaming => {}
                 Part::Text(t) => {
                     state.ensure_assistant_prefix();

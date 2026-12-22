@@ -246,7 +246,7 @@ fn build_wire_request<'a>(
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
                         call_lookup.insert(
-                            call.id.0.as_str(),
+                            call.id.as_str(),
                             CallOrigin {
                                 name: call.name.as_str(),
                                 has_provider_id,
@@ -306,7 +306,7 @@ fn build_wire_request<'a>(
             .collect();
         let mut uncovered = Vec::new();
         let mut schema_mismatches = Vec::new();
-        for spec in &request.available_tools {
+        for spec in request.available_tools.iter() {
             let name = spec.name.0.as_str();
             match config.cached_tools.get(name) {
                 None => uncovered.push(name),
@@ -358,7 +358,7 @@ fn build_wire_request<'a>(
             let declarations = request
                 .available_tools
                 .iter()
-                .map(FunctionDeclaration::from_spec)
+                .map(|spec| FunctionDeclaration::from_spec(spec))
                 .collect();
             tools.push(GeminiToolEntry::Declarations {
                 function_declarations: declarations,
@@ -741,7 +741,7 @@ fn build_model_parts<'a>(parts: &'a [Part]) -> Result<Vec<GeminiPart<'a>>, Build
                     function_call: FunctionCallBody {
                         name: call.name.as_str(),
                         args: CallArgs(&call.input),
-                        id: has_id.then_some(call.id.0.as_str()),
+                        id: has_id.then_some(call.id.as_str()),
                     },
                     thought_signature: signature,
                 });
@@ -798,7 +798,7 @@ fn build_tool_response_parts<'a>(
                 part_kind: part_kind(part),
             });
         };
-        let (name, has_id, order) = match call_lookup.get(result.call_id.0.as_str()) {
+        let (name, has_id, order) = match call_lookup.get(result.call_id.as_str()) {
             Some(origin) => (
                 origin.name,
                 origin.has_provider_id,
@@ -810,7 +810,9 @@ fn build_tool_response_parts<'a>(
                     .get("gemini.tool_name")
                     .or_else(|| result.metadata.get("tool_name"))
                     .and_then(Value::as_str)
-                    .ok_or_else(|| BuildError::MissingToolName(result.call_id.0.clone()))?;
+                    .ok_or_else(|| {
+                        BuildError::MissingToolName(result.call_id.as_str().to_owned())
+                    })?;
                 (name, false, None)
             }
         };
@@ -823,7 +825,7 @@ fn build_tool_response_parts<'a>(
                 function_response: FunctionResponseBody {
                     name,
                     response: response_payload,
-                    id: has_id.then_some(result.call_id.0.as_str()),
+                    id: has_id.then_some(result.call_id.as_str()),
                     parts: multimodal_parts,
                 },
             },
@@ -973,8 +975,8 @@ mod tests {
         TurnRequest {
             session_id: SessionId::new("s1"),
             turn_id: TurnId::new("t1"),
-            transcript,
-            available_tools: tools,
+            transcript: transcript.into_iter().map(std::sync::Arc::new).collect(),
+            available_tools: tools.into_iter().map(std::sync::Arc::new).collect(),
             cache: None,
             metadata: MetadataMap::new(),
         }

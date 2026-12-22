@@ -125,7 +125,7 @@ async fn loop_retries_post_tool_eof_with_exact_committed_history() {
     };
     assert_eq!(result.finish_reason, FinishReason::Completed);
     assert_eq!(tool.call_count(), 1);
-    assert_eq!(tool.invocations()[0].call_id.0, "committed");
+    assert_eq!(tool.invocations()[0].call_id.as_str(), "committed");
 
     let turns = turns.lock().unwrap();
     assert_eq!(turns.len(), 3);

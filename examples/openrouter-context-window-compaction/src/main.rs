@@ -293,12 +293,12 @@ where
                         println!("{label}> (empty)");
                         continue;
                     }
-                    for part in item.parts {
+                    for part in &item.parts {
                         match part {
                             Part::Text(text) => println!("{label}> {}", text.text),
                             Part::Reasoning(r) => println!(
                                 "{label}> [reasoning] {}",
-                                r.summary.unwrap_or_else(|| "<no summary>".into())
+                                r.summary.as_deref().unwrap_or("<no summary>")
                             ),
                             Part::ToolCall(c) => {
                                 println!("{label}> [tool call] {} {}", c.name, c.input)

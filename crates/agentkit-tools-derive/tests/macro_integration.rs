@@ -181,7 +181,7 @@ async fn tool_attribute_impl_form_uses_struct_state() {
         ToolOutput::Text(text) => assert_eq!(text, "15"),
         other => panic!("unexpected output: {other:?}"),
     }
-    assert_eq!(result.result.call_id.0, "c");
+    assert_eq!(result.result.call_id.as_str(), "c");
 }
 
 #[derive(JsonSchema, Deserialize)]

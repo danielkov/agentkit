@@ -440,7 +440,7 @@ fn turn_request() -> TurnRequest {
         session_id: "session".into(),
         turn_id: "turn".into(),
         transcript: vec![],
-        available_tools: vec![],
+        available_tools: std::sync::Arc::from([]),
         cache: None,
         metadata: MetadataMap::new(),
     }

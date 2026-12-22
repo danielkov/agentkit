@@ -563,9 +563,9 @@ struct MutableSource {
 }
 
 impl ToolSource for MutableSource {
-    fn specs(&self) -> Vec<ToolSpec> {
+    fn specs(&self) -> Arc<[Arc<ToolSpec>]> {
         self.specs_calls.fetch_add(1, Ordering::SeqCst);
-        vec![self.spec.lock().expect("spec lock").clone()]
+        Arc::from([Arc::new(self.spec.lock().expect("spec lock").clone())])
     }
 
     fn get(&self, _name: &ToolName) -> Option<Arc<dyn Tool>> {

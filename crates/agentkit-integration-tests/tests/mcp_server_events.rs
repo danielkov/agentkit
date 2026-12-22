@@ -43,14 +43,14 @@ async fn server_progress_notification_reaches_subscriber_during_agent_run() {
                     tools: Vec::new(),
                     events: vec![
                         ModelTurnEvent::ToolCall(multiply.clone()),
-                        ModelTurnEvent::Finished(ModelTurnResult {
+                        ModelTurnEvent::finished(ModelTurnResult {
                             model: None,
                             response_id: None,
                             finish_reason: FinishReason::ToolCall,
-                            output_items: vec![Item::new(
+                            output_items: vec![Arc::new(Item::new(
                                 ItemKind::Assistant,
                                 vec![Part::ToolCall(multiply)],
-                            )],
+                            ))],
                             usage: None,
                             metadata: MetadataMap::new(),
                         }),
@@ -59,14 +59,14 @@ async fn server_progress_notification_reaches_subscriber_during_agent_run() {
                 TurnRecord {
                     input: Vec::new(),
                     tools: Vec::new(),
-                    events: vec![ModelTurnEvent::Finished(ModelTurnResult {
+                    events: vec![ModelTurnEvent::finished(ModelTurnResult {
                         model: None,
                         response_id: None,
                         finish_reason: FinishReason::Completed,
-                        output_items: vec![Item::new(
+                        output_items: vec![Arc::new(Item::new(
                             ItemKind::Assistant,
                             vec![Part::Text(TextPart::new("the answer is 42"))],
-                        )],
+                        ))],
                         usage: None,
                         metadata: MetadataMap::new(),
                     })],

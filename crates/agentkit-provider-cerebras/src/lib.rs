@@ -1671,7 +1671,7 @@ mod tests {
             session_id: agentkit_core::SessionId::new("session"),
             turn_id: agentkit_core::TurnId::new("turn"),
             transcript: vec![],
-            available_tools: vec![],
+            available_tools: Arc::from([]),
             cache: None,
             metadata: agentkit_core::MetadataMap::new(),
         }

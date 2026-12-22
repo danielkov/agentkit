@@ -240,8 +240,8 @@ pub trait ModelTurn: Send {
 pub struct TurnRequest {
     pub session_id: SessionId,
     pub turn_id: TurnId,
-    pub transcript: Vec<Item>,
-    pub available_tools: Vec<ToolSpec>,
+    pub transcript: Vec<Arc<Item>>,
+    pub available_tools: Arc<[Arc<ToolSpec>]>,
     pub metadata: MetadataMap,
     pub cache: Option<PromptCacheRequest>,
 }
@@ -255,7 +255,7 @@ pub enum ModelTurnEvent {
     ToolCall(ToolCallPart),
     Usage(Usage),
     ResponseAttemptSuperseded,
-    Finished(ModelTurnResult),
+    Finished(Box<ModelTurnResult>),
 }
 ```
 
@@ -400,9 +400,9 @@ impl ModelSession for AcmeSession {
             other => FinishReason::Other(other.into()),
         };
 
-        events.push_back(ModelTurnEvent::Finished(ModelTurnResult {
+        events.push_back(ModelTurnEvent::finished(ModelTurnResult {
             finish_reason,
-            output_items: vec![output_item],
+            output_items: vec![Arc::new(output_item)],
             usage: None,
             metadata: MetadataMap::new(),
             // Optional response identity for the loop's `chat` telemetry

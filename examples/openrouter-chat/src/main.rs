@@ -104,7 +104,7 @@ where
                     if item.kind != ItemKind::Assistant {
                         continue;
                     }
-                    render_assistant_item(item.parts);
+                    render_assistant_item(&item.parts);
                 }
             }
             LoopStep::Interrupt(LoopInterrupt::AfterToolResult(_)) => continue,
@@ -120,16 +120,16 @@ where
     Ok(request)
 }
 
-fn render_assistant_item(parts: Vec<Part>) {
+fn render_assistant_item(parts: &[Part]) {
     let mut reasoning_sections = Vec::new();
     let mut output_sections = Vec::new();
     let mut side_channels = Vec::new();
 
     for part in parts {
         match part {
-            Part::Text(text) => output_sections.push(text.text),
+            Part::Text(text) => output_sections.push(text.text.as_str()),
             Part::Reasoning(reasoning) => {
-                if let Some(summary) = reasoning.summary {
+                if let Some(summary) = reasoning.summary.as_deref() {
                     reasoning_sections.push(summary);
                 }
             }
@@ -137,7 +137,7 @@ fn render_assistant_item(parts: Vec<Part>) {
                 side_channels.push(format!("[tool call] {} {}", call.name, call.input));
             }
             other => {
-                side_channels.push(format!("[part {}]", part_kind_name(&other)));
+                side_channels.push(format!("[part {}]", part_kind_name(other)));
             }
         }
     }

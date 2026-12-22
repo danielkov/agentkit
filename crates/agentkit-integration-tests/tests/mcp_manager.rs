@@ -561,8 +561,8 @@ async fn refresh_changed_catalogs_reacts_to_list_changed_notification() {
 fn assert_tool_names(source: &impl ToolSource, expected: &[&str]) {
     let mut actual = source
         .specs()
-        .into_iter()
-        .map(|spec| spec.name.0)
+        .iter()
+        .map(|spec| spec.name.0.clone())
         .collect::<Vec<_>>();
     actual.sort();
     assert_eq!(actual, expected);

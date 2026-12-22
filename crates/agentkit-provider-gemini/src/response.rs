@@ -156,7 +156,7 @@ pub(crate) fn build_turn_from_response(body: &str) -> Result<VecDeque<ModelTurnE
     }
 
     if parts.is_empty() {
-        events.push_back(ModelTurnEvent::Finished(ModelTurnResult {
+        events.push_back(ModelTurnEvent::finished(ModelTurnResult {
             finish_reason,
             output_items: Vec::new(),
             usage,
@@ -168,12 +168,10 @@ pub(crate) fn build_turn_from_response(body: &str) -> Result<VecDeque<ModelTurnE
     }
 
     for part in &parts {
-        events.push_back(ModelTurnEvent::Delta(Delta::CommitPart {
-            part: part.clone(),
-        }));
+        events.push_back(ModelTurnEvent::Delta(Delta::commit_part(part.clone())));
     }
 
-    let item = Item {
+    let item = std::sync::Arc::new(Item {
         id: response_id.clone().map(Into::into),
         kind: ItemKind::Assistant,
         parts,
@@ -181,9 +179,9 @@ pub(crate) fn build_turn_from_response(body: &str) -> Result<VecDeque<ModelTurnE
         usage: None,
         finish_reason: None,
         created_at: None,
-    };
+    });
 
-    events.push_back(ModelTurnEvent::Finished(ModelTurnResult {
+    events.push_back(ModelTurnEvent::finished(ModelTurnResult {
         finish_reason,
         output_items: vec![item],
         usage,

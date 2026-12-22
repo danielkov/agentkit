@@ -50,12 +50,37 @@ macro_rules! id_newtype {
         #[derive(
             Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
         )]
-        pub struct $name(pub String);
+        pub struct $name(pub Arc<str>);
 
         impl $name {
-            /// Creates a new identifier from any value that can be converted into a [`String`].
-            pub fn new(value: impl Into<String>) -> Self {
+            /// Creates a new identifier from any value that can be converted into an [`Arc<str>`].
+            pub fn new(value: impl Into<Arc<str>>) -> Self {
                 Self(value.into())
+            }
+
+            /// Borrows the identifier as a string slice.
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl std::ops::Deref for $name {
+            type Target = str;
+
+            fn deref(&self) -> &Self::Target {
+                &self.0
+            }
+        }
+
+        impl AsRef<str> for $name {
+            fn as_ref(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl std::borrow::Borrow<str> for $name {
+            fn borrow(&self) -> &str {
+                &self.0
             }
         }
 
@@ -73,6 +98,12 @@ macro_rules! id_newtype {
 
         impl From<String> for $name {
             fn from(value: String) -> Self {
+                Self::new(value)
+            }
+        }
+
+        impl From<Arc<str>> for $name {
+            fn from(value: Arc<str>) -> Self {
                 Self(value)
             }
         }
@@ -1271,8 +1302,17 @@ pub enum Delta {
     /// Finalises a part, providing the fully assembled [`Part`].
     CommitPart {
         /// The completed part.
-        part: Part,
+        part: Box<Part>,
     },
+}
+
+impl Delta {
+    /// Builds a [`Delta::CommitPart`] event wrapping `part`.
+    pub fn commit_part(part: Part) -> Self {
+        Self::CommitPart {
+            part: Box::new(part),
+        }
+    }
 }
 
 /// Token and cost usage reported by a model provider for a single turn.

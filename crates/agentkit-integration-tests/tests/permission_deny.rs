@@ -121,18 +121,18 @@ async fn permission_deny_short_circuits_and_emits_synthetic_error() {
                         "denied",
                         json!({}),
                     )),
-                    ModelTurnEvent::Finished(ModelTurnResult {
+                    ModelTurnEvent::finished(ModelTurnResult {
                         model: None,
                         response_id: None,
                         finish_reason: FinishReason::ToolCall,
-                        output_items: vec![Item::new(
+                        output_items: vec![std::sync::Arc::new(Item::new(
                             ItemKind::Assistant,
                             vec![Part::ToolCall(ToolCallPart::new(
                                 ToolCallId::new("call-deny"),
                                 "denied",
                                 json!({}),
                             ))],
-                        )],
+                        ))],
                         usage: None,
                         metadata: MetadataMap::new(),
                     }),
@@ -141,14 +141,14 @@ async fn permission_deny_short_circuits_and_emits_synthetic_error() {
             TurnRecord {
                 input: Vec::new(),
                 tools: Vec::new(),
-                events: vec![ModelTurnEvent::Finished(ModelTurnResult {
+                events: vec![ModelTurnEvent::finished(ModelTurnResult {
                     model: None,
                     response_id: None,
                     finish_reason: FinishReason::Completed,
-                    output_items: vec![Item::new(
+                    output_items: vec![std::sync::Arc::new(Item::new(
                         ItemKind::Assistant,
                         vec![Part::Text(TextPart::new("got blocked, moving on"))],
-                    )],
+                    ))],
                     usage: None,
                     metadata: MetadataMap::new(),
                 })],

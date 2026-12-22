@@ -39,9 +39,9 @@ use futures_lite::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use agentkit_core::{MetadataMap, SessionId, ToolOutput, ToolResultPart};
 use agentkit_tools_core::{
     FileSystemPermissionRequest, PermissionCode, PermissionDenial, PermissionRequest, Tool,
-    ToolAnnotations, ToolContext, ToolError, ToolName, ToolOutputArtifact, ToolOutputArtifactId,
-    ToolOutputArtifactSlice, ToolOutputArtifactStore, ToolOutputLimit, ToolOutputTruncationContext,
-    ToolRegistry, ToolRequest, ToolResources, ToolResult, ToolSpec,
+    ToolAnnotations, ToolContext, ToolError, ToolName, ToolOutputArtifactId,
+    ToolOutputArtifactMeta, ToolOutputArtifactSlice, ToolOutputArtifactStore, ToolOutputLimit,
+    ToolOutputTruncationContext, ToolRegistry, ToolRequest, ToolResources, ToolResult, ToolSpec,
 };
 use async_trait::async_trait;
 use futures_lite::StreamExt;
@@ -95,7 +95,7 @@ impl ToolOutputArtifactStore for FileToolOutputArtifactStore {
         ctx: &ToolOutputTruncationContext,
         body: String,
         original_bytes: usize,
-    ) -> Result<ToolOutputArtifact, ToolError> {
+    ) -> Result<ToolOutputArtifactMeta, ToolError> {
         async_fs::create_dir_all(&self.root)
             .await
             .map_err(|error| {
@@ -107,8 +107,8 @@ impl ToolOutputArtifactStore for FileToolOutputArtifactStore {
         let n = self.next_id.fetch_add(1, Ordering::Relaxed);
         let id = ToolOutputArtifactId(format!(
             "{}-{}-{n}",
-            sanitize_artifact_id_component(ctx.session_id.0.as_str()),
-            sanitize_artifact_id_component(ctx.call_id.0.as_str())
+            sanitize_artifact_id_component(ctx.session_id.as_str()),
+            sanitize_artifact_id_component(ctx.call_id.as_str())
         ));
         async_fs::write(self.artifact_path(&id)?, body.as_bytes())
             .await
@@ -117,14 +117,13 @@ impl ToolOutputArtifactStore for FileToolOutputArtifactStore {
                     "failed to write tool result artifact {id}: {error}"
                 ))
             })?;
-        Ok(ToolOutputArtifact {
+        Ok(ToolOutputArtifactMeta {
             id,
             tool_name: ctx.tool_name.clone(),
             call_id: ctx.call_id.clone(),
             session_id: ctx.session_id.clone(),
             turn_id: ctx.turn_id.clone(),
             original_bytes,
-            body,
         })
     }
 
@@ -1768,7 +1767,7 @@ mod tests {
     #[test]
     fn registry_exposes_expected_tools() {
         let specs = registry().specs();
-        let names: Vec<_> = specs.into_iter().map(|spec| spec.name.0).collect();
+        let names: Vec<_> = specs.iter().map(|spec| spec.name.0.clone()).collect();
         assert!(names.contains(&"fs_read_file".into()));
         assert!(names.contains(&"fs_write_file".into()));
         assert!(names.contains(&"fs_replace_in_file".into()));

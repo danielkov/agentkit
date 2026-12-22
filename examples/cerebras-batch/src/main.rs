@@ -298,8 +298,8 @@ fn load_prompts(path: &str) -> Result<Vec<PromptEntry>, BoxErr> {
         let turn_request = TurnRequest {
             session_id: SessionId::new(format!("batch-session-{custom_id}")),
             turn_id: TurnId::new(format!("batch-turn-{custom_id}")),
-            transcript,
-            available_tools: Vec::new(),
+            transcript: transcript.into_iter().map(std::sync::Arc::new).collect(),
+            available_tools: std::sync::Arc::from([]),
             cache: None,
             metadata: MetadataMap::new(),
         };

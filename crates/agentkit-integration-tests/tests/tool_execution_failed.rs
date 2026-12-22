@@ -33,18 +33,18 @@ async fn tool_execution_failure_lands_as_synthetic_error_result() {
                         "boom",
                         json!({}),
                     )),
-                    ModelTurnEvent::Finished(ModelTurnResult {
+                    ModelTurnEvent::finished(ModelTurnResult {
                         model: None,
                         response_id: None,
                         finish_reason: FinishReason::ToolCall,
-                        output_items: vec![Item::new(
+                        output_items: vec![std::sync::Arc::new(Item::new(
                             ItemKind::Assistant,
                             vec![Part::ToolCall(agentkit_core::ToolCallPart::new(
                                 agentkit_core::ToolCallId::new("call-fail"),
                                 "boom",
                                 json!({}),
                             ))],
-                        )],
+                        ))],
                         usage: None,
                         metadata: MetadataMap::new(),
                     }),
@@ -54,14 +54,14 @@ async fn tool_execution_failure_lands_as_synthetic_error_result() {
             TurnRecord {
                 input: Vec::new(),
                 tools: Vec::new(),
-                events: vec![ModelTurnEvent::Finished(ModelTurnResult {
+                events: vec![ModelTurnEvent::finished(ModelTurnResult {
                     model: None,
                     response_id: None,
                     finish_reason: FinishReason::Completed,
-                    output_items: vec![Item::new(
+                    output_items: vec![std::sync::Arc::new(Item::new(
                         ItemKind::Assistant,
                         vec![Part::Text(TextPart::new("tool blew up, sorry"))],
-                    )],
+                    ))],
                     usage: None,
                     metadata: MetadataMap::new(),
                 })],

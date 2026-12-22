@@ -52,7 +52,7 @@ pub enum CompactionReason {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CompactionRequest {
     /// The transcript to compact.
-    pub transcript: Vec<Item>,
+    pub transcript: Vec<Arc<Item>>,
     /// Why compaction was triggered.
     pub reason: CompactionReason,
     /// Arbitrary key-value metadata forwarded through the pipeline.
@@ -61,7 +61,7 @@ pub struct CompactionRequest {
 
 impl CompactionRequest {
     /// Build a compaction request with empty metadata.
-    pub fn new(transcript: Vec<Item>, reason: CompactionReason) -> Self {
+    pub fn new(transcript: Vec<Arc<Item>>, reason: CompactionReason) -> Self {
         Self {
             transcript,
             reason,
@@ -82,7 +82,7 @@ impl CompactionRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CompactionResult {
     /// The compacted transcript.
-    pub transcript: Vec<Item>,
+    pub transcript: Vec<Arc<Item>>,
     /// How many items were removed or replaced during compaction.
     pub replaced_items: usize,
     /// Metadata produced by the strategy (e.g. summarisation statistics).
@@ -91,7 +91,7 @@ pub struct CompactionResult {
 
 impl CompactionResult {
     /// Builds a compaction result with empty metadata.
-    pub fn new(transcript: Vec<Item>, replaced_items: usize) -> Self {
+    pub fn new(transcript: Vec<Arc<Item>>, replaced_items: usize) -> Self {
         Self {
             transcript,
             replaced_items,
@@ -111,7 +111,7 @@ impl CompactionResult {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SummaryRequest {
     /// The transcript items to summarise.
-    pub items: Vec<Item>,
+    pub items: Vec<Arc<Item>>,
     /// Why compaction was triggered.
     pub reason: CompactionReason,
     /// Arbitrary key-value metadata forwarded from the pipeline.
@@ -120,7 +120,7 @@ pub struct SummaryRequest {
 
 impl SummaryRequest {
     /// Build a summary request with empty metadata.
-    pub fn new(items: Vec<Item>, reason: CompactionReason) -> Self {
+    pub fn new(items: Vec<Arc<Item>>, reason: CompactionReason) -> Self {
         Self {
             items,
             reason,
@@ -139,14 +139,14 @@ impl SummaryRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SummaryResult {
     /// The summary items that replace the originals in the transcript.
-    pub items: Vec<Item>,
+    pub items: Vec<Arc<Item>>,
     /// Metadata produced during summarisation (e.g. token counts).
     pub metadata: MetadataMap,
 }
 
 impl SummaryResult {
     /// Builds a summary result with empty metadata.
-    pub fn new(items: Vec<Item>) -> Self {
+    pub fn new(items: Vec<Arc<Item>>) -> Self {
         Self {
             items,
             metadata: MetadataMap::new(),
@@ -202,18 +202,21 @@ pub trait CompactionBackend: Send + Sync {
 pub trait Compactor: Send + Sync {
     /// Decide whether to compact based on the current transcript and
     /// mutation point. Returning `None` is a no-op.
-    fn should_compact(&self, transcript: &[Item], point: MutationPoint)
-    -> Option<CompactionReason>;
+    fn should_compact(
+        &self,
+        transcript: &[Arc<Item>],
+        point: MutationPoint,
+    ) -> Option<CompactionReason>;
 
     /// Produce the replacement transcript. Called only after
     /// [`should_compact`](Self::should_compact) returns `Some`.
     /// Implementations should respect `cancellation`.
     async fn compact(
         &self,
-        transcript: &[Item],
+        transcript: &[Arc<Item>],
         reason: CompactionReason,
         cancellation: Option<TurnCancellation>,
-    ) -> Result<Vec<Item>, CompactionError>;
+    ) -> Result<Vec<Arc<Item>>, CompactionError>;
 }
 
 /// Runtime context passed to each [`CompactionStrategy`] during execution.
@@ -472,11 +475,15 @@ impl CompactionStrategy for DropReasoningStrategy {
         let drop_empty_items = self.drop_empty_items;
 
         request.transcript.retain_mut(|item| {
-            let original_len = item.parts.len();
-            item.parts
-                .retain(|part| !matches!(part, Part::Reasoning(_)));
-            let changed = item.parts.len() != original_len;
-            if changed {
+            let has_reasoning = item
+                .parts
+                .iter()
+                .any(|part| matches!(part, Part::Reasoning(_)));
+            if has_reasoning {
+                let item_mut = Arc::make_mut(item);
+                item_mut
+                    .parts
+                    .retain(|part| !matches!(part, Part::Reasoning(_)));
                 replaced_items += 1;
             }
             !(item.parts.is_empty() && drop_empty_items)
@@ -564,13 +571,16 @@ impl CompactionStrategy for DropFailedToolResultsStrategy {
 
         let mut replaced_items = 0;
         request.transcript.retain_mut(|item| {
-            let original_len = item.parts.len();
-            item.parts.retain(|part| {
-                !matches!(part, Part::ToolResult(result) if result.is_error)
-                    && !matches!(part, Part::ToolCall(call) if failed_call_ids.contains(&call.id))
+            let has_failed = item.parts.iter().any(|part| {
+                matches!(part, Part::ToolResult(result) if result.is_error)
+                    || matches!(part, Part::ToolCall(call) if failed_call_ids.contains(&call.id))
             });
-            let changed = item.parts.len() != original_len;
-            if changed {
+            if has_failed {
+                let item_mut = Arc::make_mut(item);
+                item_mut.parts.retain(|part| {
+                    !matches!(part, Part::ToolResult(result) if result.is_error)
+                        && !matches!(part, Part::ToolCall(call) if failed_call_ids.contains(&call.id))
+                });
                 replaced_items += 1;
             }
             !(item.parts.is_empty() && drop_empty_items)
@@ -789,7 +799,7 @@ impl CompactionStrategy for SummarizeOlderStrategy {
     }
 }
 
-fn removable_indices(transcript: &[Item], preserve_kinds: &BTreeSet<ItemKind>) -> Vec<usize> {
+fn removable_indices(transcript: &[Arc<Item>], preserve_kinds: &BTreeSet<ItemKind>) -> Vec<usize> {
     transcript
         .iter()
         .enumerate()
@@ -798,7 +808,7 @@ fn removable_indices(transcript: &[Item], preserve_kinds: &BTreeSet<ItemKind>) -
 }
 
 fn expand_indices_to_tool_pairs(
-    transcript: &[Item],
+    transcript: &[Arc<Item>],
     keep: &mut [bool],
     preserve_kinds: &BTreeSet<ItemKind>,
 ) {
@@ -818,11 +828,11 @@ fn expand_indices_to_tool_pairs(
         for part in &item.parts {
             match part {
                 Part::ToolCall(call) => {
-                    calls.entry(call.id.0.as_str()).or_insert(index);
+                    calls.entry(call.id.as_str()).or_insert(index);
                 }
                 Part::ToolResult(result) => {
                     results
-                        .entry(result.call_id.0.as_str())
+                        .entry(result.call_id.as_str())
                         .or_default()
                         .push(index);
                 }
@@ -839,8 +849,8 @@ fn expand_indices_to_tool_pairs(
         for part in &transcript[index].parts {
             match part {
                 Part::ToolCall(call) => {
-                    if calls.get(call.id.0.as_str()).copied() == Some(index)
-                        && let Some(result_indices) = results.get(call.id.0.as_str())
+                    if calls.get(call.id.as_str()).copied() == Some(index)
+                        && let Some(result_indices) = results.get(call.id.as_str())
                     {
                         for &result_index in result_indices {
                             if !keep[result_index] {
@@ -851,7 +861,7 @@ fn expand_indices_to_tool_pairs(
                     }
                 }
                 Part::ToolResult(result) => {
-                    if let Some(&call_index) = calls.get(result.call_id.0.as_str())
+                    if let Some(&call_index) = calls.get(result.call_id.as_str())
                         && !keep[call_index]
                     {
                         keep[call_index] = true;
@@ -986,7 +996,8 @@ impl<M: ModelAdapter> AgentBuilderCompactorExt<M> for AgentBuilder<M> {
 /// Boxed predicate driving [`StrategyCompactor`]: it inspects the transcript
 /// and current [`MutationPoint`] and returns the reason to fire compaction,
 /// or `None` to skip.
-pub type TriggerFn = Box<dyn Fn(&[Item], MutationPoint) -> Option<CompactionReason> + Send + Sync>;
+pub type TriggerFn =
+    Box<dyn Fn(&[Arc<Item>], MutationPoint) -> Option<CompactionReason> + Send + Sync>;
 
 /// A reusable [`Compactor`] that bundles a trigger closure with a
 /// [`CompactionStrategy`] (often a [`CompactionPipeline`]) and an optional
@@ -1030,7 +1041,7 @@ impl StrategyCompactor {
     /// returns `Some(reason)` to fire compaction.
     pub fn new<T, S>(trigger: T, strategy: S) -> Self
     where
-        T: Fn(&[Item], MutationPoint) -> Option<CompactionReason> + Send + Sync + 'static,
+        T: Fn(&[Arc<Item>], MutationPoint) -> Option<CompactionReason> + Send + Sync + 'static,
         S: CompactionStrategy + 'static,
     {
         Self {
@@ -1071,7 +1082,7 @@ impl StrategyCompactor {
 impl Compactor for StrategyCompactor {
     fn should_compact(
         &self,
-        transcript: &[Item],
+        transcript: &[Arc<Item>],
         point: MutationPoint,
     ) -> Option<CompactionReason> {
         (self.trigger)(transcript, point)
@@ -1079,10 +1090,10 @@ impl Compactor for StrategyCompactor {
 
     async fn compact(
         &self,
-        transcript: &[Item],
+        transcript: &[Arc<Item>],
         reason: CompactionReason,
         cancellation: Option<TurnCancellation>,
-    ) -> Result<Vec<Item>, CompactionError> {
+    ) -> Result<Vec<Arc<Item>>, CompactionError> {
         let request = CompactionRequest {
             transcript: transcript.to_vec(),
             reason,
@@ -1121,7 +1132,7 @@ impl StrategyCompactorBuilder {
     /// Set the trigger closure.
     pub fn trigger<T>(mut self, trigger: T) -> Self
     where
-        T: Fn(&[Item], MutationPoint) -> Option<CompactionReason> + Send + Sync + 'static,
+        T: Fn(&[Arc<Item>], MutationPoint) -> Option<CompactionReason> + Send + Sync + 'static,
     {
         self.trigger = Some(Box::new(trigger));
         self
@@ -1129,7 +1140,7 @@ impl StrategyCompactorBuilder {
 
     /// Fire when the transcript exceeds `max_items`.
     pub fn item_count_trigger(self, max_items: usize) -> Self {
-        self.trigger(move |transcript: &[Item], _point| {
+        self.trigger(move |transcript: &[Arc<Item>], _point| {
             (transcript.len() > max_items).then_some(CompactionReason::TranscriptTooLong)
         })
     }
@@ -1191,7 +1202,7 @@ Return only the compacted note as plain text.";
 pub fn context_window_trigger(window: u64, percent: u32) -> TriggerFn {
     let percent = percent.clamp(1, 100);
     let threshold = window.saturating_mul(percent as u64) / 100;
-    Box::new(move |transcript: &[Item], point: MutationPoint| {
+    Box::new(move |transcript: &[Arc<Item>], point: MutationPoint| {
         if point != MutationPoint::AfterTurnEnded {
             return None;
         }
@@ -1211,7 +1222,7 @@ pub fn context_window_trigger(window: u64, percent: u32) -> TriggerFn {
 /// `max_items` items. Convenience matching
 /// [`StrategyCompactorBuilder::item_count_trigger`].
 pub fn item_count_trigger(max_items: usize) -> TriggerFn {
-    Box::new(move |transcript: &[Item], _point: MutationPoint| {
+    Box::new(move |transcript: &[Arc<Item>], _point: MutationPoint| {
         (transcript.len() > max_items).then_some(CompactionReason::TranscriptTooLong)
     })
 }
@@ -1336,7 +1347,7 @@ impl<M: ModelAdapter + Clone + 'static> CompactionBackend for AgentCompactor<M> 
             .map_err(CompactionError::Failed)?;
 
         Ok(SummaryResult {
-            items: vec![Item::text(ItemKind::Context, summary)],
+            items: vec![Arc::new(Item::text(ItemKind::Context, summary))],
             metadata: MetadataMap::new(),
         })
     }
@@ -1358,9 +1369,9 @@ where
                     if item.kind != ItemKind::Assistant {
                         continue;
                     }
-                    for part in item.parts {
+                    for part in &item.parts {
                         if let Part::Text(t) = part {
-                            sections.push(t.text);
+                            sections.push(t.text.clone());
                         }
                     }
                 }
@@ -1377,9 +1388,10 @@ where
     }
 }
 
-fn estimate_rendered_summary_bytes(items: &[Item]) -> usize {
+fn estimate_rendered_summary_bytes<T: std::borrow::Borrow<Item>>(items: &[T]) -> usize {
     let mut cap = items.len().saturating_mul(16);
     for item in items {
+        let item = item.borrow();
         for part in &item.parts {
             if let Part::Text(t) = part {
                 cap = cap.saturating_add(t.text.len()).saturating_add(1);
@@ -1389,8 +1401,9 @@ fn estimate_rendered_summary_bytes(items: &[Item]) -> usize {
     cap
 }
 
-fn render_items_for_summary_into(items: &[Item], out: &mut String) {
+fn render_items_for_summary_into<T: std::borrow::Borrow<Item>>(items: &[T], out: &mut String) {
     for (idx, item) in items.iter().enumerate() {
+        let item = item.borrow();
         if idx > 0 {
             out.push_str("\n\n");
         }
@@ -1444,8 +1457,8 @@ mod tests {
 
     use super::*;
 
-    fn user_item(text: &str) -> Item {
-        Item {
+    fn user_item(text: &str) -> Arc<Item> {
+        Arc::new(Item {
             id: None,
             kind: ItemKind::User,
             parts: vec![Part::Text(TextPart {
@@ -1456,11 +1469,11 @@ mod tests {
             usage: None,
             finish_reason: None,
             created_at: None,
-        }
+        })
     }
 
-    fn assistant_with_reasoning() -> Item {
-        Item {
+    fn assistant_with_reasoning() -> Arc<Item> {
+        Arc::new(Item {
             id: None,
             kind: ItemKind::Assistant,
             parts: vec![
@@ -1479,11 +1492,11 @@ mod tests {
             usage: None,
             finish_reason: None,
             created_at: None,
-        }
+        })
     }
 
-    fn failed_tool_item() -> Item {
-        Item {
+    fn failed_tool_item() -> Arc<Item> {
+        Arc::new(Item {
             id: None,
             kind: ItemKind::Tool,
             parts: vec![Part::ToolResult(ToolResultPart {
@@ -1496,11 +1509,11 @@ mod tests {
             usage: None,
             finish_reason: None,
             created_at: None,
-        }
+        })
     }
 
-    fn tool_call_item(id: &str) -> Item {
-        Item {
+    fn tool_call_item(id: &str) -> Arc<Item> {
+        Arc::new(Item {
             id: None,
             kind: ItemKind::Assistant,
             parts: vec![Part::ToolCall(ToolCallPart {
@@ -1513,11 +1526,11 @@ mod tests {
             usage: None,
             finish_reason: None,
             created_at: None,
-        }
+        })
     }
 
-    fn tool_result_item(id: &str, is_error: bool) -> Item {
-        Item {
+    fn tool_result_item(id: &str, is_error: bool) -> Arc<Item> {
+        Arc::new(Item {
             id: None,
             kind: ItemKind::Tool,
             parts: vec![Part::ToolResult(ToolResultPart {
@@ -1530,7 +1543,7 @@ mod tests {
             usage: None,
             finish_reason: None,
             created_at: None,
-        }
+        })
     }
 
     #[tokio::test]
@@ -1627,7 +1640,7 @@ mod tests {
             _cancellation: Option<TurnCancellation>,
         ) -> Result<SummaryResult, CompactionError> {
             Ok(SummaryResult {
-                items: vec![Item {
+                items: vec![Arc::new(Item {
                     id: None,
                     kind: ItemKind::Context,
                     parts: vec![Part::Text(TextPart {
@@ -1638,7 +1651,7 @@ mod tests {
                     usage: None,
                     finish_reason: None,
                     created_at: None,
-                }],
+                })],
                 metadata: MetadataMap::new(),
             })
         }
@@ -1733,7 +1746,7 @@ mod tests {
                     serde_json::json!({ "i": i }),
                 )));
             }
-            transcript.push(Item::new(ItemKind::Assistant, parts));
+            transcript.push(Arc::new(Item::new(ItemKind::Assistant, parts)));
         }
 
         let request = CompactionRequest {
@@ -1755,9 +1768,9 @@ mod tests {
     async fn summarize_older_keeps_interleaved_preserved_items_in_order() {
         let request = CompactionRequest {
             transcript: vec![
-                Item::text(ItemKind::System, "sys-0"),
+                Arc::new(Item::text(ItemKind::System, "sys-0")),
                 user_item("old-1"),
-                Item::text(ItemKind::Context, "ctx-2"),
+                Arc::new(Item::text(ItemKind::Context, "ctx-2")),
                 user_item("old-3"),
                 user_item("recent-4"),
             ],

@@ -152,14 +152,17 @@ impl SnapshotAdapter {
     pub fn into_recording(
         &self,
         original: &SessionRecording,
-        final_transcript: Vec<Item>,
+        final_transcript: impl IntoIterator<Item = impl Into<Arc<Item>>>,
     ) -> SessionRecording {
         let state = self.state.lock().unwrap();
         SessionRecording {
             session_id: original.session_id.clone(),
             initial_items: original.initial_items.clone(),
             turns: state.observed.clone(),
-            final_transcript,
+            final_transcript: final_transcript
+                .into_iter()
+                .map(|item| Arc::unwrap_or_clone(item.into()))
+                .collect(),
         }
     }
 }
@@ -189,7 +192,11 @@ impl ModelSession for SnapshotSession {
     ) -> Result<Self::Turn, LoopError> {
         let mut state = self.state.lock().unwrap();
         let cursor = state.cursor;
-        let mut tools: Vec<ToolSpec> = request.available_tools.clone();
+        let mut tools: Vec<ToolSpec> = request
+            .available_tools
+            .iter()
+            .map(|spec| (**spec).clone())
+            .collect();
         tools.sort_by(|a, b| a.name.0.cmp(&b.name.0));
 
         let events = state
@@ -204,7 +211,11 @@ impl ModelSession for SnapshotSession {
             })?;
 
         state.observed.push(TurnRecord {
-            input: request.transcript.clone(),
+            input: request
+                .transcript
+                .iter()
+                .map(|item| (**item).clone())
+                .collect(),
             tools,
             events: events.clone(),
         });
@@ -301,7 +312,10 @@ fn normalise_recording(recording: &mut SessionRecording) {
                     canonicalise_metadata(&mut part.metadata);
                 }
                 ModelTurnEvent::Finished(result) => {
-                    result.output_items.iter_mut().for_each(normalise_item);
+                    result
+                        .output_items
+                        .iter_mut()
+                        .for_each(|item| normalise_item(Arc::make_mut(item)));
                     canonicalise_metadata(&mut result.metadata);
                 }
                 ModelTurnEvent::Delta(_)

@@ -107,11 +107,14 @@ fn turn_with_tool_calls(calls: &[ToolCallPart]) -> TurnRecord {
         .map(ModelTurnEvent::ToolCall)
         .collect();
     let assistant_parts: Vec<Part> = calls.iter().cloned().map(Part::ToolCall).collect();
-    events.push(ModelTurnEvent::Finished(ModelTurnResult {
+    events.push(ModelTurnEvent::finished(ModelTurnResult {
         model: None,
         response_id: None,
         finish_reason: FinishReason::ToolCall,
-        output_items: vec![Item::new(ItemKind::Assistant, assistant_parts)],
+        output_items: vec![std::sync::Arc::new(Item::new(
+            ItemKind::Assistant,
+            assistant_parts,
+        ))],
         usage: None,
         metadata: MetadataMap::new(),
     }));
@@ -128,11 +131,11 @@ fn turn_text(text: &str) -> TurnRecord {
     TurnRecord {
         input: Vec::new(),
         tools: Vec::new(),
-        events: vec![ModelTurnEvent::Finished(ModelTurnResult {
+        events: vec![ModelTurnEvent::finished(ModelTurnResult {
             model: None,
             response_id: None,
             finish_reason: FinishReason::Completed,
-            output_items: vec![item],
+            output_items: vec![std::sync::Arc::new(item)],
             usage: None,
             metadata: MetadataMap::new(),
         })],

@@ -367,13 +367,16 @@ impl Tool for SkillTool {
         &self.static_spec
     }
 
-    fn current_spec(&self) -> Option<ToolSpec> {
+    fn dynamic_spec(&self) -> Option<Option<Arc<ToolSpec>>> {
         if self.filters.is_empty() {
             let summaries = discover_skill_summaries(&self.source);
-            return (!summaries.is_empty()).then(|| build_skill_spec_from_summaries(&summaries));
+            return Some(
+                (!summaries.is_empty())
+                    .then(|| Arc::new(build_skill_spec_from_summaries(&summaries))),
+            );
         }
         let skills = discover_filtered_skills(&self.source, &self.filters);
-        (!skills.is_empty()).then(|| build_skill_spec(&skills))
+        Some((!skills.is_empty()).then(|| Arc::new(build_skill_spec(&skills))))
     }
 
     async fn invoke(
@@ -1260,7 +1263,7 @@ mod tests {
             .await;
 
         let tool = reg.build_tool();
-        let spec = tool.current_spec().unwrap();
+        let spec = agentkit_tools_core::resolve_tool_spec(&tool).unwrap();
         let schema = &spec.input_schema;
         let enum_values = schema["properties"]["name"]["enum"].as_array().unwrap();
 
@@ -1368,7 +1371,7 @@ mod tests {
             .await;
         let tool = reg.build_tool();
 
-        let initial_spec = tool.current_spec().unwrap();
+        let initial_spec = agentkit_tools_core::resolve_tool_spec(&tool).unwrap();
         let initial_names = initial_spec.input_schema["properties"]["name"]["enum"]
             .as_array()
             .unwrap()
@@ -1379,7 +1382,7 @@ mod tests {
 
         write_skill(&root, "added", "Added.", "Body.").await;
 
-        let refreshed_spec = tool.current_spec().unwrap();
+        let refreshed_spec = agentkit_tools_core::resolve_tool_spec(&tool).unwrap();
         let refreshed_names = refreshed_spec.input_schema["properties"]["name"]["enum"]
             .as_array()
             .unwrap()
@@ -1463,7 +1466,8 @@ mod tests {
         write_skill(&low, "review", "Fallback description", "Valid body").await;
 
         let tool = SkillRegistry::from_paths(vec![high.clone(), low.clone()]).build_tool();
-        let spec = tool.current_spec().expect("fallback skill advertised");
+        let spec =
+            agentkit_tools_core::resolve_tool_spec(&tool).expect("fallback skill advertised");
         assert!(spec.description.contains("Fallback description"));
         assert!(!spec.description.contains("High-priority invalid"));
 

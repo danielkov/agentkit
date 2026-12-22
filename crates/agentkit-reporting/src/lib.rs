@@ -58,7 +58,7 @@ use std::io::{self, Write};
 use std::time::SystemTime;
 
 use agentkit_core::{Item, ItemKind, Part, SessionId, TokenUsage, Usage};
-use agentkit_loop::{AgentEvent, LoopObserver, ObservedEvent, TurnResult};
+use agentkit_loop::{AgentEvent, LoopObserver, ObservedEvent};
 use serde::Serialize;
 use thiserror::Error;
 
@@ -420,14 +420,11 @@ impl LoopObserver for UsageReporter {
         summary.events_seen += 1;
         match &event.event {
             AgentEvent::UsageUpdated(usage) => Self::absorb(&mut summary, usage),
-            AgentEvent::TurnFinished(TurnResult {
-                usage: Some(usage), ..
-            }) => {
+            AgentEvent::TurnFinished(result) => {
                 summary.turn_results_seen += 1;
-                Self::absorb(&mut summary, usage);
-            }
-            AgentEvent::TurnFinished(_) => {
-                summary.turn_results_seen += 1;
+                if let Some(usage) = &result.usage {
+                    Self::absorb(&mut summary, usage);
+                }
             }
             _ => {}
         }
@@ -441,7 +438,7 @@ impl LoopObserver for UsageReporter {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TranscriptView {
     /// The ordered sequence of conversation items.
-    pub items: Vec<Item>,
+    pub items: Vec<std::sync::Arc<Item>>,
 }
 
 /// Reporter that captures the evolving conversation transcript.
@@ -664,7 +661,7 @@ where
             writeln!(
                 writer,
                 "[mutation] started turn={} mutator={mutator} point={point:?}",
-                turn_id.as_ref().map(|t| t.0.as_str()).unwrap_or("none"),
+                turn_id.as_ref().map(|t| t.as_str()).unwrap_or("none"),
             )?;
         }
         AgentEvent::MutationFinished {
@@ -676,7 +673,7 @@ where
             writeln!(
                 writer,
                 "[mutation] finished turn={} mutator={mutator} dirty={dirty}",
-                turn_id.as_ref().map(|t| t.0.as_str()).unwrap_or("none"),
+                turn_id.as_ref().map(|t| t.as_str()).unwrap_or("none"),
             )?;
         }
         AgentEvent::UsageUpdated(usage) if show_usage => {
@@ -809,7 +806,7 @@ mod tests {
             metadata: MetadataMap::new(),
         })));
 
-        reporter.handle_event(&observed(AgentEvent::TurnFinished(TurnResult {
+        reporter.handle_event(&observed(AgentEvent::TurnFinished(Box::new(TurnResult {
             turn_id: "turn-1".into(),
             finish_reason: FinishReason::Completed,
             items: Vec::new(),
@@ -825,7 +822,7 @@ mod tests {
                 metadata: MetadataMap::new(),
             }),
             metadata: MetadataMap::new(),
-        })));
+        }))));
 
         let summary = reporter.summary();
         assert_eq!(summary.events_seen, 2);
@@ -844,7 +841,7 @@ mod tests {
 
         reporter.handle_event(&observed(AgentEvent::InputAccepted {
             session_id: SessionId::new("session-1"),
-            items: vec![Item {
+            items: vec![std::sync::Arc::new(Item {
                 id: None,
                 kind: ItemKind::User,
                 parts: vec![Part::Text(TextPart {
@@ -855,13 +852,13 @@ mod tests {
                 usage: None,
                 finish_reason: None,
                 created_at: None,
-            }],
+            })],
         }));
 
-        reporter.handle_event(&observed(AgentEvent::TurnFinished(TurnResult {
+        reporter.handle_event(&observed(AgentEvent::TurnFinished(Box::new(TurnResult {
             turn_id: "turn-1".into(),
             finish_reason: FinishReason::Completed,
-            items: vec![Item {
+            items: vec![std::sync::Arc::new(Item {
                 id: None,
                 kind: ItemKind::Assistant,
                 parts: vec![Part::Text(TextPart {
@@ -872,10 +869,10 @@ mod tests {
                 usage: None,
                 finish_reason: None,
                 created_at: None,
-            }],
+            })],
             usage: None,
             metadata: MetadataMap::new(),
-        })));
+        }))));
 
         assert_eq!(reporter.transcript().items.len(), 2);
         assert_eq!(reporter.transcript().items[0].kind, ItemKind::User);
@@ -974,7 +971,7 @@ mod tests {
 
         let events: Vec<_> = rx.try_iter().collect();
         assert_eq!(events.len(), 2);
-        assert_eq!(events[0].session_id.0, "s1");
+        assert_eq!(events[0].session_id.as_str(), "s1");
     }
 
     #[test]

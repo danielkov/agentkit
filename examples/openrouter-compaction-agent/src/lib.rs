@@ -141,7 +141,11 @@ pub async fn run_mode(
         prompt,
         output,
         seed_transcript,
-        final_transcript: snapshot.transcript,
+        final_transcript: snapshot
+            .transcript
+            .iter()
+            .map(|item| (**item).clone())
+            .collect(),
         compaction_events: observer.compaction_events(),
     })
 }
@@ -489,7 +493,7 @@ where
     }
 }
 
-fn collect_assistant_output(items: &[Item]) -> String {
+fn collect_assistant_output(items: &[std::sync::Arc<Item>]) -> String {
     let mut sections = Vec::new();
 
     for item in items {

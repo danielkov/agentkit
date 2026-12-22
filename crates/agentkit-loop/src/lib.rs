@@ -548,9 +548,9 @@ pub struct TurnRequest {
     /// Unique identifier for the current turn.
     pub turn_id: agentkit_core::TurnId,
     /// Full conversation transcript accumulated so far.
-    pub transcript: Vec<Item>,
+    pub transcript: Vec<Arc<Item>>,
     /// Tool specifications the model may invoke during this turn.
-    pub available_tools: Vec<ToolSpec>,
+    pub available_tools: Arc<[Arc<ToolSpec>]>,
     /// Provider-side prompt caching request for this turn.
     pub cache: Option<PromptCacheRequest>,
     /// Per-turn metadata (e.g. provider hints).
@@ -566,7 +566,7 @@ pub struct ModelTurnResult {
     /// Why the model stopped generating (e.g. completed, tool call, length).
     pub finish_reason: FinishReason,
     /// Items the model produced during this turn (text, tool calls, etc.).
-    pub output_items: Vec<Item>,
+    pub output_items: Vec<Arc<Item>>,
     /// Token usage statistics, if available.
     pub usage: Option<Usage>,
     /// Provider-specific metadata about the turn.
@@ -602,7 +602,14 @@ pub enum ModelTurnEvent {
     /// before replacement-attempt output. It is emitted only when the session consumer opted in.
     ResponseAttemptSuperseded,
     /// The model has finished generating for this turn.
-    Finished(ModelTurnResult),
+    Finished(Box<ModelTurnResult>),
+}
+
+impl ModelTurnEvent {
+    /// Builds a [`ModelTurnEvent::Finished`] event wrapping `result`.
+    pub fn finished(result: ModelTurnResult) -> Self {
+        Self::Finished(Box::new(result))
+    }
 }
 
 /// Factory for creating model sessions.
@@ -852,7 +859,7 @@ pub trait TranscriptObserver: Send + Sync {
 
     /// A validated recovery transaction replaced the canonical transcript.
     /// Consumers retaining transcript state should replace it with `items`.
-    fn on_transcript_replaced(&self, _session_id: &SessionId, _items: &[Item]) {}
+    fn on_transcript_replaced(&self, _session_id: &SessionId, _items: &[Arc<Item>]) {}
 }
 
 /// Session-addressed transcript append event delivered to
@@ -863,7 +870,7 @@ pub struct TranscriptEvent<'a> {
     /// Session this transcript append belongs to.
     pub session_id: &'a SessionId,
     /// Full item that was appended.
-    pub item: &'a Item,
+    pub item: &'a Arc<Item>,
 }
 
 /// Where in the loop a [`LoopMutator`] is given a chance to modify the
@@ -930,24 +937,24 @@ pub struct LoopCtx<'a> {
 /// Mutable handle over the live transcript with dirty tracking.
 ///
 /// Implements [`Deref`](std::ops::Deref)/[`DerefMut`](std::ops::DerefMut) to
-/// `Vec<Item>` so mutators read and write through `Vec`'s native API
+/// `Vec<Arc<Item>>` so mutators read and write through `Vec`'s native API
 /// (`push`, `retain`, `iter`, `*cursor = ...`). Any `&mut` access marks the
 /// cursor dirty; the loop validates transcript invariants when at least one
 /// mutator dirtied the transcript and hard-fails on protocol violations.
 pub struct TranscriptCursor<'a> {
-    items: &'a mut Vec<Item>,
+    items: &'a mut Vec<Arc<Item>>,
     pub(crate) dirty: bool,
 }
 
 impl<'a> std::ops::Deref for TranscriptCursor<'a> {
-    type Target = Vec<Item>;
-    fn deref(&self) -> &Vec<Item> {
+    type Target = Vec<Arc<Item>>;
+    fn deref(&self) -> &Vec<Arc<Item>> {
         self.items
     }
 }
 
 impl<'a> std::ops::DerefMut for TranscriptCursor<'a> {
-    fn deref_mut(&mut self) -> &mut Vec<Item> {
+    fn deref_mut(&mut self) -> &mut Vec<Arc<Item>> {
         self.dirty = true;
         self.items
     }
@@ -1000,7 +1007,7 @@ pub enum AgentEvent {
     /// User input has been accepted into the pending queue.
     InputAccepted {
         session_id: SessionId,
-        items: Vec<Item>,
+        items: Vec<Arc<Item>>,
     },
     /// Incremental content delta from the model.
     ContentDelta(Delta),
@@ -1059,7 +1066,7 @@ pub enum AgentEvent {
     /// The agent run has failed with an unrecoverable error.
     RunFailed { message: String },
     /// A logical turn has finished (successfully, via cancellation, etc.).
-    TurnFinished(TurnResult),
+    TurnFinished(Box<TurnResult>),
 }
 
 /// Handle for a pending approval interrupt.
@@ -1196,6 +1203,15 @@ impl InputRequest {
     ) -> Result<(), LoopError> {
         driver.submit_input(items)
     }
+
+    /// Submit pre-shared `Arc<Item>` input items to the driver without re-wrapping.
+    pub fn submit_shared<S: ModelSession>(
+        self,
+        driver: &mut LoopDriver<S>,
+        items: Vec<Arc<Item>>,
+    ) -> Result<(), LoopError> {
+        driver.submit_input_shared(items)
+    }
 }
 
 /// Outcome of a completed (or cancelled) turn.
@@ -1209,7 +1225,7 @@ pub struct TurnResult {
     /// Why the turn ended (completed, tool call, cancelled, etc.).
     pub finish_reason: FinishReason,
     /// Items produced during this turn (assistant text, tool results, etc.).
-    pub items: Vec<Item>,
+    pub items: Vec<Arc<Item>>,
     /// Aggregated token usage, if reported by the model.
     pub usage: Option<Usage>,
     /// Additional metadata about the turn.
@@ -1302,6 +1318,15 @@ impl ToolRoundInfo {
     ) -> Result<(), LoopError> {
         driver.submit_input(items)
     }
+
+    /// Interject pre-shared `Arc<Item>` user input between tool rounds.
+    pub fn submit_shared<S: ModelSession>(
+        self,
+        driver: &mut LoopDriver<S>,
+        items: Vec<Arc<Item>>,
+    ) -> Result<(), LoopError> {
+        driver.submit_input_shared(items)
+    }
 }
 
 /// The result of advancing the agent loop by one step.
@@ -1349,9 +1374,9 @@ pub struct LoopSnapshot {
     /// Session identifier.
     pub session_id: SessionId,
     /// The full transcript accumulated so far.
-    pub transcript: Vec<Item>,
+    pub transcript: Vec<Arc<Item>>,
     /// Input items queued but not yet consumed by a turn.
-    pub pending_input: Vec<Item>,
+    pub pending_input: Vec<Arc<Item>>,
 }
 
 #[derive(Clone)]
@@ -1438,8 +1463,8 @@ where
     context_recovery: Option<ContextRecoveryPolicy>,
     observers: Vec<Arc<dyn LoopObserver>>,
     transcript_observers: Vec<Arc<dyn TranscriptObserver>>,
-    transcript: Vec<Item>,
-    input: Vec<Item>,
+    transcript: Vec<Arc<Item>>,
+    input: Vec<Arc<Item>>,
     telemetry: TelemetryConfig,
 }
 
@@ -1548,8 +1573,8 @@ where
     context_recovery: Option<ContextRecoveryPolicy>,
     observers: Vec<Arc<dyn LoopObserver>>,
     transcript_observers: Vec<Arc<dyn TranscriptObserver>>,
-    transcript: Vec<Item>,
-    input: Vec<Item>,
+    transcript: Vec<Arc<Item>>,
+    input: Vec<Arc<Item>>,
     telemetry: TelemetryConfig,
 }
 
@@ -1699,6 +1724,12 @@ where
     /// already know about (and have persisted) anything it preloads. Use
     /// this for resumed sessions or to seed a system prompt.
     pub fn transcript(mut self, transcript: Vec<Item>) -> Self {
+        self.transcript = transcript.into_iter().map(Arc::new).collect();
+        self
+    }
+
+    /// Preload the driver's transcript with pre-shared `Arc<Item>` values.
+    pub fn transcript_shared(mut self, transcript: Vec<Arc<Item>>) -> Self {
         self.transcript = transcript;
         self
     }
@@ -1712,6 +1743,12 @@ where
     /// known up front. Items move to the transcript on turn dispatch the
     /// same way submitted input does, firing transcript observers.
     pub fn input(mut self, input: Vec<Item>) -> Self {
+        self.input = input.into_iter().map(Arc::new).collect();
+        self
+    }
+
+    /// Preload the driver's pending-input queue with pre-shared `Arc<Item>` values.
+    pub fn input_shared(mut self, input: Vec<Arc<Item>>) -> Self {
         self.input = input;
         self
     }
@@ -1806,8 +1843,8 @@ where
     context_recovery: Option<ContextRecoveryPolicy>,
     observers: Vec<Arc<dyn LoopObserver>>,
     transcript_observers: Vec<Arc<dyn TranscriptObserver>>,
-    transcript: Vec<Item>,
-    pending_input: Vec<Item>,
+    transcript: Vec<Arc<Item>>,
+    pending_input: Vec<Arc<Item>>,
     // A committed input already lives in the transcript. This checkpoint only
     // controls whether it can initiate a turn; Stop never rolls back history.
     committed_input: Option<TurnCancellation>,
@@ -1972,7 +2009,7 @@ where
         }
         if self.lifecycle.active_turn.as_ref() == Some(&result.turn_id) {
             self.lifecycle.active_turn = None;
-            self.emit_with(|| AgentEvent::TurnFinished(result.clone()));
+            self.emit_with(|| AgentEvent::TurnFinished(Box::new(result.clone())));
         }
     }
 
@@ -2487,7 +2524,7 @@ where
         let catalog_events = self.tool_executor.drain_catalog_events();
         self.emit_tool_catalog_events(catalog_events);
 
-        let mut available_tools = Some(self.tool_executor.specs());
+        let available_tools = self.tool_executor.specs();
         let mut cache = self
             .next_turn_cache
             .take()
@@ -2571,11 +2608,7 @@ where
                 session_id: self.session_id.clone(),
                 turn_id: turn_id.clone(),
                 transcript: self.transcript.clone(),
-                available_tools: if may_retry {
-                    available_tools.clone().unwrap_or_default()
-                } else {
-                    available_tools.take().unwrap_or_default()
-                },
+                available_tools: Arc::clone(&available_tools),
                 cache: if may_retry {
                     cache.clone()
                 } else {
@@ -2922,25 +2955,32 @@ where
         let now = Timestamp::now();
         let usage = result.usage.clone();
         let finish_reason = result.finish_reason.clone();
-        let output_items: Vec<Item> = result
+        let output_items: Vec<Arc<Item>> = result
             .output_items
             .drain(..)
             .map(|mut item| {
-                if matches!(item.kind, ItemKind::Assistant) {
-                    if item.usage.is_none() {
-                        item.usage = usage.clone();
+                let needs_usage = matches!(item.kind, ItemKind::Assistant)
+                    && item.usage.is_none()
+                    && usage.is_some();
+                let needs_finish =
+                    matches!(item.kind, ItemKind::Assistant) && item.finish_reason.is_none();
+                let needs_ts = item.created_at.is_none();
+                if needs_usage || needs_finish || needs_ts {
+                    let item_mut = Arc::make_mut(&mut item);
+                    if needs_usage {
+                        item_mut.usage = usage.clone();
                     }
-                    if item.finish_reason.is_none() {
-                        item.finish_reason = Some(finish_reason.clone());
+                    if needs_finish {
+                        item_mut.finish_reason = Some(finish_reason.clone());
                     }
-                }
-                if item.created_at.is_none() {
-                    item.created_at = Some(now);
+                    if needs_ts {
+                        item_mut.created_at = Some(now);
+                    }
                 }
                 item
             })
             .collect();
-        self.extend_transcript(output_items.clone());
+        self.extend_transcript(output_items.iter().cloned());
 
         if saw_tool_call {
             let pending_calls = output_items
@@ -3166,11 +3206,11 @@ where
     fn finish_cancelled(
         &mut self,
         turn_id: agentkit_core::TurnId,
-        items: Vec<Item>,
+        items: Vec<Arc<Item>>,
     ) -> Result<LoopStep, LoopError> {
         let pending = self.drain_pending_approval_items();
         self.reject_drained_approvals(pending);
-        self.extend_transcript(items.clone());
+        self.extend_transcript(items.iter().cloned());
         self.close_interrupted_tool_calls();
         let turn_result = TurnResult {
             turn_id,
@@ -3193,6 +3233,11 @@ where
     /// after start-up always flows through one of the typed `submit`
     /// handles.
     pub fn submit_input(&mut self, input: Vec<Item>) -> Result<(), LoopError> {
+        self.submit_input_shared(input.into_iter().map(Arc::new).collect())
+    }
+
+    /// Submit pre-shared `Arc<Item>` input items to the driver without re-wrapping.
+    pub fn submit_input_shared(&mut self, input: Vec<Arc<Item>>) -> Result<(), LoopError> {
         if self.has_pending_interrupts() {
             return Err(LoopError::InvalidState(
                 "cannot submit input while an interrupt is pending".into(),
@@ -3223,6 +3268,16 @@ where
     pub fn commit_input(
         &mut self,
         input: Vec<Item>,
+        cancellation: TurnCancellation,
+    ) -> Result<(), LoopError> {
+        self.commit_input_shared(input.into_iter().map(Arc::new).collect(), cancellation)
+    }
+
+    /// Commit pre-shared `Arc<Item>` input items to the transcript before
+    /// advancing the loop.
+    pub fn commit_input_shared(
+        &mut self,
+        input: Vec<Arc<Item>>,
         cancellation: TurnCancellation,
     ) -> Result<(), LoopError> {
         if self.has_pending_interrupts() {
@@ -3699,9 +3754,10 @@ where
     /// registered [`TranscriptObserver`]s. The single mutation point —
     /// every push to `self.transcript` should funnel through here so
     /// observers see exactly what landed in the transcript.
-    fn append_item(&mut self, mut item: Item) {
+    fn append_item(&mut self, item: impl Into<Arc<Item>>) {
+        let mut item = item.into();
         if item.created_at.is_none() {
-            item.created_at = Some(Timestamp::now());
+            Arc::make_mut(&mut item).created_at = Some(Timestamp::now());
         }
         for observer in &self.transcript_observers {
             observer.on_transcript_event(TranscriptEvent {
@@ -3891,11 +3947,12 @@ where
     /// Append several Items in order through [`Self::append_item`].
     /// Pre-stamps `created_at` once per batch so all items in the batch
     /// share a timestamp and `append_item` skips its own clock read.
-    fn extend_transcript(&mut self, items: impl IntoIterator<Item = Item>) {
+    fn extend_transcript(&mut self, items: impl IntoIterator<Item = impl Into<Arc<Item>>>) {
         let now = Timestamp::now();
-        for mut item in items {
+        for item in items {
+            let mut item = item.into();
             if item.created_at.is_none() {
-                item.created_at = Some(now);
+                Arc::make_mut(&mut item).created_at = Some(now);
             }
             self.append_item(item);
         }
@@ -4015,7 +4072,11 @@ fn merge_usage(final_usage: Option<Usage>, streamed_usage: Option<Usage>) -> Opt
     }
 }
 
-fn capture_messages(items: &[Item], capture: MessageCapture, order: CaptureOrder) -> Vec<String> {
+fn capture_messages<T: std::borrow::Borrow<Item>>(
+    items: &[T],
+    capture: MessageCapture,
+    order: CaptureOrder,
+) -> Vec<String> {
     let mut captured = Vec::new();
     let mut used_bytes = 0usize;
     let indices: Box<dyn Iterator<Item = usize>> = match order {
@@ -4024,7 +4085,7 @@ fn capture_messages(items: &[Item], capture: MessageCapture, order: CaptureOrder
     };
 
     for index in indices.take(capture.max_messages) {
-        let item = &items[index];
+        let item = items[index].borrow();
         let original_bytes = source_content_bytes(item);
         let remaining = capture.max_bytes.saturating_sub(used_bytes);
         if original_bytes > remaining {
@@ -4614,13 +4675,13 @@ impl ModelSession for ScriptedSession {
         let mut result_metadata = MetadataMap::new();
         set_provider_finish_reasons(&mut result_metadata, ["native", "native", "done"]);
         let outputs = vec![
-            Item::text(ItemKind::Assistant, "first"),
-            Item::text(ItemKind::Assistant, "second"),
-            Item::text(ItemKind::Assistant, "third"),
+            Arc::new(Item::text(ItemKind::Assistant, "first")),
+            Arc::new(Item::text(ItemKind::Assistant, "second")),
+            Arc::new(Item::text(ItemKind::Assistant, "third")),
         ];
         Ok(ScriptedTurn { events: VecDeque::from([
             ModelTurnEvent::Usage(streamed),
-            ModelTurnEvent::Finished(ModelTurnResult { finish_reason: FinishReason::Completed, output_items: outputs, usage: final_usage, metadata: result_metadata, model: Some(self.model.into()), response_id: Some("response-id".into()) }),
+            ModelTurnEvent::finished(ModelTurnResult { finish_reason: FinishReason::Completed, output_items: outputs, usage: final_usage, metadata: result_metadata, model: Some(self.model.into()), response_id: Some("response-id".into()) }),
         ]) })
     }
     fn model_name(&self) -> Option<&str> { Some(self.model) }
@@ -5061,7 +5122,7 @@ impl StreamedAssistantContent {
         self.overflowed = false;
     }
 
-    fn interrupted_items(&self) -> Vec<Item> {
+    fn interrupted_items(&self) -> Vec<Arc<Item>> {
         if self.overflowed {
             return interrupted_assistant_items();
         }
@@ -5073,7 +5134,9 @@ impl StreamedAssistantContent {
         if parts.is_empty() {
             return interrupted_assistant_items();
         }
-        vec![Item::new(ItemKind::Assistant, parts).with_metadata(interrupted_metadata("assistant"))]
+        vec![Arc::new(
+            Item::new(ItemKind::Assistant, parts).with_metadata(interrupted_metadata("assistant")),
+        )]
     }
 }
 
@@ -5232,15 +5295,15 @@ fn useful_streamed_part(part: &Part) -> bool {
     }
 }
 
-fn interrupted_stream_items(content: Option<&StreamedAssistantContent>) -> Vec<Item> {
+fn interrupted_stream_items(content: Option<&StreamedAssistantContent>) -> Vec<Arc<Item>> {
     content.map_or_else(
         interrupted_assistant_items,
         StreamedAssistantContent::interrupted_items,
     )
 }
 
-fn interrupted_assistant_items() -> Vec<Item> {
-    vec![
+fn interrupted_assistant_items() -> Vec<Arc<Item>> {
+    vec![Arc::new(
         Item::new(
             ItemKind::Assistant,
             vec![Part::Text(TextPart {
@@ -5250,10 +5313,10 @@ fn interrupted_assistant_items() -> Vec<Item> {
             })],
         )
         .with_metadata(interrupted_metadata("assistant")),
-    ]
+    )]
 }
 
-fn unanswered_tool_call_refs(transcript: &[Item]) -> Vec<&ToolCallPart> {
+fn unanswered_tool_call_refs(transcript: &[Arc<Item>]) -> Vec<&ToolCallPart> {
     enum OpenSlots {
         One(usize),
         Many(Vec<usize>),
@@ -5269,7 +5332,7 @@ fn unanswered_tool_call_refs(transcript: &[Item]) -> Vec<&ToolCallPart> {
                     let idx = slots.len();
                     slots.push(Some(call));
                     by_id
-                        .entry(call.id.0.as_str())
+                        .entry(call.id.as_str())
                         .and_modify(|entry| match entry {
                             OpenSlots::One(first) => {
                                 *entry = OpenSlots::Many(vec![*first, idx]);
@@ -5286,7 +5349,7 @@ fn unanswered_tool_call_refs(transcript: &[Item]) -> Vec<&ToolCallPart> {
                         for (idx, open_call) in small.drain(..).enumerate() {
                             slots.push(Some(open_call));
                             by_id
-                                .entry(open_call.id.0.as_str())
+                                .entry(open_call.id.as_str())
                                 .and_modify(|entry| match entry {
                                     OpenSlots::One(first) => {
                                         *entry = OpenSlots::Many(vec![*first, idx]);
@@ -5301,7 +5364,7 @@ fn unanswered_tool_call_refs(transcript: &[Item]) -> Vec<&ToolCallPart> {
             }
             Part::ToolResult(result) => {
                 if let Some((slots, by_id)) = &mut indexed {
-                    if let Some(entry) = by_id.remove(result.call_id.0.as_str()) {
+                    if let Some(entry) = by_id.remove(result.call_id.as_str()) {
                         match entry {
                             OpenSlots::One(idx) => slots[idx] = None,
                             OpenSlots::Many(list) => {
@@ -5329,7 +5392,7 @@ fn unanswered_tool_call_refs(transcript: &[Item]) -> Vec<&ToolCallPart> {
     }
 }
 
-fn unanswered_tool_call_ids(transcript: &[Item]) -> Vec<ToolCallId> {
+fn unanswered_tool_call_ids(transcript: &[Arc<Item>]) -> Vec<ToolCallId> {
     unanswered_tool_call_refs(transcript)
         .into_iter()
         .map(|call| call.id.clone())
@@ -5338,7 +5401,7 @@ fn unanswered_tool_call_ids(transcript: &[Item]) -> Vec<ToolCallId> {
 
 /// Tool calls in `transcript` that no `tool_result` answers, in call order.
 #[cfg(test)]
-fn unanswered_tool_calls(transcript: &[Item]) -> Vec<ToolCallPart> {
+fn unanswered_tool_calls(transcript: &[Arc<Item>]) -> Vec<ToolCallPart> {
     unanswered_tool_call_refs(transcript)
         .into_iter()
         .cloned()
@@ -5388,7 +5451,7 @@ fn cancelled_approval_item(pending: PendingApprovalToolCall) -> Item {
 /// Only input-bearing trailing roles should drive inference. Passive transcript
 /// state (`System`, `Developer`, `Context`), an assistant tail, or an empty
 /// transcript has nothing new for the model to respond to.
-fn transcript_has_pending_input(transcript: &[Item]) -> bool {
+fn transcript_has_pending_input(transcript: &[Arc<Item>]) -> bool {
     matches!(
         transcript.last().map(|item| item.kind),
         Some(ItemKind::User | ItemKind::Tool | ItemKind::Notification)
@@ -5583,7 +5646,7 @@ fn fan_out_observed_event(
 /// The only invariant currently checked is tool_use ↔ tool_result pairing
 /// — every [`Part::ToolCall`] must be followed (in transcript order) by a
 /// matching [`Part::ToolResult`] with the same `call_id`.
-fn validate_transcript_invariants(transcript: &[Item]) -> Result<(), LoopError> {
+fn validate_transcript_invariants(transcript: &[Arc<Item>]) -> Result<(), LoopError> {
     // Maps call_id -> resolved (`false` = pending, `true` = answered).
     let mut calls: HashMap<&str, bool> = HashMap::new();
     let mut pending_count = 0usize;
@@ -5591,15 +5654,15 @@ fn validate_transcript_invariants(transcript: &[Item]) -> Result<(), LoopError> 
         for part in &item.parts {
             match part {
                 Part::ToolCall(call) => {
-                    if calls.insert(call.id.0.as_str(), false).is_some() {
+                    if calls.insert(call.id.as_str(), false).is_some() {
                         return Err(LoopError::Mutator(format!(
                             "transcript invariant violation: duplicate tool_use: {}",
-                            call.id.0
+                            call.id
                         )));
                     }
                     pending_count += 1;
                 }
-                Part::ToolResult(result) => match calls.get_mut(result.call_id.0.as_str()) {
+                Part::ToolResult(result) => match calls.get_mut(result.call_id.as_str()) {
                     Some(resolved @ false) => {
                         *resolved = true;
                         pending_count -= 1;
@@ -5607,7 +5670,7 @@ fn validate_transcript_invariants(transcript: &[Item]) -> Result<(), LoopError> 
                     Some(true) => {
                         return Err(LoopError::Mutator(format!(
                             "transcript invariant violation: duplicate tool_result: {}",
-                            result.call_id.0
+                            result.call_id
                         )));
                     }
                     None => {
@@ -5888,8 +5951,8 @@ mod tests {
 
     #[async_trait]
     impl ToolExecutor for DelayedApprovalExecutor {
-        fn specs(&self) -> Vec<ToolSpec> {
-            vec![self.spec.clone()]
+        fn specs(&self) -> Arc<[Arc<ToolSpec>]> {
+            Arc::from([Arc::new(self.spec.clone())])
         }
 
         async fn execute(
@@ -6023,9 +6086,12 @@ mod tests {
                         json!({}),
                     )),
                     ModelTurnEvent::ResponseAttemptSuperseded,
-                    ModelTurnEvent::Finished(ModelTurnResult {
+                    ModelTurnEvent::finished(ModelTurnResult {
                         finish_reason: FinishReason::Completed,
-                        output_items: vec![Item::text(ItemKind::Assistant, "replacement")],
+                        output_items: vec![Arc::new(Item::text(
+                            ItemKind::Assistant,
+                            "replacement",
+                        ))],
                         usage: None,
                         metadata: MetadataMap::new(),
                         model: None,
@@ -6057,9 +6123,7 @@ mod tests {
                             part_id: PartId::new("text"),
                             chunk: "partial answer".into(),
                         }),
-                        ModelTurnEvent::Delta(Delta::CommitPart {
-                            part: Part::text("partial answer"),
-                        }),
+                        ModelTurnEvent::Delta(Delta::commit_part(Part::text("partial answer"))),
                         ModelTurnEvent::Delta(Delta::BeginPart {
                             part_id: PartId::new("reasoning"),
                             kind: PartKind::Reasoning,
@@ -6178,11 +6242,11 @@ mod tests {
                     })
                     .unwrap_or_else(|| "missing".into());
 
-                VecDeque::from([ModelTurnEvent::Finished(ModelTurnResult {
+                VecDeque::from([ModelTurnEvent::finished(ModelTurnResult {
                     model: None,
                     response_id: None,
                     finish_reason: FinishReason::Completed,
-                    output_items: vec![Item {
+                    output_items: vec![Arc::new(Item {
                         id: None,
                         kind: ItemKind::Assistant,
                         parts: vec![Part::Text(TextPart {
@@ -6193,7 +6257,7 @@ mod tests {
                         usage: None,
                         finish_reason: None,
                         created_at: None,
-                    }],
+                    })],
                     usage: None,
                     metadata: MetadataMap::new(),
                 })])
@@ -6205,11 +6269,11 @@ mod tests {
                         input: json!({ "value": "pong" }),
                         metadata: MetadataMap::new(),
                     }),
-                    ModelTurnEvent::Finished(ModelTurnResult {
+                    ModelTurnEvent::finished(ModelTurnResult {
                         model: None,
                         response_id: None,
                         finish_reason: FinishReason::ToolCall,
-                        output_items: vec![Item {
+                        output_items: vec![Arc::new(Item {
                             id: None,
                             kind: ItemKind::Assistant,
                             parts: vec![Part::ToolCall(agentkit_core::ToolCallPart {
@@ -6222,7 +6286,7 @@ mod tests {
                             usage: None,
                             finish_reason: None,
                             created_at: None,
-                        }],
+                        })],
                         usage: None,
                         metadata: MetadataMap::new(),
                     }),
@@ -6299,11 +6363,11 @@ mod tests {
             });
 
             let events = if has_tool_result {
-                VecDeque::from([ModelTurnEvent::Finished(ModelTurnResult {
+                VecDeque::from([ModelTurnEvent::finished(ModelTurnResult {
                     model: None,
                     response_id: None,
                     finish_reason: FinishReason::Completed,
-                    output_items: vec![Item {
+                    output_items: vec![Arc::new(Item {
                         id: None,
                         kind: ItemKind::Assistant,
                         parts: vec![Part::Text(TextPart {
@@ -6314,7 +6378,7 @@ mod tests {
                         usage: None,
                         finish_reason: None,
                         created_at: None,
-                    }],
+                    })],
                     usage: None,
                     metadata: MetadataMap::new(),
                 })])
@@ -6334,11 +6398,11 @@ mod tests {
                 VecDeque::from([
                     ModelTurnEvent::ToolCall(foreground.clone()),
                     ModelTurnEvent::ToolCall(background.clone()),
-                    ModelTurnEvent::Finished(ModelTurnResult {
+                    ModelTurnEvent::finished(ModelTurnResult {
                         model: None,
                         response_id: None,
                         finish_reason: FinishReason::ToolCall,
-                        output_items: vec![Item {
+                        output_items: vec![Arc::new(Item {
                             id: None,
                             kind: ItemKind::Assistant,
                             parts: vec![Part::ToolCall(foreground), Part::ToolCall(background)],
@@ -6346,7 +6410,7 @@ mod tests {
                             usage: None,
                             finish_reason: None,
                             created_at: None,
-                        }],
+                        })],
                         usage: None,
                         metadata: MetadataMap::new(),
                     }),
@@ -6373,11 +6437,11 @@ mod tests {
                 .count();
 
             let events = if tool_results >= 2 {
-                VecDeque::from([ModelTurnEvent::Finished(ModelTurnResult {
+                VecDeque::from([ModelTurnEvent::finished(ModelTurnResult {
                     model: None,
                     response_id: None,
                     finish_reason: FinishReason::Completed,
-                    output_items: vec![Item {
+                    output_items: vec![Arc::new(Item {
                         id: None,
                         kind: ItemKind::Assistant,
                         parts: vec![Part::Text(TextPart {
@@ -6388,7 +6452,7 @@ mod tests {
                         usage: None,
                         finish_reason: None,
                         created_at: None,
-                    }],
+                    })],
                     usage: None,
                     metadata: MetadataMap::new(),
                 })])
@@ -6408,11 +6472,11 @@ mod tests {
                 VecDeque::from([
                     ModelTurnEvent::ToolCall(first.clone()),
                     ModelTurnEvent::ToolCall(second.clone()),
-                    ModelTurnEvent::Finished(ModelTurnResult {
+                    ModelTurnEvent::finished(ModelTurnResult {
                         model: None,
                         response_id: None,
                         finish_reason: FinishReason::ToolCall,
-                        output_items: vec![Item {
+                        output_items: vec![Arc::new(Item {
                             id: None,
                             kind: ItemKind::Assistant,
                             parts: vec![Part::ToolCall(first), Part::ToolCall(second)],
@@ -6420,7 +6484,7 @@ mod tests {
                             usage: None,
                             finish_reason: None,
                             created_at: None,
-                        }],
+                        })],
                         usage: None,
                         metadata: MetadataMap::new(),
                     }),
@@ -6482,11 +6546,11 @@ mod tests {
                 Ok(None)
             } else {
                 self.emitted = true;
-                Ok(Some(ModelTurnEvent::Finished(ModelTurnResult {
+                Ok(Some(ModelTurnEvent::finished(ModelTurnResult {
                     model: None,
                     response_id: None,
                     finish_reason: FinishReason::Completed,
-                    output_items: vec![Item {
+                    output_items: vec![Arc::new(Item {
                         id: None,
                         kind: ItemKind::Assistant,
                         parts: vec![Part::Text(TextPart {
@@ -6497,7 +6561,7 @@ mod tests {
                         usage: None,
                         finish_reason: None,
                         created_at: None,
-                    }],
+                    })],
                     usage: None,
                     metadata: MetadataMap::new(),
                 })))
@@ -6514,11 +6578,11 @@ mod tests {
                 Ok(None)
             } else {
                 self.emitted = true;
-                Ok(Some(ModelTurnEvent::Finished(ModelTurnResult {
+                Ok(Some(ModelTurnEvent::finished(ModelTurnResult {
                     model: None,
                     response_id: None,
                     finish_reason: FinishReason::Completed,
-                    output_items: vec![Item {
+                    output_items: vec![Arc::new(Item {
                         id: None,
                         kind: ItemKind::Assistant,
                         parts: vec![Part::Text(TextPart {
@@ -6529,7 +6593,7 @@ mod tests {
                         usage: None,
                         finish_reason: None,
                         created_at: None,
-                    }],
+                    })],
                     usage: None,
                     metadata: MetadataMap::new(),
                 })))
@@ -6749,10 +6813,10 @@ mod tests {
             &self.spec
         }
 
-        fn current_spec(&self) -> Option<ToolSpec> {
+        fn dynamic_spec(&self) -> Option<Option<Arc<ToolSpec>>> {
             let mut spec = self.spec.clone();
             spec.description = format!("dynamic version {}", self.version.load(Ordering::SeqCst));
-            Some(spec)
+            Some(Some(Arc::new(spec)))
         }
 
         async fn invoke(
@@ -7028,9 +7092,7 @@ mod tests {
                 part_id: PartId::new("second"),
                 chunk: "two".into(),
             },
-            Delta::CommitPart {
-                part: Part::text("two"),
-            },
+            Delta::commit_part(Part::text("two")),
         ] {
             content.apply_delta(&delta);
         }
@@ -7056,9 +7118,7 @@ mod tests {
                 chunk: "same".into(),
             });
         }
-        content.apply_delta(&Delta::CommitPart {
-            part: Part::text("same"),
-        });
+        content.apply_delta(&Delta::commit_part(Part::text("same")));
 
         let items = content.interrupted_items();
         assert_eq!(items[0].parts.len(), 2);
@@ -7130,9 +7190,9 @@ mod tests {
         assert!(content.overflowed);
 
         let mut content = StreamedAssistantContent::default();
-        content.apply_delta(&Delta::CommitPart {
-            part: Part::text("x".repeat(MAX_STREAMED_ASSISTANT_CONTENT_BYTES)),
-        });
+        content.apply_delta(&Delta::commit_part(Part::text(
+            "x".repeat(MAX_STREAMED_ASSISTANT_CONTENT_BYTES),
+        )));
         assert!(content.overflowed);
 
         let mut content = StreamedAssistantContent::default();
@@ -7315,8 +7375,8 @@ mod tests {
 
     #[async_trait]
     impl ToolExecutor for CatalogExecutor {
-        fn specs(&self) -> Vec<ToolSpec> {
-            vec![ToolSpec {
+        fn specs(&self) -> Arc<[Arc<ToolSpec>]> {
+            Arc::from([Arc::new(ToolSpec {
                 name: ToolName::new("dynamic"),
                 description: format!("dynamic version {}", self.version.load(Ordering::SeqCst)),
                 input_schema: json!({
@@ -7327,7 +7387,7 @@ mod tests {
                 output_schema: None,
                 annotations: ToolAnnotations::default(),
                 metadata: MetadataMap::new(),
-            }]
+            })])
         }
 
         fn drain_catalog_events(&self) -> Vec<ToolCatalogEvent> {
@@ -7797,31 +7857,31 @@ mod tests {
     #[test]
     fn pending_input_requires_input_bearing_tail_role() {
         assert!(!transcript_has_pending_input(&[]));
-        assert!(!transcript_has_pending_input(&[Item::text(
+        assert!(!transcript_has_pending_input(&[Arc::new(Item::text(
             ItemKind::System,
             "system"
-        )]));
-        assert!(!transcript_has_pending_input(&[Item::text(
+        ))]));
+        assert!(!transcript_has_pending_input(&[Arc::new(Item::text(
             ItemKind::Developer,
             "developer"
-        )]));
-        assert!(!transcript_has_pending_input(&[Item::text(
+        ))]));
+        assert!(!transcript_has_pending_input(&[Arc::new(Item::text(
             ItemKind::Context,
             "context"
-        )]));
-        assert!(!transcript_has_pending_input(&[Item::text(
+        ))]));
+        assert!(!transcript_has_pending_input(&[Arc::new(Item::text(
             ItemKind::Assistant,
             "assistant"
-        )]));
+        ))]));
 
-        assert!(transcript_has_pending_input(&[Item::text(
+        assert!(transcript_has_pending_input(&[Arc::new(Item::text(
             ItemKind::User,
             "user"
+        ))]));
+        assert!(transcript_has_pending_input(&[Arc::new(
+            Item::notification("background update")
         )]));
-        assert!(transcript_has_pending_input(&[Item::notification(
-            "background update"
-        )]));
-        assert!(transcript_has_pending_input(&[Item {
+        assert!(transcript_has_pending_input(&[Arc::new(Item {
             id: None,
             kind: ItemKind::Tool,
             parts: vec![Part::ToolResult(ToolResultPart {
@@ -7834,7 +7894,7 @@ mod tests {
             usage: None,
             finish_reason: None,
             created_at: None,
-        }]));
+        })]));
     }
 
     /// Drops a trailing `User` item. Stands in for any mutator that removes the
@@ -7907,11 +7967,11 @@ mod tests {
                 ));
             }
             Ok(FakeTurn {
-                events: VecDeque::from([ModelTurnEvent::Finished(ModelTurnResult {
+                events: VecDeque::from([ModelTurnEvent::finished(ModelTurnResult {
                     model: None,
                     response_id: None,
                     finish_reason: FinishReason::Completed,
-                    output_items: vec![Item::text(ItemKind::Assistant, "ok")],
+                    output_items: vec![Arc::new(Item::text(ItemKind::Assistant, "ok"))],
                     usage: None,
                     metadata: MetadataMap::new(),
                 })]),
@@ -9257,7 +9317,7 @@ mod tests {
         let controller = CancellationController::new();
         let entered = StdArc::new(AtomicBool::new(false));
         let release = StdArc::new(Notify::new());
-        let items = StdArc::new(StdMutex::new(Vec::<Item>::new()));
+        let items = StdArc::new(StdMutex::new(Vec::<Arc<Item>>::new()));
         let task_manager = AsyncTaskManager::new().routing(NameRoutingPolicy::new([(
             "wait",
             RoutingDecision::Foreground,
@@ -9528,7 +9588,7 @@ mod tests {
         match first {
             LoopStep::Interrupt(LoopInterrupt::ApprovalRequest(pending)) => {
                 assert!(pending.request.task_id.is_some());
-                assert_eq!(pending.request.id.0, "approval:fs-read");
+                assert_eq!(pending.request.id.as_str(), "approval:fs-read");
                 pending.approve(&mut driver).unwrap();
             }
             other => panic!("unexpected loop step: {other:?}"),
@@ -9841,7 +9901,7 @@ mod tests {
         let pending_first = match driver.next().await.unwrap() {
             LoopStep::Interrupt(LoopInterrupt::ApprovalRequest(pending)) => {
                 assert_eq!(
-                    pending.request.call_id.as_ref().map(|id| id.0.as_str()),
+                    pending.request.call_id.as_ref().map(|id| id.as_str()),
                     Some("call-1")
                 );
                 pending
@@ -9852,7 +9912,7 @@ mod tests {
         let pending_second = match driver.next().await.unwrap() {
             LoopStep::Interrupt(LoopInterrupt::ApprovalRequest(pending)) => {
                 assert_eq!(
-                    pending.request.call_id.as_ref().map(|id| id.0.as_str()),
+                    pending.request.call_id.as_ref().map(|id| id.as_str()),
                     Some("call-2")
                 );
                 pending
@@ -9864,7 +9924,7 @@ mod tests {
         match driver.next().await.unwrap() {
             LoopStep::Interrupt(LoopInterrupt::ApprovalRequest(pending)) => {
                 assert_eq!(
-                    pending.request.call_id.as_ref().map(|id| id.0.as_str()),
+                    pending.request.call_id.as_ref().map(|id| id.as_str()),
                     Some("call-1")
                 );
             }
@@ -9977,7 +10037,7 @@ mod tests {
             match driver.next().await.unwrap() {
                 LoopStep::Interrupt(LoopInterrupt::ApprovalRequest(pending)) => {
                     assert_eq!(
-                        pending.request.call_id.as_ref().map(|id| id.0.as_str()),
+                        pending.request.call_id.as_ref().map(|id| id.as_str()),
                         Some(expected_call)
                     );
                 }
@@ -10099,7 +10159,10 @@ mod tests {
             created_at: None,
         }];
 
-        let error = validate_transcript_invariants(&transcript).unwrap_err();
+        let error = validate_transcript_invariants(
+            &transcript.into_iter().map(Arc::new).collect::<Vec<_>>(),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("orphaned tool_result"));
     }
 
@@ -10150,7 +10213,10 @@ mod tests {
             },
         ];
 
-        let error = validate_transcript_invariants(&transcript).unwrap_err();
+        let error = validate_transcript_invariants(
+            &transcript.into_iter().map(Arc::new).collect::<Vec<_>>(),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("duplicate tool_result"));
     }
 
@@ -10396,8 +10462,8 @@ mod tests {
             other => panic!("expected AfterToolResult, got {other:?}"),
         };
         let transcript = driver.snapshot().transcript;
-        let queued = vec![Item::text(ItemKind::User, "fresh request")];
-        driver.submit_input(queued.clone()).unwrap();
+        let queued = vec![Arc::new(Item::text(ItemKind::User, "fresh request"))];
+        driver.submit_input_shared(queued.clone()).unwrap();
         let retired = driver.retire_interrupted_turn().await.unwrap().unwrap();
         assert_eq!(retired.turn_id, turn_id);
         assert_eq!(retired.finish_reason, FinishReason::Cancelled);
@@ -10650,12 +10716,12 @@ mod tests {
     }
 
     struct RecordingTranscriptObserver {
-        items: StdArc<StdMutex<Vec<Item>>>,
+        items: StdArc<StdMutex<Vec<Arc<Item>>>>,
     }
 
     impl TranscriptObserver for RecordingTranscriptObserver {
         fn on_transcript_event(&self, event: TranscriptEvent<'_>) {
-            self.items.lock().unwrap().push(event.item.clone());
+            self.items.lock().unwrap().push(Arc::clone(event.item));
         }
     }
 
@@ -10953,7 +11019,7 @@ mod tests {
         // The LoopObserver should see exactly one ToolResultReceived; the
         // TranscriptObserver should see all four items in transcript order.
         let events = StdArc::new(StdMutex::new(Vec::<AgentEvent>::new()));
-        let items = StdArc::new(StdMutex::new(Vec::<Item>::new()));
+        let items = StdArc::new(StdMutex::new(Vec::<Arc<Item>>::new()));
         let agent = Agent::builder()
             .model(FakeAdapter)
             .add_tool_source(ToolRegistry::new().with(EchoTool::default()))
@@ -11125,9 +11191,9 @@ mod tests {
                             part_id: PartId::new("p0"),
                             chunk: "b".into(),
                         }),
-                        ModelTurnEvent::Finished(ModelTurnResult {
+                        ModelTurnEvent::finished(ModelTurnResult {
                             finish_reason: FinishReason::Completed,
-                            output_items: vec![Item::text(ItemKind::Assistant, "ab")],
+                            output_items: vec![Arc::new(Item::text(ItemKind::Assistant, "ab"))],
                             usage: None,
                             metadata: MetadataMap::new(),
                             model: None,

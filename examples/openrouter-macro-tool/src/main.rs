@@ -95,7 +95,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     if item.kind != ItemKind::Assistant {
                         continue;
                     }
-                    for part in item.parts {
+                    for part in &item.parts {
                         if let Part::Text(text) = part {
                             println!("{}", text.text);
                         }

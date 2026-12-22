@@ -2111,11 +2111,11 @@ mod tests {
                 part_id: PartId::new("part-1"),
                 chunk: text.to_string(),
             }),
-            ModelTurnEvent::Finished(ModelTurnResult {
+            ModelTurnEvent::finished(ModelTurnResult {
                 model: None,
                 response_id: None,
                 finish_reason: FinishReason::Completed,
-                output_items: vec![item],
+                output_items: vec![Arc::new(item)],
                 usage: None,
                 metadata: MetadataMap::new(),
             }),
@@ -2123,7 +2123,7 @@ mod tests {
     }
 
     fn failed_turn() -> TurnScript {
-        TurnScript::new([ModelTurnEvent::Finished(ModelTurnResult {
+        TurnScript::new([ModelTurnEvent::finished(ModelTurnResult {
             model: None,
             response_id: None,
             finish_reason: FinishReason::Error,
@@ -3103,13 +3103,7 @@ mod tests {
             .is_none()
         );
         assert!(
-            delta_to_update(
-                &Delta::CommitPart {
-                    part: Part::text("visible"),
-                },
-                &mut part_kinds,
-            )
-            .is_none()
+            delta_to_update(&Delta::commit_part(Part::text("visible")), &mut part_kinds,).is_none()
         );
 
         let update = delta_to_update(
