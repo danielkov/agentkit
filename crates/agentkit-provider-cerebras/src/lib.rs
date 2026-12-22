@@ -48,8 +48,8 @@ use agentkit_core::TurnCancellation;
 use agentkit_http::{
     Authentication, AuthenticationAttempt, AuthenticationProvider, BodyStream, Bytes, Http,
     HttpError, HttpRequestBuilder, HttpResponse, LogicalDeadline, ResilienceConfig, StatusCode,
-    TruncatedStreamDetector, is_retryable_body_read, is_retryable_status, next_body_chunk_bounded,
-    retry_hint, run_bounded, sleep as resilience_sleep,
+    StreamIdleTimer, TruncatedStreamDetector, is_retryable_body_read, is_retryable_status,
+    next_body_chunk_bounded, retry_hint, run_bounded, sleep as resilience_sleep,
 };
 use agentkit_loop::{
     LoopError, ModelAdapter, ModelSession, ModelTurn, ModelTurnEvent, ProviderClassification,
@@ -185,6 +185,7 @@ struct StreamingState {
     allow_supersession: bool,
     has_retry_policy: bool,
     idle_timeout: Option<Duration>,
+    idle_timer: StreamIdleTimer,
     deadline: Option<LogicalDeadline>,
     integrity: TruncatedStreamDetector,
     replay: Option<StreamReplay>,
@@ -877,6 +878,7 @@ impl ModelSession for CerebrasSession {
                             allow_supersession: self.allow_supersession,
                             has_retry_policy: config.resilience.is_some(),
                             idle_timeout,
+                            idle_timer: StreamIdleTimer::new(),
                             progress_started: None,
                             reopening: None,
                             deadline: inference_request.executor.deadline.clone(),
@@ -972,11 +974,12 @@ impl ModelTurn for CerebrasTurn {
 
 async fn next_stream_chunk(
     body: &mut BodyStream,
+    idle_timer: &mut StreamIdleTimer,
     idle_timeout: Option<Duration>,
     deadline: Option<&LogicalDeadline>,
     cancellation: Option<&TurnCancellation>,
 ) -> Result<Result<Option<Bytes>, HttpError>, LoopError> {
-    let next = next_body_chunk_bounded(body, idle_timeout, deadline);
+    let next = idle_timer.next_chunk(body, idle_timeout, deadline);
     futures_util::pin_mut!(next);
     if let Some(cancellation) = cancellation {
         let cancelled = cancellation.cancelled();
@@ -1004,6 +1007,7 @@ async fn next_streaming_event(
         allow_supersession,
         has_retry_policy,
         idle_timeout,
+        idle_timer,
         deadline,
         integrity,
         replay,
@@ -1055,7 +1059,14 @@ async fn next_streaming_event(
                 timeout,
             })
         } else {
-            next_stream_chunk(body, remaining, deadline.as_ref(), cancellation.as_ref()).await?
+            next_stream_chunk(
+                body,
+                idle_timer,
+                remaining,
+                deadline.as_ref(),
+                cancellation.as_ref(),
+            )
+            .await?
         };
         let failure = match chunk {
             Ok(Some(bytes)) => {
@@ -1786,6 +1797,7 @@ mod tests {
                 allow_supersession: false,
                 has_retry_policy: false,
                 idle_timeout: None,
+                idle_timer: StreamIdleTimer::new(),
                 reopening: None,
                 progress_started: None,
                 deadline: None,
@@ -1838,6 +1850,7 @@ mod tests {
                 allow_supersession: false,
                 has_retry_policy: false,
                 idle_timeout: None,
+                idle_timer: StreamIdleTimer::new(),
                 reopening: None,
                 progress_started: None,
                 deadline: None,
@@ -1880,6 +1893,7 @@ mod tests {
                 allow_supersession: false,
                 has_retry_policy: true,
                 idle_timeout: None,
+                idle_timer: StreamIdleTimer::new(),
                 reopening: None,
                 progress_started: None,
                 deadline: None,

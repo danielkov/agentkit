@@ -45,7 +45,7 @@ use std::time::{Duration, Instant};
 use agentkit_core::TurnCancellation;
 use agentkit_http::{
     Authentication, AuthenticationAttempt, AuthenticationProvider, BodyStream, Bytes, Http,
-    HttpError, HttpResponse, LogicalDeadline, ResilienceConfig, StatusCode,
+    HttpError, HttpResponse, LogicalDeadline, ResilienceConfig, StatusCode, StreamIdleTimer,
     TruncatedStreamDetector, is_retryable_body_read, is_retryable_status, next_body_chunk_bounded,
     run_bounded, sleep as resilience_sleep,
 };
@@ -168,6 +168,7 @@ struct StreamingState {
     allow_supersession: bool,
     has_retry_policy: bool,
     idle_timeout: Option<Duration>,
+    idle_timer: StreamIdleTimer,
     waiting_since: Option<Instant>,
     deadline: Option<LogicalDeadline>,
     integrity: TruncatedStreamDetector,
@@ -575,6 +576,7 @@ impl ModelSession for AnthropicSession {
                             allow_supersession: self.allow_supersession,
                             has_retry_policy: self.resilience.is_some(),
                             idle_timeout,
+                            idle_timer: StreamIdleTimer::new(),
                             waiting_since: None,
                             deadline: deadline.clone(),
                             integrity,
@@ -658,6 +660,13 @@ impl ModelTurn for AnthropicTurn {
         match &mut self.inner {
             TurnInner::Buffered { events } => Ok(events.pop_front()),
             TurnInner::Streaming(state) => {
+                if state.replacement.is_none()
+                    && let Some(event) = state.pending.pop_front()
+                {
+                    state.waiting_since = None;
+                    state.visible_output = true;
+                    return Ok(Some(event));
+                }
                 let next = next_streaming_event(state);
                 if let Some(cancellation) = cancellation {
                     let cancelled = cancellation.cancelled();
@@ -687,6 +696,7 @@ async fn next_streaming_event(
         allow_supersession,
         has_retry_policy,
         idle_timeout,
+        idle_timer,
         waiting_since,
         deadline,
         integrity,
@@ -726,7 +736,9 @@ async fn next_streaming_event(
             }),
             limit => {
                 let remaining = limit.map(|limit| limit.saturating_sub(elapsed));
-                next_body_chunk_bounded(body, remaining, deadline.as_ref()).await
+                idle_timer
+                    .next_chunk(body, remaining, deadline.as_ref())
+                    .await
             }
         };
         let failure = match chunk {
@@ -1598,6 +1610,7 @@ mod tests {
                 allow_supersession: false,
                 has_retry_policy: false,
                 idle_timeout: None,
+                idle_timer: StreamIdleTimer::new(),
                 waiting_since: None,
                 deadline: None,
                 integrity: TruncatedStreamDetector::from_headers(&agentkit_http::HeaderMap::new()),
@@ -1655,6 +1668,7 @@ mod tests {
                 allow_supersession: false,
                 has_retry_policy: true,
                 idle_timeout: None,
+                idle_timer: StreamIdleTimer::new(),
                 waiting_since: None,
                 deadline: None,
                 integrity: TruncatedStreamDetector::from_headers(&agentkit_http::HeaderMap::new()),
@@ -1697,6 +1711,7 @@ mod tests {
                 allow_supersession: false,
                 has_retry_policy: true,
                 idle_timeout: None,
+                idle_timer: StreamIdleTimer::new(),
                 waiting_since: None,
                 deadline: None,
                 integrity: TruncatedStreamDetector::default(),

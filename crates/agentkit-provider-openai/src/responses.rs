@@ -16,8 +16,8 @@ use agentkit_core::{
 };
 use agentkit_http::{
     Authentication, AuthenticationAttempt, AuthenticationProvider, HeaderMap, HeaderValue, Http,
-    HttpError, ResilienceConfig, StatusCode, TruncatedStreamDetector, is_retryable_status,
-    next_body_chunk, sleep,
+    HttpError, ResilienceConfig, StatusCode, StreamIdleTimer, TruncatedStreamDetector,
+    is_retryable_status, sleep,
 };
 use agentkit_loop::{
     LoopError, ModelAdapter, ModelSession, ModelTurn, ModelTurnEvent, ModelTurnResult,
@@ -793,7 +793,11 @@ impl OpenAIResponsesTurn {
                     }))
                 } else {
                     let attempt = self.attempt.as_mut().expect("live attempt is open");
-                    cancellable(attempt.body.next_chunk(timeout), cancellation).await
+                    cancellable(
+                        attempt.body.next_chunk(timeout, &mut attempt.idle_timer),
+                        cancellation,
+                    )
+                    .await
                 };
                 match chunk {
                     Err(error) => Err(nonretryable(error)),
@@ -1935,11 +1939,19 @@ impl LiveBody {
     async fn next_chunk(
         &mut self,
         timeout: Option<Duration>,
+        idle_timer: &mut StreamIdleTimer,
     ) -> Result<Option<agentkit_http::Bytes>, HttpError> {
         match self {
-            Self::Http(body) => next_body_chunk(body, timeout).await,
+            Self::Http(body) => idle_timer.next_chunk(body, timeout, None).await,
             Self::WebSocket(connection) => {
-                run_bounded_http(connection.recv(), timeout, None, "response stream idle").await
+                idle_timer
+                    .run_bounded_timer_first(
+                        connection.recv(),
+                        timeout,
+                        None,
+                        "response stream idle",
+                    )
+                    .await
             }
         }
     }
@@ -1949,6 +1961,7 @@ struct LiveAttempt {
     body: LiveBody,
     truncated: TruncatedStreamDetector,
     decoder: ResponsesSseDecoder,
+    idle_timer: StreamIdleTimer,
     deadline: Option<LogicalDeadline>,
     eof: bool,
     closed: bool,
@@ -1966,6 +1979,7 @@ impl LiveAttempt {
             body,
             truncated,
             decoder,
+            idle_timer: StreamIdleTimer::new(),
             deadline: None,
             eof: false,
             closed: false,
