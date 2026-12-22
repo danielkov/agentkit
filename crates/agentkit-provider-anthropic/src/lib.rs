@@ -46,8 +46,8 @@ use agentkit_core::TurnCancellation;
 use agentkit_http::{
     Authentication, AuthenticationAttempt, AuthenticationProvider, BodyStream, Bytes, Http,
     HttpError, HttpResponse, LogicalDeadline, ResilienceConfig, StatusCode, StreamIdleTimer,
-    TruncatedStreamDetector, is_retryable_body_read, is_retryable_status, next_body_chunk_bounded,
-    run_bounded, sleep as resilience_sleep,
+    TruncatedStreamDetector, is_retryable_body_read, is_retryable_status, run_bounded,
+    sleep as resilience_sleep,
 };
 use agentkit_loop::{
     LoopError, ModelAdapter, ModelSession, ModelTurn, ModelTurnEvent, SessionConfig, TurnRequest,
@@ -317,21 +317,39 @@ impl ReplayRequest {
     }
 
     async fn read_response_text(&self, response: HttpResponse) -> Result<String, HttpError> {
+        const MAX_PREALLOC: usize = 16 * 1024 * 1024;
         let timeout = self.attempt_timeout();
         let idle = self
             .resilience
             .as_ref()
             .and_then(|config| config.stream_idle_timeout);
+        let hint = response
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|n| n.min(MAX_PREALLOC))
+            .unwrap_or(0);
         run_bounded(
             async {
                 let mut integrity = TruncatedStreamDetector::from_headers(response.headers());
                 let mut body = response.bytes_stream();
+                let mut idle_timer = StreamIdleTimer::new();
                 let mut bytes = Vec::new();
-                while let Some(chunk) =
-                    next_body_chunk_bounded(&mut body, idle, self.deadline.as_ref()).await?
+                while let Some(chunk) = idle_timer
+                    .next_chunk(&mut body, idle, self.deadline.as_ref())
+                    .await?
                 {
                     integrity.observe(&chunk);
-                    bytes.extend_from_slice(&chunk);
+                    if !chunk.is_empty() {
+                        let next_len = bytes.len().saturating_add(chunk.len());
+                        if next_len > bytes.capacity() && hint >= next_len {
+                            let target = hint.min(next_len.saturating_mul(2));
+                            bytes.reserve_exact(target.saturating_sub(bytes.len()));
+                        }
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    drop(chunk);
                 }
                 if self.resilience.is_some() {
                     integrity.finish()?;
@@ -362,9 +380,11 @@ impl ReplayRequest {
                 .min(Duration::from_secs(2));
             let inspect = async {
                 let mut body = response.bytes_stream();
+                let mut idle_timer = StreamIdleTimer::new();
                 let mut bytes = Vec::new();
-                while let Some(chunk) =
-                    next_body_chunk_bounded(&mut body, idle, self.deadline.as_ref()).await?
+                while let Some(chunk) = idle_timer
+                    .next_chunk(&mut body, idle, self.deadline.as_ref())
+                    .await?
                 {
                     if bytes.len().saturating_add(chunk.len()) > 64 * 1024 {
                         return Ok(None);
