@@ -1,6 +1,8 @@
 //! A session owns at most one leased socket. No lock is held across I/O.
 use super::*;
 use futures_util::{FutureExt, SinkExt, StreamExt};
+use serde::Deserialize;
+use std::borrow::Cow;
 use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{
@@ -175,22 +177,19 @@ impl Connection {
         })
     }
 
-    pub(super) fn observe(
+    pub(super) fn observe_event(
         &mut self,
-        chunk: &[u8],
+        kind: &str,
+        event: &Value,
         state: &ResponsesState,
         context: &ResponsesRequestContext,
     ) {
         let Some(checkpoint) = &mut self.checkpoint else {
             return;
         };
-        let Ok(mut event) = serde_json::from_slice::<Value>(chunk) else {
-            self.checkpoint = None;
-            return;
-        };
         let valid = (|| {
-            match event.get("type").and_then(Value::as_str) {
-                Some("response.completed") => {
+            match kind {
+                "response.completed" => {
                     let response = event.get("response")?;
                     if response
                         .get("status")
@@ -219,7 +218,7 @@ impl Connection {
                     }
                     checkpoint.completed = true;
                 }
-                Some("response.output_item.done") => {
+                "response.output_item.done" => {
                     let index = event.get("output_index")?.as_u64()?;
                     // The same representation the next real transcript produces:
                     // status/annotations and readable reasoning summaries are not
@@ -259,7 +258,6 @@ impl Connection {
             Some(())
         })()
         .is_some();
-        zeroize_encrypted_content(&mut event);
         if !valid {
             self.checkpoint = None;
         }
@@ -272,26 +270,52 @@ impl Connection {
     }
 
     pub(super) async fn recv(&mut self) -> Result<Option<agentkit_http::Bytes>, HttpError> {
+        #[derive(Deserialize)]
+        struct StaleCheck<'a> {
+            #[serde(default, borrow)]
+            response_id: Option<Cow<'a, str>>,
+            #[serde(default, borrow)]
+            response: Option<StaleResponseId<'a>>,
+        }
+
+        #[derive(Deserialize)]
+        struct StaleResponseId<'a> {
+            #[serde(default, borrow)]
+            id: Option<Cow<'a, str>>,
+        }
+
         // Bound control traffic as well as data, including peers that only ping.
         for _ in 0..128 {
             match self.stream.next().await {
                 Some(Ok(Message::Text(text))) => {
                     if !self.completed_ids.is_empty() {
-                        let mut value: Value = serde_json::from_str(&text)
-                            .map_err(|_| HttpError::Other("invalid WebSocket JSON".into()))?;
-                        let stale = value
-                            .pointer("/response/id")
-                            .or_else(|| value.get("response_id"))
-                            .and_then(Value::as_str)
-                            .is_some_and(|id| self.completed_ids.contains(id));
-                        zeroize_encrypted_content(&mut value);
+                        let stale = match serde_json::from_str::<StaleCheck<'_>>(&text) {
+                            Ok(check) => check
+                                .response
+                                .and_then(|r| r.id)
+                                .or(check.response_id)
+                                .is_some_and(|id| self.completed_ids.contains(id.as_ref())),
+                            Err(_) => {
+                                let mut value: Value =
+                                    serde_json::from_str(&text).map_err(|_| {
+                                        HttpError::Other("invalid WebSocket JSON".into())
+                                    })?;
+                                let stale = value
+                                    .pointer("/response/id")
+                                    .or_else(|| value.get("response_id"))
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|id| self.completed_ids.contains(id));
+                                zeroize_encrypted_content(&mut value);
+                                stale
+                            }
+                        };
                         if stale {
                             return Err(HttpError::Other(
                                 "stale Responses WebSocket response".into(),
                             ));
                         }
                     }
-                    return Ok(Some(agentkit_http::Bytes::copy_from_slice(text.as_bytes())));
+                    return Ok(Some(agentkit_http::Bytes::from(text)));
                 }
                 Some(Ok(Message::Ping(_))) => self
                     .stream

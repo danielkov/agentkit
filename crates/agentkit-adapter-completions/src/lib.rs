@@ -1087,12 +1087,9 @@ async fn next_streaming_event(
                     LoopError::Provider(format!("invalid UTF-8 in completions stream: {e}"))
                 })?;
                 for sse in events {
-                    for event in translator
-                        .handle(&sse, postprocess)
-                        .map_err(|e| LoopError::Provider(e.to_string()))?
-                    {
-                        pending.push_back(event);
-                    }
+                    translator
+                        .handle_into(&sse, postprocess, pending)
+                        .map_err(|e| LoopError::Provider(e.to_string()))?;
                 }
                 None
             }

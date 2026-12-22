@@ -9,16 +9,39 @@
 //! The translator does no I/O — it's driven from the consumer side by the
 //! streaming `AnthropicTurn` implementation in the crate root.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, VecDeque};
 
 use agentkit_core::{
     CustomPart, Delta, FinishReason, Item, ItemKind, MetadataMap, Part, PartId, PartKind,
     ReasoningPart, TextPart, ToolCallPart,
 };
 use agentkit_loop::{LoopError, ModelTurnEvent, ModelTurnResult, set_provider_finish_reasons};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub(crate) use crate::sse::{SseDecoder, SseEvent};
+
+#[derive(Deserialize)]
+struct BlockDeltaFrame<'a> {
+    index: usize,
+    #[serde(borrow)]
+    delta: BlockDeltaPayload<'a>,
+}
+
+#[derive(Deserialize)]
+struct BlockDeltaPayload<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Cow<'a, str>,
+    #[serde(default, borrow)]
+    text: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    thinking: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    signature: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    partial_json: Option<Cow<'a, str>>,
+}
 
 /// State tracked per `content_block` index while a block is in flight.
 #[derive(Debug)]
@@ -92,24 +115,50 @@ impl EventTranslator {
     /// Protocol errors (malformed JSON, missing required fields) are surfaced
     /// as [`LoopError::Provider`]. Known event kinds we don't care about
     /// (`ping`, unknown names) silently yield an empty vector.
+    #[cfg(test)]
     pub(crate) fn handle(&mut self, event: &SseEvent) -> Result<Vec<ModelTurnEvent>, LoopError> {
+        let mut out = VecDeque::new();
+        self.handle_into(event, &mut out)?;
+        Ok(out.into_iter().collect())
+    }
+
+    pub(crate) fn handle_into(
+        &mut self,
+        event: &SseEvent,
+        out: &mut VecDeque<ModelTurnEvent>,
+    ) -> Result<(), LoopError> {
         if self.finished {
-            return Ok(Vec::new());
+            return Ok(());
         }
         match event.name.as_str() {
-            "message_start" => self.on_message_start(&event.data),
-            "content_block_start" => self.on_block_start(&event.data),
-            "content_block_delta" => self.on_block_delta(&event.data),
-            "content_block_stop" => self.on_block_stop(&event.data),
-            "message_delta" => self.on_message_delta(&event.data),
-            "message_stop" => self.on_message_stop(),
+            "message_start" => {
+                out.extend(self.on_message_start(&event.data)?);
+                Ok(())
+            }
+            "content_block_start" => {
+                out.extend(self.on_block_start(&event.data)?);
+                Ok(())
+            }
+            "content_block_delta" => self.on_block_delta_into(&event.data, out),
+            "content_block_stop" => {
+                out.extend(self.on_block_stop(&event.data)?);
+                Ok(())
+            }
+            "message_delta" => {
+                out.extend(self.on_message_delta(&event.data)?);
+                Ok(())
+            }
+            "message_stop" => {
+                out.extend(self.on_message_stop()?);
+                Ok(())
+            }
             "error" => Err(
                 crate::context_length_error(&event.data, None).unwrap_or_else(|| {
                     LoopError::Provider(format!("Anthropic stream error: {}", event.data))
                 }),
             ),
-            "ping" | "" => Ok(Vec::new()),
-            _ => Ok(Vec::new()),
+            "ping" | "" => Ok(()),
+            _ => Ok(()),
         }
     }
 
@@ -245,7 +294,76 @@ impl EventTranslator {
         })])
     }
 
-    fn on_block_delta(&mut self, data: &str) -> Result<Vec<ModelTurnEvent>, LoopError> {
+    fn on_block_delta_into(
+        &mut self,
+        data: &str,
+        out: &mut VecDeque<ModelTurnEvent>,
+    ) -> Result<(), LoopError> {
+        if let Ok(frame) = serde_json::from_str::<BlockDeltaFrame<'_>>(data)
+            && matches!(
+                frame.delta.kind.as_ref(),
+                "text_delta"
+                    | "thinking_delta"
+                    | "signature_delta"
+                    | "input_json_delta"
+                    | "citations_delta"
+            )
+        {
+            let state = self
+                .blocks
+                .get_mut(&frame.index)
+                .ok_or_else(|| protocol("content_block_delta for unknown index"))?;
+
+            match (frame.delta.kind.as_ref(), state) {
+                ("text_delta", BlockState::Text { part_id, buffer }) => {
+                    if let Some(chunk) = frame.delta.text
+                        && !chunk.is_empty()
+                    {
+                        buffer.push_str(&chunk);
+                        out.push_back(ModelTurnEvent::Delta(Delta::AppendText {
+                            part_id: part_id.clone(),
+                            chunk: chunk.into_owned(),
+                        }));
+                    }
+                    return Ok(());
+                }
+                (
+                    "thinking_delta",
+                    BlockState::Reasoning {
+                        part_id, buffer, ..
+                    },
+                ) => {
+                    if let Some(chunk) = frame.delta.thinking
+                        && !chunk.is_empty()
+                    {
+                        buffer.push_str(&chunk);
+                        out.push_back(ModelTurnEvent::Delta(Delta::AppendText {
+                            part_id: part_id.clone(),
+                            chunk: chunk.into_owned(),
+                        }));
+                    }
+                    return Ok(());
+                }
+                ("signature_delta", BlockState::Reasoning { signature, .. }) => {
+                    if let Some(chunk) = frame.delta.signature {
+                        signature.push_str(&chunk);
+                    }
+                    return Ok(());
+                }
+                ("input_json_delta", BlockState::ToolUse { partial_input, .. }) => {
+                    if let Some(chunk) = frame.delta.partial_json {
+                        partial_input.push_str(&chunk);
+                    }
+                    return Ok(());
+                }
+                ("citations_delta", _) => return Ok(()),
+                (_, BlockState::Other { .. }) => {
+                    // Fall through to Value path so merge_unknown_delta sees full delta payload.
+                }
+                _ => return Ok(()),
+            }
+        }
+
         let value: Value = parse_json(data)?;
         let index = value
             .get("index")
@@ -265,7 +383,6 @@ impl EventTranslator {
             .get_mut(&index)
             .ok_or_else(|| protocol("content_block_delta for unknown index"))?;
 
-        let mut out = Vec::new();
         match (delta_type, state) {
             ("text_delta", BlockState::Text { part_id, buffer }) => {
                 let chunk = delta
@@ -274,7 +391,7 @@ impl EventTranslator {
                     .unwrap_or_default();
                 if !chunk.is_empty() {
                     buffer.push_str(chunk);
-                    out.push(ModelTurnEvent::Delta(Delta::AppendText {
+                    out.push_back(ModelTurnEvent::Delta(Delta::AppendText {
                         part_id: part_id.clone(),
                         chunk: chunk.to_string(),
                     }));
@@ -292,41 +409,30 @@ impl EventTranslator {
                     .unwrap_or_default();
                 if !chunk.is_empty() {
                     buffer.push_str(chunk);
-                    out.push(ModelTurnEvent::Delta(Delta::AppendText {
+                    out.push_back(ModelTurnEvent::Delta(Delta::AppendText {
                         part_id: part_id.clone(),
                         chunk: chunk.to_string(),
                     }));
                 }
             }
             ("signature_delta", BlockState::Reasoning { signature, .. }) => {
-                // Signatures are accumulated and attached at content_block_stop
-                // so the committed ReasoningPart round-trips correctly.
                 if let Some(chunk) = delta.get("signature").and_then(Value::as_str) {
                     signature.push_str(chunk);
                 }
             }
             ("input_json_delta", BlockState::ToolUse { partial_input, .. }) => {
-                // Anthropic streams tool input as chunked JSON text; we
-                // accumulate and parse at content_block_stop.
                 if let Some(chunk) = delta.get("partial_json").and_then(Value::as_str) {
                     partial_input.push_str(chunk);
                 }
             }
-            ("citations_delta", _) => {
-                // Citations are attached to text blocks as metadata; we
-                // currently drop them silently rather than invent an agentkit
-                // representation. They're also reflected in the final Item's
-                // block structure if the provider includes them there.
-            }
+            ("citations_delta", _) => {}
             (other, state) => {
-                // Defensive: unrecognized delta types on a known block we
-                // stash on Other/Custom blocks verbatim.
                 if let BlockState::Other { raw, .. } = state {
                     merge_unknown_delta(raw, other, delta);
                 }
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     fn on_block_stop(&mut self, data: &str) -> Result<Vec<ModelTurnEvent>, LoopError> {

@@ -748,7 +748,7 @@ async fn next_streaming_event(
                     LoopError::Provider(format!("invalid UTF-8 in Anthropic stream: {e}"))
                 })?;
                 for sse in records {
-                    pending.extend(translator.handle(&sse)?);
+                    translator.handle_into(&sse, pending)?;
                     // Tool input and signatures accumulate without emitting public events.
                     if matches!(
                         sse.name.as_str(),

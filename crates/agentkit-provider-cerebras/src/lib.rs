@@ -1075,12 +1075,9 @@ async fn next_streaming_event(
                     LoopError::Provider(format!("invalid UTF-8 in Cerebras stream: {e}"))
                 })?;
                 for sse in records {
-                    for event in translator
-                        .handle(&sse)
-                        .map_err(|e| LoopError::Provider(e.to_string()))?
-                    {
-                        pending.push_back(event);
-                    }
+                    translator
+                        .handle_into(&sse, pending)
+                        .map_err(|e| LoopError::Provider(e.to_string()))?;
                 }
                 None
             }

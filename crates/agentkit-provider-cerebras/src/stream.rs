@@ -6,17 +6,106 @@
 //! `data: [DONE]`. Errors arrive either as `event: error` frames or as
 //! unnamed frames whose JSON carries a top-level `error` key.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, VecDeque};
 
 use agentkit_core::{
     Delta, FinishReason, Item, ItemKind, MetadataMap, Part, PartId, PartKind, ReasoningPart,
     TextPart, ToolCallPart, Usage,
 };
 use agentkit_loop::{ModelTurnEvent, ModelTurnResult, set_provider_finish_reasons};
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::error::ResponseError;
 pub(crate) use crate::sse::{SseDecoder, SseEvent};
+
+struct OneOrMany<T> {
+    first: Option<T>,
+    rest: Vec<T>,
+}
+
+impl<T> OneOrMany<T> {
+    fn into_iter(self) -> impl Iterator<Item = T> {
+        self.first.into_iter().chain(self.rest)
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for OneOrMany<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct OneOrManyVisitor<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for OneOrManyVisitor<T> {
+            type Value = OneOrMany<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a sequence")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let first = seq.next_element()?;
+                let mut rest = Vec::new();
+                while let Some(elem) = seq.next_element()? {
+                    rest.push(elem);
+                }
+                Ok(OneOrMany { first, rest })
+            }
+        }
+        deserializer.deserialize_seq(OneOrManyVisitor(std::marker::PhantomData))
+    }
+}
+
+#[derive(Deserialize)]
+struct StreamChunk<'a> {
+    #[serde(default)]
+    error: Option<Value>,
+    #[serde(default)]
+    usage: Option<Value>,
+    #[serde(default, borrow)]
+    id: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    model: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    choices: Option<OneOrMany<StreamChoice<'a>>>,
+}
+
+#[derive(Deserialize)]
+struct StreamChoice<'a> {
+    #[serde(default)]
+    index: Option<u64>,
+    #[serde(default, borrow)]
+    delta: Option<StreamDelta<'a>>,
+    #[serde(default, borrow)]
+    finish_reason: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct StreamDelta<'a> {
+    #[serde(default, borrow)]
+    content: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    reasoning: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    tool_calls: Option<Vec<StreamToolCall<'a>>>,
+}
+
+#[derive(Deserialize)]
+struct StreamToolCall<'a> {
+    #[serde(default)]
+    index: Option<u64>,
+    #[serde(default, borrow)]
+    id: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    function: Option<StreamToolCallFunction<'a>>,
+}
+
+#[derive(Deserialize)]
+struct StreamToolCallFunction<'a> {
+    #[serde(default, borrow)]
+    name: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    arguments: Option<Cow<'a, str>>,
+}
 
 /// Per-choice assembly state.
 struct ChoiceState {
@@ -56,6 +145,7 @@ struct ToolCallAccum {
     id: Option<String>,
     name: Option<String>,
     arguments: String,
+    parsed_input: Option<Value>,
     emitted: bool,
 }
 
@@ -65,6 +155,7 @@ impl ToolCallAccum {
             id: None,
             name: None,
             arguments: String::new(),
+            parsed_input: None,
             emitted: false,
         }
     }
@@ -92,12 +183,23 @@ impl EventTranslator {
     }
 
     /// Translates a single SSE record into zero or more `ModelTurnEvent`s.
+    #[cfg(test)]
     pub(crate) fn handle(
         &mut self,
         event: &SseEvent,
     ) -> Result<Vec<ModelTurnEvent>, ResponseError> {
+        let mut out = VecDeque::new();
+        self.handle_into(event, &mut out)?;
+        Ok(out.into_iter().collect())
+    }
+
+    pub(crate) fn handle_into(
+        &mut self,
+        event: &SseEvent,
+        out: &mut VecDeque<ModelTurnEvent>,
+    ) -> Result<(), ResponseError> {
         if self.finished {
-            return Ok(Vec::new());
+            return Ok(());
         }
         // Error dispatch ----------------------------------------------------
         if event.name.as_deref() == Some("error") {
@@ -105,16 +207,131 @@ impl EventTranslator {
         }
         if event.name.is_some() && event.name.as_deref() != Some("error") {
             // Unknown named event — forward compat, silently ignore.
-            return Ok(Vec::new());
+            return Ok(());
         }
         // Terminator -------------------------------------------------------
         if event.data.trim() == "[DONE]" {
-            return Ok(self.finalize());
+            self.finalize_into(out);
+            return Ok(());
         }
-        // Parse the JSON payload -------------------------------------------
+
+        // Fast path for normal delta chunks without usage/error metadata.
+        if let Ok(chunk) = serde_json::from_str::<StreamChunk<'_>>(&event.data)
+            && chunk.error.is_none()
+            && chunk.usage.is_none()
+        {
+            return self.handle_typed(chunk, out);
+        }
+
+        // Fallback to full Value parsing for error/usage chunks or non-standard field shapes.
         let json: Value = serde_json::from_str(&event.data)
             .map_err(|e| ResponseError::Protocol(format!("invalid SSE JSON: {e}")))?;
+        self.handle_value(json, out)
+    }
 
+    fn handle_typed(
+        &mut self,
+        chunk: StreamChunk<'_>,
+        out: &mut VecDeque<ModelTurnEvent>,
+    ) -> Result<(), ResponseError> {
+        if let Some(id) = chunk.id
+            && self.message_id.is_none()
+        {
+            self.message_id = Some(id.into_owned());
+        }
+        if let Some(model) = chunk.model
+            && self.model.is_none()
+        {
+            self.model = Some(model.into_owned());
+        }
+
+        let Some(choices) = chunk.choices else {
+            return Ok(());
+        };
+        for choice in choices.into_iter() {
+            let index = choice.index.unwrap_or(0) as u32;
+            let state = self.choices.entry(index).or_insert_with(ChoiceState::new);
+            if let Some(delta) = choice.delta {
+                if let Some(content) = delta.content
+                    && !content.is_empty()
+                {
+                    if !state.content_open {
+                        state.content_open = true;
+                        let pid = PartId::new(format!("part-{index}-content"));
+                        state.content_part_id = Some(pid.clone());
+                        out.push_back(ModelTurnEvent::Delta(Delta::BeginPart {
+                            part_id: pid,
+                            kind: PartKind::Text,
+                        }));
+                    }
+                    state.content_buffer.push_str(&content);
+                    if let Some(pid) = &state.content_part_id {
+                        out.push_back(ModelTurnEvent::Delta(Delta::AppendText {
+                            part_id: pid.clone(),
+                            chunk: content.into_owned(),
+                        }));
+                    }
+                }
+
+                if let Some(reasoning) = delta.reasoning
+                    && !reasoning.is_empty()
+                {
+                    if !state.reasoning_open {
+                        state.reasoning_open = true;
+                        let pid = PartId::new(format!("part-{index}-reasoning"));
+                        state.reasoning_part_id = Some(pid.clone());
+                        out.push_back(ModelTurnEvent::Delta(Delta::BeginPart {
+                            part_id: pid,
+                            kind: PartKind::Reasoning,
+                        }));
+                    }
+                    state.reasoning_buffer.push_str(&reasoning);
+                    if let Some(pid) = &state.reasoning_part_id {
+                        out.push_back(ModelTurnEvent::Delta(Delta::AppendText {
+                            part_id: pid.clone(),
+                            chunk: reasoning.into_owned(),
+                        }));
+                    }
+                }
+
+                if let Some(tool_calls) = delta.tool_calls {
+                    for call in tool_calls {
+                        let idx = call.index.unwrap_or(0) as u32;
+                        let accum = state
+                            .tool_calls
+                            .entry(idx)
+                            .or_insert_with(ToolCallAccum::new);
+                        if let Some(id) = call.id {
+                            accum.id = Some(id.into_owned());
+                        }
+                        if let Some(function) = call.function {
+                            if let Some(name) = function.name {
+                                let existing = accum.name.get_or_insert_with(String::new);
+                                existing.push_str(&name);
+                            }
+                            if let Some(args) = function.arguments {
+                                accum.arguments.push_str(&args);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(reason) = choice.finish_reason {
+                state.finish_reason = Some(crate::response::map_finish_reason(reason.as_ref()));
+                state.finish_reason_raw = Some(reason.into_owned());
+                commit_choice(state, out);
+                flush_tool_calls(state, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_value(
+        &mut self,
+        json: Value,
+        out: &mut VecDeque<ModelTurnEvent>,
+    ) -> Result<(), ResponseError> {
         // Unnamed frames whose JSON has a top-level `error` key are treated
         // as terminal errors too.
         if let Some(err_obj) = json.get("error") {
@@ -153,9 +370,8 @@ impl EventTranslator {
             self.terminal_usage = Some(usage);
         }
 
-        let mut out = Vec::new();
         let Some(choices) = json.get("choices").and_then(Value::as_array) else {
-            return Ok(out);
+            return Ok(());
         };
         for choice in choices {
             let index = choice.get("index").and_then(Value::as_u64).unwrap_or(0) as u32;
@@ -170,14 +386,14 @@ impl EventTranslator {
                     state.content_open = true;
                     let pid = PartId::new(format!("part-{index}-content"));
                     state.content_part_id = Some(pid.clone());
-                    out.push(ModelTurnEvent::Delta(Delta::BeginPart {
+                    out.push_back(ModelTurnEvent::Delta(Delta::BeginPart {
                         part_id: pid,
                         kind: PartKind::Text,
                     }));
                 }
                 state.content_buffer.push_str(content);
                 if let Some(pid) = &state.content_part_id {
-                    out.push(ModelTurnEvent::Delta(Delta::AppendText {
+                    out.push_back(ModelTurnEvent::Delta(Delta::AppendText {
                         part_id: pid.clone(),
                         chunk: content.to_string(),
                     }));
@@ -192,14 +408,14 @@ impl EventTranslator {
                     state.reasoning_open = true;
                     let pid = PartId::new(format!("part-{index}-reasoning"));
                     state.reasoning_part_id = Some(pid.clone());
-                    out.push(ModelTurnEvent::Delta(Delta::BeginPart {
+                    out.push_back(ModelTurnEvent::Delta(Delta::BeginPart {
                         part_id: pid,
                         kind: PartKind::Reasoning,
                     }));
                 }
                 state.reasoning_buffer.push_str(reasoning);
                 if let Some(pid) = &state.reasoning_part_id {
-                    out.push(ModelTurnEvent::Delta(Delta::AppendText {
+                    out.push_back(ModelTurnEvent::Delta(Delta::AppendText {
                         part_id: pid.clone(),
                         chunk: reasoning.to_string(),
                     }));
@@ -233,15 +449,12 @@ impl EventTranslator {
             if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
                 state.finish_reason = Some(crate::response::map_finish_reason(reason));
                 state.finish_reason_raw = Some(reason.to_owned());
-                // Commit content/reasoning as soon as we see the finish.
-                out.extend(commit_choice(state));
-                // Flush any ready tool calls.
-                let flushed = flush_tool_calls(state)?;
-                out.extend(flushed);
+                commit_choice(state, out);
+                flush_tool_calls(state, out)?;
             }
         }
 
-        Ok(out)
+        Ok(())
     }
 
     /// True once the translator has emitted its terminal `Finished`.
@@ -269,15 +482,14 @@ impl EventTranslator {
         }
     }
 
-    fn finalize(&mut self) -> Vec<ModelTurnEvent> {
+    fn finalize_into(&mut self, events: &mut VecDeque<ModelTurnEvent>) {
         if self.finished {
-            return Vec::new();
+            return;
         }
         self.finished = true;
 
-        let mut events = Vec::new();
         if let Some(usage) = self.terminal_usage.clone() {
-            events.push(ModelTurnEvent::Usage(usage));
+            events.push_back(ModelTurnEvent::Usage(usage));
         }
 
         // Commit any still-open content/reasoning buffers and emit tool calls
@@ -285,26 +497,22 @@ impl EventTranslator {
         let mut aggregate_finish: Option<FinishReason> = None;
         let mut native_finish_reasons = Vec::new();
         let mut output_items: Vec<Item> = Vec::new();
-        for (_index, state) in std::mem::take(&mut self.choices) {
-            let mut state = state;
-            events.extend(commit_choice(&mut state));
-            match flush_tool_calls(&mut state) {
-                Ok(flushed) => events.extend(flushed),
-                Err(e) => {
-                    events.push(ModelTurnEvent::Finished(ModelTurnResult {
-                        finish_reason: FinishReason::Error,
-                        output_items: Vec::new(),
-                        usage: self.terminal_usage.clone(),
-                        metadata: {
-                            let mut m = MetadataMap::new();
-                            m.insert("cerebras.error".into(), Value::String(e.to_string()));
-                            m
-                        },
-                        model: self.model.clone(),
-                        response_id: self.message_id.clone(),
-                    }));
-                    return events;
-                }
+        for (_index, mut state) in std::mem::take(&mut self.choices) {
+            commit_choice(&mut state, events);
+            if let Err(e) = flush_tool_calls(&mut state, events) {
+                events.push_back(ModelTurnEvent::Finished(ModelTurnResult {
+                    finish_reason: FinishReason::Error,
+                    output_items: Vec::new(),
+                    usage: self.terminal_usage.take(),
+                    metadata: {
+                        let mut m = MetadataMap::new();
+                        m.insert("cerebras.error".into(), Value::String(e.to_string()));
+                        m
+                    },
+                    model: self.model.take(),
+                    response_id: self.message_id.take(),
+                }));
+                return;
             }
             if aggregate_finish.is_none() {
                 aggregate_finish = state.finish_reason.clone();
@@ -316,21 +524,23 @@ impl EventTranslator {
             let mut parts: Vec<Part> = Vec::new();
             if state.reasoning_emitted && !state.reasoning_buffer.is_empty() {
                 parts.push(Part::Reasoning(ReasoningPart::summary(
-                    state.reasoning_buffer.clone(),
+                    state.reasoning_buffer,
                 )));
             }
             if state.content_emitted && !state.content_buffer.is_empty() {
-                parts.push(Part::Text(TextPart::new(state.content_buffer.clone())));
+                parts.push(Part::Text(TextPart::new(state.content_buffer)));
             }
             for (_i, accum) in state.tool_calls {
                 if !accum.emitted {
                     continue;
                 }
-                let input: Value = if accum.arguments.trim().is_empty() {
-                    Value::Object(Default::default())
-                } else {
-                    serde_json::from_str(&accum.arguments).unwrap_or(Value::Null)
-                };
+                let input: Value = accum.parsed_input.unwrap_or_else(|| {
+                    if accum.arguments.trim().is_empty() {
+                        Value::Object(Default::default())
+                    } else {
+                        serde_json::from_str(&accum.arguments).unwrap_or(Value::Null)
+                    }
+                });
                 let id = accum.id.unwrap_or_default();
                 let name = accum.name.unwrap_or_default();
                 parts.push(Part::ToolCall(ToolCallPart::new(id, name, input)));
@@ -350,43 +560,42 @@ impl EventTranslator {
 
         let mut turn_metadata = MetadataMap::new();
         set_provider_finish_reasons(&mut turn_metadata, native_finish_reasons);
-        events.push(ModelTurnEvent::Finished(ModelTurnResult {
+        events.push_back(ModelTurnEvent::Finished(ModelTurnResult {
             finish_reason: aggregate_finish.unwrap_or(FinishReason::Completed),
             output_items,
-            usage: self.terminal_usage.clone(),
+            usage: self.terminal_usage.take(),
             metadata: turn_metadata,
-            model: self.model.clone(),
-            response_id: self.message_id.clone(),
+            model: self.model.take(),
+            response_id: self.message_id.take(),
         }));
-        events
     }
 }
 
 /// Emits `CommitPart` for any open content/reasoning buffers on a single
 /// choice. Idempotent — called both when `finish_reason` arrives mid-stream
 /// and again at `[DONE]`.
-fn commit_choice(state: &mut ChoiceState) -> Vec<ModelTurnEvent> {
-    let mut out = Vec::new();
+fn commit_choice(state: &mut ChoiceState, out: &mut VecDeque<ModelTurnEvent>) {
     if state.reasoning_open && !state.reasoning_emitted {
-        out.push(ModelTurnEvent::Delta(Delta::CommitPart {
+        out.push_back(ModelTurnEvent::Delta(Delta::CommitPart {
             part: Part::Reasoning(ReasoningPart::summary(state.reasoning_buffer.clone())),
         }));
         state.reasoning_emitted = true;
     }
     if state.content_open && !state.content_emitted {
-        out.push(ModelTurnEvent::Delta(Delta::CommitPart {
+        out.push_back(ModelTurnEvent::Delta(Delta::CommitPart {
             part: Part::Text(TextPart::new(state.content_buffer.clone())),
         }));
         state.content_emitted = true;
     }
-    out
 }
 
 /// Emits `ToolCall` events for every accumulator whose `arguments` buffer
 /// parses as JSON. Returns a `ResponseError::Protocol` if arguments fail to
 /// parse — we don't want to silently swallow a malformed tool invocation.
-fn flush_tool_calls(state: &mut ChoiceState) -> Result<Vec<ModelTurnEvent>, ResponseError> {
-    let mut out = Vec::new();
+fn flush_tool_calls(
+    state: &mut ChoiceState,
+    out: &mut VecDeque<ModelTurnEvent>,
+) -> Result<(), ResponseError> {
     for accum in state.tool_calls.values_mut() {
         if accum.emitted {
             continue;
@@ -400,16 +609,17 @@ fn flush_tool_calls(state: &mut ChoiceState) -> Result<Vec<ModelTurnEvent>, Resp
                 ))
             })?
         };
+        accum.parsed_input = Some(input.clone());
         let id = accum.id.clone().unwrap_or_default();
         let name = accum.name.clone().unwrap_or_default();
         let call = ToolCallPart::new(id, name, input);
         accum.emitted = true;
-        out.push(ModelTurnEvent::ToolCall(call.clone()));
-        out.push(ModelTurnEvent::Delta(Delta::CommitPart {
+        out.push_back(ModelTurnEvent::ToolCall(call.clone()));
+        out.push_back(ModelTurnEvent::Delta(Delta::CommitPart {
             part: Part::ToolCall(call),
         }));
     }
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]

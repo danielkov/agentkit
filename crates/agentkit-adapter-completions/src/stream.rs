@@ -1,6 +1,7 @@
 //! OpenAI-compatible SSE chunk translator.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use agentkit_core::{
@@ -8,6 +9,7 @@ use agentkit_core::{
     PartKind, ReasoningPart, TextPart, ToolCallPart, Usage,
 };
 use agentkit_loop::{ModelTurnEvent, ModelTurnResult, set_provider_finish_reasons};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::error::CompletionsError;
@@ -16,6 +18,117 @@ pub(crate) use crate::sse::{SseDecoder, SseEvent};
 
 pub(crate) type PostprocessResponse =
     Arc<dyn Fn(&mut Option<Usage>, &mut MetadataMap, &Value) + Send + Sync>;
+
+/// Inline storage for the common single-element JSON array (`choices`) without
+/// allocating a `Vec` on every streaming token.
+struct OneOrMany<T> {
+    first: Option<T>,
+    rest: Vec<T>,
+}
+
+impl<T> OneOrMany<T> {
+    fn into_iter(self) -> impl Iterator<Item = T> {
+        self.first.into_iter().chain(self.rest)
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for OneOrMany<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct OneOrManyVisitor<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for OneOrManyVisitor<T> {
+            type Value = OneOrMany<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a sequence")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let first = seq.next_element()?;
+                let mut rest = Vec::new();
+                while let Some(elem) = seq.next_element()? {
+                    rest.push(elem);
+                }
+                Ok(OneOrMany { first, rest })
+            }
+        }
+        deserializer.deserialize_seq(OneOrManyVisitor(std::marker::PhantomData))
+    }
+}
+
+#[derive(Deserialize)]
+struct StreamChunk<'a> {
+    #[serde(default)]
+    error: Option<Value>,
+    #[serde(default)]
+    status_code: Option<Value>,
+    #[serde(default, borrow)]
+    id: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    model: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    system_fingerprint: Option<Cow<'a, str>>,
+    #[serde(default)]
+    usage: Option<Value>,
+    #[serde(default, borrow)]
+    choices: Option<OneOrMany<StreamChoice<'a>>>,
+}
+
+#[derive(Deserialize)]
+struct StreamChoice<'a> {
+    #[serde(default)]
+    index: Option<u64>,
+    #[serde(default, borrow)]
+    delta: Option<StreamDelta<'a>>,
+    #[serde(default, borrow)]
+    finish_reason: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct StreamDelta<'a> {
+    #[serde(default, borrow)]
+    content: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    reasoning: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    reasoning_content: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    refusal: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    images: Option<Vec<StreamImage<'a>>>,
+    #[serde(default, borrow)]
+    tool_calls: Option<Vec<StreamToolCall<'a>>>,
+}
+
+#[derive(Deserialize)]
+struct StreamImage<'a> {
+    #[serde(default, borrow)]
+    image_url: Option<StreamImageUrl<'a>>,
+}
+
+#[derive(Deserialize)]
+struct StreamImageUrl<'a> {
+    #[serde(default, borrow)]
+    url: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct StreamToolCall<'a> {
+    #[serde(default)]
+    index: Option<u64>,
+    #[serde(default, borrow)]
+    id: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    function: Option<StreamToolCallFunction<'a>>,
+}
+
+#[derive(Deserialize)]
+struct StreamToolCallFunction<'a> {
+    #[serde(default, borrow)]
+    name: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    arguments: Option<Cow<'a, str>>,
+}
 
 struct ChoiceState {
     content_part_id: Option<PartId>,
@@ -61,6 +174,7 @@ struct ToolCallAccum {
     id: Option<String>,
     name: String,
     arguments: String,
+    parsed_input: Option<Value>,
     emitted: bool,
     part_id: PartId,
     open: bool,
@@ -72,6 +186,7 @@ impl ToolCallAccum {
             id: None,
             name: String::new(),
             arguments: String::new(),
+            parsed_input: None,
             emitted: false,
             part_id: PartId::new(format!("part-{choice_index}-tool-{tool_index}")),
             open: false,
@@ -102,27 +217,206 @@ impl EventTranslator {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn handle(
         &mut self,
         event: &SseEvent,
         postprocess: &PostprocessResponse,
     ) -> Result<Vec<ModelTurnEvent>, CompletionsError> {
+        let mut out = VecDeque::new();
+        self.handle_into(event, postprocess, &mut out)?;
+        Ok(out.into_iter().collect())
+    }
+
+    pub(crate) fn handle_into(
+        &mut self,
+        event: &SseEvent,
+        postprocess: &PostprocessResponse,
+        out: &mut VecDeque<ModelTurnEvent>,
+    ) -> Result<(), CompletionsError> {
         if self.finished {
-            return Ok(Vec::new());
+            return Ok(());
         }
         if event.name.as_deref() == Some("error") {
             return Err(parse_error_frame(&event.data));
         }
         if event.name.is_some() && event.name.as_deref() != Some("error") {
-            return Ok(Vec::new());
+            return Ok(());
         }
         if event.data.trim() == "[DONE]" {
-            return self.finalize(postprocess);
+            return self.finalize_into(postprocess, out);
+        }
+
+        if let Ok(chunk) = serde_json::from_str::<StreamChunk<'_>>(&event.data) {
+            return self.handle_typed(chunk, out);
         }
 
         let json: Value = serde_json::from_str(&event.data)
             .map_err(|e| CompletionsError::Protocol(format!("invalid SSE JSON: {e}")))?;
+        self.handle_value(json, out)
+    }
 
+    fn handle_typed(
+        &mut self,
+        chunk: StreamChunk<'_>,
+        out: &mut VecDeque<ModelTurnEvent>,
+    ) -> Result<(), CompletionsError> {
+        if let Some(error) = chunk.error {
+            return Err(parse_error_value(&error, chunk.status_code.as_ref()));
+        }
+        if let Some(id) = chunk.id
+            && self.message_id.is_none()
+        {
+            self.message_id = Some(id.into_owned());
+        }
+        if let Some(model) = chunk.model
+            && self.model.is_none()
+        {
+            self.model = Some(model.into_owned());
+        }
+        if let Some(fingerprint) = chunk.system_fingerprint {
+            if self.system_fingerprint.as_deref() != Some(fingerprint.as_ref()) {
+                self.system_fingerprint = Some(fingerprint.into_owned());
+            }
+        }
+        if let Some(raw_usage) = chunk.usage.filter(|usage| !usage.is_null()) {
+            let parsed = serde_json::from_value(raw_usage.clone())
+                .ok()
+                .and_then(|usage| response::map_usage(Some(usage)));
+            self.terminal_usage_raw = Some(raw_usage);
+            if parsed.is_some() {
+                self.terminal_usage = parsed;
+            }
+        }
+
+        let Some(choices) = chunk.choices else {
+            return Ok(());
+        };
+        for choice in choices.into_iter() {
+            let index = choice.index.unwrap_or(0) as u32;
+            let state = self.choices.entry(index).or_insert_with(ChoiceState::new);
+            if let Some(delta) = choice.delta {
+                if let Some(reasoning) = delta.reasoning.or(delta.reasoning_content)
+                    && !reasoning.is_empty()
+                {
+                    if !state.reasoning_open {
+                        state.reasoning_open = true;
+                        let part_id = PartId::new(format!("part-{index}-reasoning"));
+                        state.reasoning_part_id = Some(part_id.clone());
+                        out.push_back(ModelTurnEvent::Delta(Delta::BeginPart {
+                            part_id,
+                            kind: PartKind::Reasoning,
+                        }));
+                    }
+                    state.reasoning_buffer.push_str(&reasoning);
+                    if let Some(part_id) = &state.reasoning_part_id {
+                        out.push_back(ModelTurnEvent::Delta(Delta::AppendText {
+                            part_id: part_id.clone(),
+                            chunk: reasoning.into_owned(),
+                        }));
+                    }
+                }
+
+                if let Some(content) = delta.content
+                    && !content.is_empty()
+                {
+                    if !state.content_open {
+                        state.content_open = true;
+                        let part_id = PartId::new(format!("part-{index}-content"));
+                        state.content_part_id = Some(part_id.clone());
+                        out.push_back(ModelTurnEvent::Delta(Delta::BeginPart {
+                            part_id,
+                            kind: PartKind::Text,
+                        }));
+                    }
+                    state.content_buffer.push_str(&content);
+                    if let Some(part_id) = &state.content_part_id {
+                        out.push_back(ModelTurnEvent::Delta(Delta::AppendText {
+                            part_id: part_id.clone(),
+                            chunk: content.into_owned(),
+                        }));
+                    }
+                }
+
+                if let Some(refusal) = delta.refusal {
+                    state.refusal_buffer.push_str(&refusal);
+                }
+
+                if let Some(images) = delta.images {
+                    for image in images {
+                        let Some(url) = image.image_url.and_then(|iu| iu.url) else {
+                            continue;
+                        };
+                        let image_index = state.images.len();
+                        let part_id = PartId::new(format!("part-{index}-image-{image_index}"));
+                        let part = Part::Media(MediaPart {
+                            modality: Modality::Image,
+                            mime_type: "image/*".into(),
+                            data: DataRef::Uri(url.into_owned()),
+                            metadata: MetadataMap::new(),
+                        });
+                        out.push_back(ModelTurnEvent::Delta(Delta::BeginPart {
+                            part_id,
+                            kind: PartKind::Media,
+                        }));
+                        out.push_back(ModelTurnEvent::Delta(Delta::CommitPart {
+                            part: part.clone(),
+                        }));
+                        state.images.push(part);
+                    }
+                }
+
+                if let Some(tool_calls) = delta.tool_calls {
+                    for call in tool_calls {
+                        let tool_index = call.index.unwrap_or(0) as u32;
+                        let accum = state
+                            .tool_calls
+                            .entry(tool_index)
+                            .or_insert_with(|| ToolCallAccum::new(index, tool_index));
+                        if !accum.open {
+                            accum.open = true;
+                            out.push_back(ModelTurnEvent::Delta(Delta::BeginPart {
+                                part_id: accum.part_id.clone(),
+                                kind: PartKind::ToolCall,
+                            }));
+                        }
+                        if let Some(id) = call.id {
+                            accum.id = Some(id.into_owned());
+                        }
+                        if let Some(function) = call.function {
+                            if let Some(name) = function.name {
+                                accum.name.push_str(&name);
+                            }
+                            if let Some(arguments) = function.arguments
+                                && !arguments.is_empty()
+                            {
+                                accum.arguments.push_str(&arguments);
+                                out.push_back(ModelTurnEvent::Delta(Delta::AppendText {
+                                    part_id: accum.part_id.clone(),
+                                    chunk: arguments.into_owned(),
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(reason) = choice.finish_reason {
+                state.finish_reason = Some(response::map_finish_reason(Some(reason.as_ref())));
+                state.finish_reason_raw = Some(reason.into_owned());
+                commit_choice(state, out);
+                flush_tool_calls(state, out)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn handle_value(
+        &mut self,
+        json: Value,
+        out: &mut VecDeque<ModelTurnEvent>,
+    ) -> Result<(), CompletionsError> {
         if let Some(error) = json.get("error") {
             return Err(parse_error_value(error, json.get("status_code")));
         }
@@ -149,9 +443,8 @@ impl EventTranslator {
             }
         }
 
-        let mut out = Vec::new();
         let Some(choices) = json.get("choices").and_then(Value::as_array) else {
-            return Ok(out);
+            return Ok(());
         };
         for choice in choices {
             let index = choice.get("index").and_then(Value::as_u64).unwrap_or(0) as u32;
@@ -168,14 +461,14 @@ impl EventTranslator {
                     state.reasoning_open = true;
                     let part_id = PartId::new(format!("part-{index}-reasoning"));
                     state.reasoning_part_id = Some(part_id.clone());
-                    out.push(ModelTurnEvent::Delta(Delta::BeginPart {
+                    out.push_back(ModelTurnEvent::Delta(Delta::BeginPart {
                         part_id,
                         kind: PartKind::Reasoning,
                     }));
                 }
                 state.reasoning_buffer.push_str(reasoning);
                 if let Some(part_id) = &state.reasoning_part_id {
-                    out.push(ModelTurnEvent::Delta(Delta::AppendText {
+                    out.push_back(ModelTurnEvent::Delta(Delta::AppendText {
                         part_id: part_id.clone(),
                         chunk: reasoning.to_string(),
                     }));
@@ -189,14 +482,14 @@ impl EventTranslator {
                     state.content_open = true;
                     let part_id = PartId::new(format!("part-{index}-content"));
                     state.content_part_id = Some(part_id.clone());
-                    out.push(ModelTurnEvent::Delta(Delta::BeginPart {
+                    out.push_back(ModelTurnEvent::Delta(Delta::BeginPart {
                         part_id,
                         kind: PartKind::Text,
                     }));
                 }
                 state.content_buffer.push_str(content);
                 if let Some(part_id) = &state.content_part_id {
-                    out.push(ModelTurnEvent::Delta(Delta::AppendText {
+                    out.push_back(ModelTurnEvent::Delta(Delta::AppendText {
                         part_id: part_id.clone(),
                         chunk: content.to_string(),
                     }));
@@ -207,9 +500,6 @@ impl EventTranslator {
                 state.refusal_buffer.push_str(refusal);
             }
 
-            // De facto gateway convention for image output (see ResponseMessage::images
-            // in response.rs). Each chunk carries a complete image_url; emit Begin+Commit
-            // back-to-back since there's nothing to stream incrementally.
             if let Some(images) = delta.get("images").and_then(Value::as_array) {
                 for image in images {
                     let Some(url) = image.pointer("/image_url/url").and_then(Value::as_str) else {
@@ -223,11 +513,11 @@ impl EventTranslator {
                         data: DataRef::Uri(url.to_string()),
                         metadata: MetadataMap::new(),
                     });
-                    out.push(ModelTurnEvent::Delta(Delta::BeginPart {
+                    out.push_back(ModelTurnEvent::Delta(Delta::BeginPart {
                         part_id,
                         kind: PartKind::Media,
                     }));
-                    out.push(ModelTurnEvent::Delta(Delta::CommitPart {
+                    out.push_back(ModelTurnEvent::Delta(Delta::CommitPart {
                         part: part.clone(),
                     }));
                     state.images.push(part);
@@ -243,7 +533,7 @@ impl EventTranslator {
                         .or_insert_with(|| ToolCallAccum::new(index, tool_index));
                     if !accum.open {
                         accum.open = true;
-                        out.push(ModelTurnEvent::Delta(Delta::BeginPart {
+                        out.push_back(ModelTurnEvent::Delta(Delta::BeginPart {
                             part_id: accum.part_id.clone(),
                             kind: PartKind::ToolCall,
                         }));
@@ -259,7 +549,7 @@ impl EventTranslator {
                             && !arguments.is_empty()
                         {
                             accum.arguments.push_str(arguments);
-                            out.push(ModelTurnEvent::Delta(Delta::AppendText {
+                            out.push_back(ModelTurnEvent::Delta(Delta::AppendText {
                                 part_id: accum.part_id.clone(),
                                 chunk: arguments.to_string(),
                             }));
@@ -271,42 +561,58 @@ impl EventTranslator {
             if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
                 state.finish_reason_raw = Some(reason.to_string());
                 state.finish_reason = Some(response::map_finish_reason(Some(reason)));
-                out.extend(commit_choice(state));
-                out.extend(flush_tool_calls(state)?);
+                commit_choice(state, out);
+                flush_tool_calls(state, out)?;
             }
         }
 
-        Ok(out)
+        Ok(())
     }
 
     pub(crate) fn is_done(&self) -> bool {
         self.finished
     }
 
-    fn finalize(
+    fn finalize_into(
         &mut self,
         postprocess: &PostprocessResponse,
-    ) -> Result<Vec<ModelTurnEvent>, CompletionsError> {
+        events: &mut VecDeque<ModelTurnEvent>,
+    ) -> Result<(), CompletionsError> {
         if self.finished {
-            return Ok(Vec::new());
+            return Ok(());
         }
         self.finished = true;
 
-        let mut events = Vec::new();
         let mut output_items = Vec::new();
         let mut aggregate_finish: Option<FinishReason> = None;
         let mut native_finish_reasons = Vec::new();
         let mut raw_choices = Vec::new();
 
         for (index, mut state) in std::mem::take(&mut self.choices) {
-            events.extend(commit_choice(&mut state));
-            events.extend(flush_tool_calls(&mut state)?);
+            commit_choice(&mut state, events);
+            flush_tool_calls(&mut state, events)?;
             if aggregate_finish.is_none() {
                 aggregate_finish = state.finish_reason.clone();
             }
             if let Some(reason) = &state.finish_reason_raw {
                 native_finish_reasons.push(reason.clone());
             }
+
+            let images_raw: Vec<Value> = state
+                .images
+                .iter()
+                .filter_map(|p| match p {
+                    Part::Media(media) => match &media.data {
+                        DataRef::Uri(url) => Some(json!({
+                            "type": "image_url",
+                            "image_url": { "url": url },
+                        })),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect();
+
             let mut parts = Vec::new();
             if state.reasoning_emitted && !state.reasoning_buffer.is_empty() {
                 parts.push(Part::Reasoning(ReasoningPart::summary(
@@ -316,7 +622,7 @@ impl EventTranslator {
             if state.content_emitted && !state.content_buffer.is_empty() {
                 parts.push(Part::Text(TextPart::new(state.content_buffer.clone())));
             }
-            parts.extend(state.images.iter().cloned());
+            parts.extend(state.images);
             let mut raw_tool_calls = Vec::new();
             for (tool_index, accum) in state.tool_calls {
                 if !accum.emitted {
@@ -325,11 +631,11 @@ impl EventTranslator {
                 let id = accum
                     .id
                     .unwrap_or_else(|| format!("call-{index}-{tool_index}"));
-                let call = ToolCallPart::new(
-                    id.clone(),
-                    accum.name.clone(),
-                    response::parse_tool_arguments(&accum.arguments)?,
-                );
+                let parsed_input = match accum.parsed_input {
+                    Some(parsed) => parsed,
+                    None => response::parse_tool_arguments(&accum.arguments)?,
+                };
+                let call = ToolCallPart::new(id.clone(), accum.name.clone(), parsed_input);
                 parts.push(Part::ToolCall(call));
                 raw_tool_calls.push(json!({
                     "id": id,
@@ -343,34 +649,15 @@ impl EventTranslator {
 
             let mut raw_message = serde_json::Map::new();
             raw_message.insert("role".into(), Value::String("assistant".into()));
-            raw_message.insert(
-                "content".into(),
-                Value::String(state.content_buffer.clone()),
-            );
+            raw_message.insert("content".into(), Value::String(state.content_buffer));
             if !state.reasoning_buffer.is_empty() {
                 raw_message.insert("reasoning".into(), Value::String(state.reasoning_buffer));
             }
             if !state.refusal_buffer.is_empty() {
                 raw_message.insert("refusal".into(), Value::String(state.refusal_buffer));
             }
-            if !state.images.is_empty() {
-                let images_raw: Vec<Value> = state
-                    .images
-                    .iter()
-                    .filter_map(|p| match p {
-                        Part::Media(media) => match &media.data {
-                            DataRef::Uri(url) => Some(json!({
-                                "type": "image_url",
-                                "image_url": { "url": url },
-                            })),
-                            _ => None,
-                        },
-                        _ => None,
-                    })
-                    .collect();
-                if !images_raw.is_empty() {
-                    raw_message.insert("images".into(), Value::Array(images_raw));
-                }
+            if !images_raw.is_empty() {
+                raw_message.insert("images".into(), Value::Array(images_raw));
             }
             if !raw_tool_calls.is_empty() {
                 raw_message.insert("tool_calls".into(), Value::Array(raw_tool_calls));
@@ -395,26 +682,26 @@ impl EventTranslator {
         }
 
         let raw = self.synthetic_raw_response(raw_choices);
-        let mut usage = self.terminal_usage.clone();
+        let mut usage = self.terminal_usage.take();
         let mut metadata = MetadataMap::new();
         postprocess(&mut usage, &mut metadata, &raw);
 
         if let Some(usage) = usage.clone() {
-            events.push(ModelTurnEvent::Usage(usage.clone()));
+            events.push_back(ModelTurnEvent::Usage(usage));
         }
         for item in &mut output_items {
             item.metadata = metadata.clone();
         }
         set_provider_finish_reasons(&mut metadata, native_finish_reasons);
-        events.push(ModelTurnEvent::Finished(ModelTurnResult {
+        events.push_back(ModelTurnEvent::Finished(ModelTurnResult {
             finish_reason: aggregate_finish.unwrap_or(FinishReason::Completed),
             output_items,
             usage,
             metadata,
-            model: self.model.clone(),
-            response_id: self.message_id.clone(),
+            model: self.model.take(),
+            response_id: self.message_id.take(),
         }));
-        Ok(events)
+        Ok(())
     }
 
     fn synthetic_raw_response(&self, choices: Vec<Value>) -> Value {
@@ -439,25 +726,25 @@ impl EventTranslator {
     }
 }
 
-fn commit_choice(state: &mut ChoiceState) -> Vec<ModelTurnEvent> {
-    let mut out = Vec::new();
+fn commit_choice(state: &mut ChoiceState, out: &mut VecDeque<ModelTurnEvent>) {
     if state.reasoning_open && !state.reasoning_emitted {
-        out.push(ModelTurnEvent::Delta(Delta::CommitPart {
+        out.push_back(ModelTurnEvent::Delta(Delta::CommitPart {
             part: Part::Reasoning(ReasoningPart::summary(state.reasoning_buffer.clone())),
         }));
         state.reasoning_emitted = true;
     }
     if state.content_open && !state.content_emitted {
-        out.push(ModelTurnEvent::Delta(Delta::CommitPart {
+        out.push_back(ModelTurnEvent::Delta(Delta::CommitPart {
             part: Part::Text(TextPart::new(state.content_buffer.clone())),
         }));
         state.content_emitted = true;
     }
-    out
 }
 
-fn flush_tool_calls(state: &mut ChoiceState) -> Result<Vec<ModelTurnEvent>, CompletionsError> {
-    let mut out = Vec::new();
+fn flush_tool_calls(
+    state: &mut ChoiceState,
+    out: &mut VecDeque<ModelTurnEvent>,
+) -> Result<(), CompletionsError> {
     for accum in state.tool_calls.values_mut() {
         if accum.emitted {
             continue;
@@ -468,14 +755,15 @@ fn flush_tool_calls(state: &mut ChoiceState) -> Result<Vec<ModelTurnEvent>, Comp
         } else {
             &accum.arguments
         })?;
+        accum.parsed_input = Some(input.clone());
         let call = ToolCallPart::new(id, accum.name.clone(), input);
         accum.emitted = true;
-        out.push(ModelTurnEvent::ToolCall(call.clone()));
-        out.push(ModelTurnEvent::Delta(Delta::CommitPart {
+        out.push_back(ModelTurnEvent::ToolCall(call.clone()));
+        out.push_back(ModelTurnEvent::Delta(Delta::CommitPart {
             part: Part::ToolCall(call),
         }));
     }
-    Ok(out)
+    Ok(())
 }
 
 fn parse_error_frame(data: &str) -> CompletionsError {
@@ -649,5 +937,25 @@ mod tests {
         });
         let item = &finished.unwrap().output_items[0];
         assert_eq!(item.metadata["model"], "m");
+    }
+
+    #[test]
+    fn non_standard_field_types_fall_back_cleanly() {
+        // A gateway sending a non-string `content` alongside a valid chunk must
+        // fall back to the Value path rather than failing the stream.
+        let stream = concat!(
+            "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":123}}]}\n\n",
+            "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let events = translate(stream).unwrap();
+        let text: String = events
+            .iter()
+            .filter_map(|e| match e {
+                ModelTurnEvent::Delta(Delta::AppendText { chunk, .. }) => Some(chunk.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "ok");
     }
 }

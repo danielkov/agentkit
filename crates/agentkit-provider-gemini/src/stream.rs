@@ -5,16 +5,111 @@
 //! chunks arrive incrementally; `functionCall` parts arrive complete; the final
 //! chunk carries `finishReason` and cumulative `usageMetadata`.
 
+use std::borrow::Cow;
+use std::collections::VecDeque;
+
 use agentkit_core::{
     Delta, FinishReason, Item, ItemKind, MetadataMap, Part, PartId, PartKind, ReasoningPart,
     TextPart,
 };
 use agentkit_loop::{LoopError, ModelTurnEvent, ModelTurnResult, set_provider_finish_reasons};
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::response::{map_finish_reason, next_synthetic_turn_namespace, parse_part};
 pub(crate) use crate::sse::{SseDecoder, SseEvent};
 use crate::usage::UsageSnapshot;
+
+struct OneOrMany<T> {
+    first: Option<T>,
+    rest: Vec<T>,
+}
+
+impl<T> OneOrMany<T> {
+    fn first(&self) -> Option<&T> {
+        self.first.as_ref()
+    }
+    fn iter(&self) -> impl Iterator<Item = &T> {
+        self.first.iter().chain(self.rest.iter())
+    }
+    fn into_iter(self) -> impl Iterator<Item = T> {
+        self.first.into_iter().chain(self.rest)
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for OneOrMany<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct OneOrManyVisitor<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for OneOrManyVisitor<T> {
+            type Value = OneOrMany<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a sequence")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let first = seq.next_element()?;
+                let mut rest = Vec::new();
+                while let Some(elem) = seq.next_element()? {
+                    rest.push(elem);
+                }
+                Ok(OneOrMany { first, rest })
+            }
+        }
+        deserializer.deserialize_seq(OneOrManyVisitor(std::marker::PhantomData))
+    }
+}
+
+#[derive(Deserialize)]
+struct GeminiStreamChunk<'a> {
+    #[serde(default)]
+    error: Option<Value>,
+    #[serde(default, rename = "responseId", borrow)]
+    response_id: Option<Cow<'a, str>>,
+    #[serde(default, rename = "modelVersion", borrow)]
+    model_version: Option<Cow<'a, str>>,
+    #[serde(default, rename = "promptFeedback")]
+    prompt_feedback: Option<Value>,
+    #[serde(default, rename = "usageMetadata")]
+    usage_metadata: Option<Value>,
+    #[serde(default, borrow)]
+    candidates: Option<OneOrMany<GeminiCandidateFast<'a>>>,
+}
+
+#[derive(Deserialize)]
+struct GeminiCandidateFast<'a> {
+    #[serde(default, borrow)]
+    content: Option<GeminiContentFast<'a>>,
+    #[serde(default, rename = "finishReason", borrow)]
+    finish_reason: Option<Cow<'a, str>>,
+    #[serde(default, rename = "groundingMetadata")]
+    grounding_metadata: Option<Value>,
+    #[serde(default, rename = "urlContextMetadata")]
+    url_context_metadata: Option<Value>,
+    #[serde(default, rename = "safetyRatings")]
+    safety_ratings: Option<Value>,
+    #[serde(default, rename = "citationMetadata")]
+    citation_metadata: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct GeminiContentFast<'a> {
+    #[serde(default, borrow)]
+    parts: Option<OneOrMany<GeminiPartFast<'a>>>,
+}
+
+#[derive(Deserialize)]
+struct GeminiPartFast<'a> {
+    #[serde(default, borrow)]
+    text: Option<Cow<'a, str>>,
+    #[serde(default)]
+    thought: Option<bool>,
+    #[serde(default, rename = "thoughtSignature")]
+    thought_signature: Option<Value>,
+    #[serde(default, rename = "functionCall")]
+    function_call: Option<Value>,
+}
 
 enum ActivePart {
     Text { part_id: PartId, buffer: String },
@@ -65,14 +160,36 @@ impl EventTranslator {
     }
 
     /// Consumes a single decoded SSE event and produces zero or more `ModelTurnEvent`s.
+    #[cfg(test)]
     pub(crate) fn handle(&mut self, event: &SseEvent) -> Result<Vec<ModelTurnEvent>, LoopError> {
+        let mut events = VecDeque::new();
+        self.handle_into(event, &mut events)?;
+        Ok(events.into_iter().collect())
+    }
+
+    pub(crate) fn handle_into(
+        &mut self,
+        event: &SseEvent,
+        events: &mut VecDeque<ModelTurnEvent>,
+    ) -> Result<(), LoopError> {
         if self.finished {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let trimmed = event.data.trim();
         if trimmed.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
+
+        if let Ok(chunk) = serde_json::from_str::<GeminiStreamChunk<'_>>(trimmed)
+            && chunk.error.is_none()
+            && chunk.prompt_feedback.is_none()
+            && chunk.usage_metadata.is_none()
+            && Self::is_plain_text_chunk(&chunk)
+        {
+            self.handle_fast_chunk(chunk, events);
+            return Ok(());
+        }
+
         let raw: Value = serde_json::from_str(trimmed)
             .map_err(|e| LoopError::Provider(format!("invalid Gemini SSE JSON: {e}")))?;
 
@@ -88,12 +205,14 @@ impl EventTranslator {
             ));
         }
 
-        let mut events = Vec::new();
-
-        if let Some(id) = raw.get("responseId").and_then(Value::as_str) {
+        if let Some(id) = raw.get("responseId").and_then(Value::as_str)
+            && self.response_id.as_deref() != Some(id)
+        {
             self.response_id = Some(id.to_string());
         }
-        if let Some(model) = raw.get("modelVersion").and_then(Value::as_str) {
+        if let Some(model) = raw.get("modelVersion").and_then(Value::as_str)
+            && self.model.as_deref() != Some(model)
+        {
             self.model = Some(model.to_string());
             self.metadata
                 .insert("gemini.model_version".into(), Value::String(model.into()));
@@ -140,7 +259,7 @@ impl EventTranslator {
                 .and_then(Value::as_array)
             {
                 for raw_part in parts {
-                    self.handle_part(raw_part, &mut events)?;
+                    self.handle_part(raw_part, events)?;
                 }
             }
 
@@ -155,22 +274,139 @@ impl EventTranslator {
             }
         }
 
-        Ok(events)
+        Ok(())
+    }
+
+    fn is_plain_text_chunk(chunk: &GeminiStreamChunk<'_>) -> bool {
+        let Some(candidate) = chunk.candidates.as_ref().and_then(OneOrMany::first) else {
+            return true;
+        };
+        if candidate.grounding_metadata.is_some()
+            || candidate.url_context_metadata.is_some()
+            || candidate.safety_ratings.is_some()
+            || candidate.citation_metadata.is_some()
+        {
+            return false;
+        }
+        let Some(parts) = candidate.content.as_ref().and_then(|c| c.parts.as_ref()) else {
+            return true;
+        };
+        parts.iter().all(|part| {
+            part.text.is_some() && part.thought_signature.is_none() && part.function_call.is_none()
+        })
+    }
+
+    fn handle_fast_chunk(
+        &mut self,
+        chunk: GeminiStreamChunk<'_>,
+        events: &mut VecDeque<ModelTurnEvent>,
+    ) {
+        if let Some(id) = chunk.response_id
+            && self.response_id.as_deref() != Some(id.as_ref())
+        {
+            self.response_id = Some(id.into_owned());
+        }
+        if let Some(model) = chunk.model_version
+            && self.model.as_deref() != Some(model.as_ref())
+        {
+            let owned = model.into_owned();
+            self.metadata
+                .insert("gemini.model_version".into(), Value::String(owned.clone()));
+            self.model = Some(owned);
+        }
+        if let Some(candidate) = chunk.candidates.and_then(|c| c.first) {
+            if let Some(parts) = candidate.content.and_then(|c| c.parts) {
+                for part in parts.into_iter() {
+                    let thought = part.thought.unwrap_or(false);
+                    if let Some(text) = part.text {
+                        self.push_incremental_text(thought, text, events);
+                    }
+                }
+            }
+            if let Some(reason) = candidate.finish_reason
+                && !reason.is_empty()
+                && reason.as_ref() != "FINISH_REASON_UNSPECIFIED"
+            {
+                let owned = reason.into_owned();
+                self.metadata
+                    .insert("gemini.finish_reason".into(), Value::String(owned.clone()));
+                self.provider_finish_reason = Some(owned);
+                self.saw_terminal_signal = true;
+            }
+        }
+    }
+
+    fn push_incremental_text(
+        &mut self,
+        thought: bool,
+        chunk: Cow<'_, str>,
+        events: &mut VecDeque<ModelTurnEvent>,
+    ) {
+        if thought {
+            if !matches!(self.active, Some(ActivePart::Reasoning { .. })) {
+                self.flush_active(events);
+                let part_id = self.alloc_part_id();
+                events.push_back(ModelTurnEvent::Delta(Delta::BeginPart {
+                    part_id: part_id.clone(),
+                    kind: PartKind::Reasoning,
+                }));
+                self.active = Some(ActivePart::Reasoning {
+                    part_id,
+                    buffer: String::new(),
+                });
+            }
+            if let Some(ActivePart::Reasoning { part_id, buffer }) = &mut self.active
+                && !chunk.is_empty()
+            {
+                buffer.push_str(&chunk);
+                events.push_back(ModelTurnEvent::Delta(Delta::AppendText {
+                    part_id: part_id.clone(),
+                    chunk: chunk.into_owned(),
+                }));
+            }
+        } else {
+            if !matches!(self.active, Some(ActivePart::Text { .. })) {
+                self.flush_active(events);
+                let part_id = self.alloc_part_id();
+                events.push_back(ModelTurnEvent::Delta(Delta::BeginPart {
+                    part_id: part_id.clone(),
+                    kind: PartKind::Text,
+                }));
+                self.active = Some(ActivePart::Text {
+                    part_id,
+                    buffer: String::new(),
+                });
+            }
+            if let Some(ActivePart::Text { part_id, buffer }) = &mut self.active
+                && !chunk.is_empty()
+            {
+                buffer.push_str(&chunk);
+                events.push_back(ModelTurnEvent::Delta(Delta::AppendText {
+                    part_id: part_id.clone(),
+                    chunk: chunk.into_owned(),
+                }));
+            }
+        }
     }
 
     /// Finalizes the stream at EOF once a terminal signal (`finishReason` or
     /// `promptFeedback.blockReason`) has been observed.
     pub(crate) fn finalize(&mut self) -> Vec<ModelTurnEvent> {
+        let mut events = VecDeque::new();
+        self.finalize_into(&mut events);
+        events.into_iter().collect()
+    }
+
+    pub(crate) fn finalize_into(&mut self, events: &mut VecDeque<ModelTurnEvent>) {
         if self.finished {
-            return Vec::new();
+            return;
         }
         self.finished = true;
-        let mut events = Vec::new();
-        self.flush_active(&mut events);
+        self.flush_active(events);
 
         let usage = self.usage.as_ref().map(UsageSnapshot::to_usage);
         if let Some(u) = usage.clone() {
-            events.push(ModelTurnEvent::Usage(u));
+            events.push_back(ModelTurnEvent::Usage(u));
         }
 
         let has_tool_calls = self
@@ -195,38 +431,33 @@ impl EventTranslator {
                 id: self.response_id.clone().map(Into::into),
                 kind: ItemKind::Assistant,
                 parts: std::mem::take(&mut self.committed_parts),
-                metadata: self.metadata.clone(),
+                metadata: std::mem::take(&mut self.metadata),
                 usage: None,
                 finish_reason: None,
                 created_at: None,
             }]
         };
 
-        events.push(ModelTurnEvent::Finished(ModelTurnResult {
+        events.push_back(ModelTurnEvent::Finished(ModelTurnResult {
             finish_reason,
             output_items,
             usage,
             metadata: turn_metadata,
-            model: self.model.clone(),
-            response_id: self.response_id.clone(),
+            model: self.model.take(),
+            response_id: self.response_id.take(),
         }));
-
-        events
     }
 
     fn handle_part(
         &mut self,
         raw_part: &Value,
-        events: &mut Vec<ModelTurnEvent>,
+        events: &mut VecDeque<ModelTurnEvent>,
     ) -> Result<(), LoopError> {
         let thought = raw_part
             .get("thought")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let signature = raw_part
-            .get("thoughtSignature")
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        let signature = raw_part.get("thoughtSignature").and_then(Value::as_str);
 
         // Incremental unsigned reasoning text (coalesced into active part).
         // Signed reasoning parts are kept separate to preserve exact part boundaries.
@@ -234,27 +465,7 @@ impl EventTranslator {
             && signature.is_none()
             && let Some(chunk) = raw_part.get("text").and_then(Value::as_str)
         {
-            if !matches!(self.active, Some(ActivePart::Reasoning { .. })) {
-                self.flush_active(events);
-                let part_id = self.alloc_part_id();
-                events.push(ModelTurnEvent::Delta(Delta::BeginPart {
-                    part_id: part_id.clone(),
-                    kind: PartKind::Reasoning,
-                }));
-                self.active = Some(ActivePart::Reasoning {
-                    part_id,
-                    buffer: String::new(),
-                });
-            }
-            if let Some(ActivePart::Reasoning { part_id, buffer }) = &mut self.active
-                && !chunk.is_empty()
-            {
-                buffer.push_str(chunk);
-                events.push(ModelTurnEvent::Delta(Delta::AppendText {
-                    part_id: part_id.clone(),
-                    chunk: chunk.to_string(),
-                }));
-            }
+            self.push_incremental_text(true, Cow::Borrowed(chunk), events);
             return Ok(());
         }
 
@@ -265,27 +476,7 @@ impl EventTranslator {
             && raw_part.get("functionCall").is_none()
             && let Some(chunk) = raw_part.get("text").and_then(Value::as_str)
         {
-            if !matches!(self.active, Some(ActivePart::Text { .. })) {
-                self.flush_active(events);
-                let part_id = self.alloc_part_id();
-                events.push(ModelTurnEvent::Delta(Delta::BeginPart {
-                    part_id: part_id.clone(),
-                    kind: PartKind::Text,
-                }));
-                self.active = Some(ActivePart::Text {
-                    part_id,
-                    buffer: String::new(),
-                });
-            }
-            if let Some(ActivePart::Text { part_id, buffer }) = &mut self.active
-                && !chunk.is_empty()
-            {
-                buffer.push_str(chunk);
-                events.push(ModelTurnEvent::Delta(Delta::AppendText {
-                    part_id: part_id.clone(),
-                    chunk: chunk.to_string(),
-                }));
-            }
+            self.push_incremental_text(false, Cow::Borrowed(chunk), events);
             return Ok(());
         }
 
@@ -298,12 +489,12 @@ impl EventTranslator {
             match &part {
                 Part::Text(t) => {
                     let part_id = self.alloc_part_id();
-                    events.push(ModelTurnEvent::Delta(Delta::BeginPart {
+                    events.push_back(ModelTurnEvent::Delta(Delta::BeginPart {
                         part_id: part_id.clone(),
                         kind: PartKind::Text,
                     }));
                     if !t.text.is_empty() {
-                        events.push(ModelTurnEvent::Delta(Delta::AppendText {
+                        events.push_back(ModelTurnEvent::Delta(Delta::AppendText {
                             part_id,
                             chunk: t.text.clone(),
                         }));
@@ -311,25 +502,25 @@ impl EventTranslator {
                 }
                 Part::Reasoning(r) => {
                     let part_id = self.alloc_part_id();
-                    events.push(ModelTurnEvent::Delta(Delta::BeginPart {
+                    events.push_back(ModelTurnEvent::Delta(Delta::BeginPart {
                         part_id: part_id.clone(),
                         kind: PartKind::Reasoning,
                     }));
                     if let Some(summary) = &r.summary
                         && !summary.is_empty()
                     {
-                        events.push(ModelTurnEvent::Delta(Delta::AppendText {
+                        events.push_back(ModelTurnEvent::Delta(Delta::AppendText {
                             part_id,
                             chunk: summary.clone(),
                         }));
                     }
                 }
                 Part::ToolCall(call) => {
-                    events.push(ModelTurnEvent::ToolCall(call.clone()));
+                    events.push_back(ModelTurnEvent::ToolCall(call.clone()));
                 }
                 _ => {}
             }
-            events.push(ModelTurnEvent::Delta(Delta::CommitPart {
+            events.push_back(ModelTurnEvent::Delta(Delta::CommitPart {
                 part: part.clone(),
             }));
             self.committed_parts.push(part);
@@ -337,7 +528,7 @@ impl EventTranslator {
         Ok(())
     }
 
-    fn flush_active(&mut self, events: &mut Vec<ModelTurnEvent>) {
+    fn flush_active(&mut self, events: &mut VecDeque<ModelTurnEvent>) {
         let Some(active) = self.active.take() else {
             return;
         };
@@ -345,7 +536,7 @@ impl EventTranslator {
             ActivePart::Text { buffer, .. } => Part::Text(TextPart::new(buffer)),
             ActivePart::Reasoning { buffer, .. } => Part::Reasoning(ReasoningPart::summary(buffer)),
         };
-        events.push(ModelTurnEvent::Delta(Delta::CommitPart {
+        events.push_back(ModelTurnEvent::Delta(Delta::CommitPart {
             part: part.clone(),
         }));
         self.committed_parts.push(part);
@@ -459,7 +650,7 @@ mod tests {
     #[test]
     fn preserves_part_boundaries_for_streamed_thought_signatures() {
         let mut translator = EventTranslator::new();
-        let mut events = Vec::new();
+        let mut events = VecDeque::new();
         translator
             .handle_part(&json!({ "text": "Answer" }), &mut events)
             .unwrap();
