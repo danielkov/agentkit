@@ -616,11 +616,9 @@ pub enum ModelTurnEvent {
 ///
 /// ```rust,no_run
 /// use agentkit_loop::{ModelAdapter, ModelSession, SessionConfig, LoopError};
-/// use async_trait::async_trait;
 ///
 /// struct MyAdapter;
 ///
-/// #[async_trait]
 /// impl ModelAdapter for MyAdapter {
 ///     type Session = MySession;
 ///
@@ -630,18 +628,15 @@ pub enum ModelTurnEvent {
 ///     }
 /// }
 /// # struct MySession;
-/// # #[async_trait]
 /// # impl ModelSession for MySession {
 /// #     type Turn = MyTurn;
-/// #     async fn begin_turn(&mut self, _r: agentkit_loop::TurnRequest, _c: Option<agentkit_core::TurnCancellation>) -> Result<MyTurn, LoopError> { todo!() }
+/// #     async fn begin_turn(&mut self, _r: agentkit_loop::TurnRequest, _c: Option<&agentkit_core::TurnCancellation>) -> Result<MyTurn, LoopError> { todo!() }
 /// # }
 /// # struct MyTurn;
-/// # #[async_trait]
 /// # impl agentkit_loop::ModelTurn for MyTurn {
-/// #     async fn next_event(&mut self, _c: Option<agentkit_core::TurnCancellation>) -> Result<Option<agentkit_loop::ModelTurnEvent>, LoopError> { todo!() }
+/// #     async fn next_event(&mut self, _c: Option<&agentkit_core::TurnCancellation>) -> Result<Option<agentkit_loop::ModelTurnEvent>, LoopError> { todo!() }
 /// # }
 /// ```
-#[async_trait]
 pub trait ModelAdapter: Send + Sync {
     /// The session type produced by this adapter.
     type Session: ModelSession;
@@ -651,7 +646,10 @@ pub trait ModelAdapter: Send + Sync {
     /// # Errors
     ///
     /// Returns [`LoopError`] if the provider connection or initialisation fails.
-    async fn start_session(&self, config: SessionConfig) -> Result<Self::Session, LoopError>;
+    fn start_session(
+        &self,
+        config: SessionConfig,
+    ) -> impl std::future::Future<Output = Result<Self::Session, LoopError>> + Send;
 
     /// Name of the underlying model provider, when known.
     ///
@@ -670,7 +668,6 @@ pub trait ModelAdapter: Send + Sync {
 /// lifetime of the [`LoopDriver`].  Each call to [`begin_turn`](ModelSession::begin_turn)
 /// hands the full transcript to the model and returns a streaming
 /// [`ModelTurn`].
-#[async_trait]
 pub trait ModelSession: Send {
     /// Provider minimum delay for retrying the most recent failed `begin_turn`.
     /// Return `None` when that failure supplied no delay.
@@ -697,11 +694,11 @@ pub trait ModelSession: Send {
     ///
     /// Returns [`LoopError::Cancelled`] when the turn is cancelled, or a
     /// provider-specific error wrapped in [`LoopError`].
-    async fn begin_turn(
+    fn begin_turn(
         &mut self,
         request: TurnRequest,
-        cancellation: Option<TurnCancellation>,
-    ) -> Result<Self::Turn, LoopError>;
+        cancellation: Option<&TurnCancellation>,
+    ) -> impl std::future::Future<Output = Result<Self::Turn, LoopError>> + Send;
 
     /// Model identifier this session sends requests to, when known.
     ///
@@ -726,7 +723,6 @@ pub trait ModelSession: Send {
 /// The loop driver calls [`next_event`](ModelTurn::next_event) repeatedly
 /// until it returns `Ok(None)` (stream exhausted) or
 /// `Ok(Some(ModelTurnEvent::Finished(_)))`.
-#[async_trait]
 pub trait ModelTurn: Send {
     /// Provider minimum delay for retrying the most recent failed `next_event`.
     /// Return `None` when that failure supplied no delay.
@@ -747,10 +743,20 @@ pub trait ModelTurn: Send {
     ///
     /// Returns [`LoopError::Cancelled`] if `cancellation` fires, or a
     /// provider-specific error wrapped in [`LoopError`].
-    async fn next_event(
+    fn next_event(
         &mut self,
-        cancellation: Option<TurnCancellation>,
-    ) -> Result<Option<ModelTurnEvent>, LoopError>;
+        cancellation: Option<&TurnCancellation>,
+    ) -> impl std::future::Future<Output = Result<Option<ModelTurnEvent>, LoopError>> + Send;
+
+    /// Synchronously drains already-decoded non-terminal events buffered in this
+    /// turn (for example, additional deltas parsed from the same SSE chunk) into
+    /// `out` without polling a future.
+    ///
+    /// Implementations that inspect, gate, or transform events in
+    /// [`next_event`](Self::next_event) should keep the default no-op, and
+    /// overrides must leave terminal [`ModelTurnEvent::Finished`] and
+    /// [`ModelTurnEvent::ResponseAttemptSuperseded`] events for `next_event`.
+    fn drain_ready(&mut self, _out: &mut VecDeque<ModelTurnEvent>) {}
 }
 
 /// Observer hook for streaming agent events to the host application.
@@ -767,7 +773,7 @@ pub trait ModelTurn: Send {
 /// struct StdoutObserver;
 ///
 /// impl LoopObserver for StdoutObserver {
-///     fn handle_event(&self, event: ObservedEvent) {
+///     fn handle_event(&self, event: &ObservedEvent) {
 ///         println!("{:?}", event.event);
 ///     }
 /// }
@@ -777,7 +783,17 @@ pub trait LoopObserver: Send + Sync {
     /// Observers store mutable state behind interior mutability (`Mutex`,
     /// atomics, channels) so the driver can share an `Arc<dyn LoopObserver>`
     /// across reusable [`Agent`] starts.
-    fn handle_event(&self, event: ObservedEvent);
+    fn handle_event(&self, event: &ObservedEvent);
+
+    /// Called when the dispatcher owns the final reference to `event` (for
+    /// example, the sole or last registered observer).
+    ///
+    /// Observers that retain or forward owned [`ObservedEvent`] values (such as
+    /// channel or buffered reporters) can override this to avoid cloning. The
+    /// default implementation delegates to [`handle_event`](Self::handle_event).
+    fn handle_event_owned(&self, event: ObservedEvent) {
+        self.handle_event(&event);
+    }
 }
 
 /// Session-addressed [`AgentEvent`] envelope delivered to [`LoopObserver`]s.
@@ -2220,7 +2236,7 @@ where
             validate_transcript_invariants(cursor.items)?;
             Ok(cursor.dirty)
         };
-        let dirty = recovery_bound(mutation, Some(info), cancellation.clone()).await?;
+        let dirty = recovery_bound(mutation, Some(info), cancellation.as_ref()).await?;
         if cancellation
             .as_ref()
             .is_some_and(TurnCancellation::is_cancelled)
@@ -2591,12 +2607,12 @@ where
                     self.session
                         .as_mut()
                         .expect("session checked above")
-                        .begin_turn(request, cancellation.clone())
+                        .begin_turn(request, cancellation.as_ref())
                         .await
                 }
                 .instrument(chat_span.clone()),
                 recovery,
-                cancellation.clone(),
+                cancellation.as_ref(),
             )
             .await
             {
@@ -2674,16 +2690,49 @@ where
             let mut saw_tool_call = false;
             let mut pending_output = false;
             let mut latest_usage = None;
+            let mut ready_events: VecDeque<ModelTurnEvent> = VecDeque::new();
 
             let result = loop {
-                let event = match recovery_bound(
-                    turn.next_event(cancellation.clone())
-                        .instrument(chat_span.clone()),
-                    recovery,
-                    cancellation.clone(),
-                )
-                .await
-                {
+                let next_result = if let Some(event) = ready_events.pop_front() {
+                    if cancellation
+                        .as_ref()
+                        .is_some_and(TurnCancellation::is_cancelled)
+                    {
+                        Err(LoopError::Cancelled)
+                    } else if recovery
+                        .is_some_and(|info| std::time::Instant::now() >= info.deadline)
+                    {
+                        Err(LoopError::ContextRecoveryDeadlineExceeded)
+                    } else {
+                        Ok(Some(event))
+                    }
+                } else {
+                    let res = if recovery.is_some() {
+                        recovery_bound(
+                            turn.next_event(cancellation.as_ref())
+                                .instrument(chat_span.clone()),
+                            recovery,
+                            cancellation.as_ref(),
+                        )
+                        .await
+                    } else if !chat_span.is_disabled() {
+                        turn.next_event(cancellation.as_ref())
+                            .instrument(chat_span.clone())
+                            .await
+                    } else {
+                        turn.next_event(cancellation.as_ref()).await
+                    };
+                    if let Ok(Some(ref ev)) = res
+                        && !matches!(
+                            ev,
+                            ModelTurnEvent::Finished(_) | ModelTurnEvent::ResponseAttemptSuperseded
+                        )
+                    {
+                        turn.drain_ready(&mut ready_events);
+                    }
+                    res
+                };
+                let event = match next_result {
                     Ok(Some(event)) => event,
                     Err(LoopError::Cancelled) => {
                         record_inference_error(&chat_span, &LoopError::Cancelled);
@@ -4532,7 +4581,6 @@ enum BeginMode { Success, Error, Cancelled }
 struct ScriptedAdapter { adapter_provider: &'static str, final_usage: bool, overflow: bool, begin_mode: BeginMode }
 struct ScriptedSession { selected_provider: Option<&'static str>, model: &'static str, final_usage: bool, overflow: bool, begin_mode: BeginMode }
 struct ScriptedTurn { events: VecDeque<ModelTurnEvent> }
-#[async_trait]
 impl ModelAdapter for ScriptedAdapter {
     type Session = ScriptedSession;
     async fn start_session(&self, _: SessionConfig) -> Result<Self::Session, LoopError> {
@@ -4540,10 +4588,9 @@ impl ModelAdapter for ScriptedAdapter {
     }
     fn provider_name(&self) -> Option<&str> { Some(self.adapter_provider) }
 }
-#[async_trait]
 impl ModelSession for ScriptedSession {
     type Turn = ScriptedTurn;
-    async fn begin_turn(&mut self, _: TurnRequest, _: Option<TurnCancellation>) -> Result<Self::Turn, LoopError> {
+    async fn begin_turn(&mut self, _: TurnRequest, _: Option<&TurnCancellation>) -> Result<Self::Turn, LoopError> {
         match self.begin_mode {
             BeginMode::Error => return Err(LoopError::InvalidState("begin failed".into())),
             BeginMode::Cancelled => return Err(LoopError::Cancelled),
@@ -4579,9 +4626,8 @@ impl ModelSession for ScriptedSession {
     fn model_name(&self) -> Option<&str> { Some(self.model) }
     fn provider_name(&self) -> Option<&str> { self.selected_provider }
 }
-#[async_trait]
 impl ModelTurn for ScriptedTurn {
-    async fn next_event(&mut self, _: Option<TurnCancellation>) -> Result<Option<ModelTurnEvent>, LoopError> { Ok(self.events.pop_front()) }
+    async fn next_event(&mut self, _: Option<&TurnCancellation>) -> Result<Option<ModelTurnEvent>, LoopError> { Ok(self.events.pop_front()) }
 }
 
 fn attr<'a>(span: &'a Exported, key: &str) -> Option<&'a Value> {
@@ -5417,7 +5463,7 @@ fn record_inference_error(span: &tracing::Span, error: &LoopError) {
 async fn recovery_bound<T>(
     future: impl std::future::Future<Output = Result<T, LoopError>>,
     recovery: Option<ContextRecoveryInfo>,
-    cancellation: Option<TurnCancellation>,
+    cancellation: Option<&TurnCancellation>,
 ) -> Result<T, LoopError> {
     let Some(info) = recovery else {
         return future.await;
@@ -5429,7 +5475,7 @@ async fn recovery_bound<T>(
 async fn cancellable_recovery<T>(
     future: impl std::future::Future<Output = Result<T, LoopError>>,
     recovery: Option<ContextRecoveryInfo>,
-    cancellation: Option<TurnCancellation>,
+    cancellation: Option<&TurnCancellation>,
 ) -> Result<T, LoopError> {
     let cancelled = async {
         match cancellation {
@@ -5528,9 +5574,9 @@ fn fan_out_observed_event(
     };
     let last = observers.len() - 1;
     for observer in &observers[..last] {
-        observer.handle_event(observed.clone());
+        observer.handle_event(&observed);
     }
-    observers[last].handle_event(observed);
+    observers[last].handle_event_owned(observed);
 }
 
 /// Hard-fails when a mutator's edit leaves the transcript protocol-invalid.
@@ -5895,7 +5941,6 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl ModelAdapter for FakeAdapter {
         type Session = FakeSession;
 
@@ -5904,7 +5949,6 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl ModelAdapter for SupersedingAdapter {
         type Session = SupersedingSession;
 
@@ -5915,7 +5959,6 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl ModelAdapter for InterruptedStreamAdapter {
         type Session = InterruptedStreamSession;
 
@@ -5927,7 +5970,6 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl ModelAdapter for SlowAdapter {
         type Session = SlowSession;
 
@@ -5936,7 +5978,6 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl ModelAdapter for RecordingAdapter {
         type Session = RecordingSession;
 
@@ -5948,7 +5989,6 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl ModelAdapter for MultiToolAdapter {
         type Session = MultiToolSession;
 
@@ -5957,7 +5997,6 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl ModelAdapter for DualApprovalAdapter {
         type Session = DualApprovalSession;
 
@@ -5966,14 +6005,13 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl ModelSession for SupersedingSession {
         type Turn = SupersedingTurn;
 
         async fn begin_turn(
             &mut self,
             _request: TurnRequest,
-            _cancellation: Option<TurnCancellation>,
+            _cancellation: Option<&TurnCancellation>,
         ) -> Result<Self::Turn, LoopError> {
             assert!(self.supersession_enabled);
             Ok(SupersedingTurn {
@@ -5998,14 +6036,13 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl ModelSession for InterruptedStreamSession {
         type Turn = InterruptedStreamTurn;
 
         async fn begin_turn(
             &mut self,
             _request: TurnRequest,
-            _cancellation: Option<TurnCancellation>,
+            _cancellation: Option<&TurnCancellation>,
         ) -> Result<Self::Turn, LoopError> {
             let events = match self.scenario {
                 InterruptedStreamScenario::PreserveContent => {
@@ -6100,14 +6137,13 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl ModelSession for FakeSession {
         type Turn = FakeTurn;
 
         async fn begin_turn(
             &mut self,
             request: TurnRequest,
-            _cancellation: Option<TurnCancellation>,
+            _cancellation: Option<&TurnCancellation>,
         ) -> Result<Self::Turn, LoopError> {
             let has_tool_result = request.transcript.iter().any(|item| {
                 item.kind == ItemKind::Tool
@@ -6197,14 +6233,13 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl ModelSession for SlowSession {
         type Turn = SlowTurn;
 
         async fn begin_turn(
             &mut self,
             request: TurnRequest,
-            cancellation: Option<TurnCancellation>,
+            cancellation: Option<&TurnCancellation>,
         ) -> Result<Self::Turn, LoopError> {
             let should_block = request
                 .transcript
@@ -6227,14 +6262,13 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl ModelSession for RecordingSession {
         type Turn = RecordingTurn;
 
         async fn begin_turn(
             &mut self,
             request: TurnRequest,
-            _cancellation: Option<TurnCancellation>,
+            _cancellation: Option<&TurnCancellation>,
         ) -> Result<Self::Turn, LoopError> {
             let descriptions = request
                 .available_tools
@@ -6248,14 +6282,13 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl ModelSession for MultiToolSession {
         type Turn = MultiToolTurn;
 
         async fn begin_turn(
             &mut self,
             request: TurnRequest,
-            _cancellation: Option<TurnCancellation>,
+            _cancellation: Option<&TurnCancellation>,
         ) -> Result<Self::Turn, LoopError> {
             let has_tool_result = request.transcript.iter().any(|item| {
                 item.kind == ItemKind::Tool
@@ -6324,14 +6357,13 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl ModelSession for DualApprovalSession {
         type Turn = DualApprovalTurn;
 
         async fn begin_turn(
             &mut self,
             request: TurnRequest,
-            _cancellation: Option<TurnCancellation>,
+            _cancellation: Option<&TurnCancellation>,
         ) -> Result<Self::Turn, LoopError> {
             let tool_results = request
                 .transcript
@@ -6399,31 +6431,28 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl ModelTurn for FakeTurn {
         async fn next_event(
             &mut self,
-            _cancellation: Option<TurnCancellation>,
+            _cancellation: Option<&TurnCancellation>,
         ) -> Result<Option<ModelTurnEvent>, LoopError> {
             Ok(self.events.pop_front())
         }
     }
 
-    #[async_trait]
     impl ModelTurn for SupersedingTurn {
         async fn next_event(
             &mut self,
-            _cancellation: Option<TurnCancellation>,
+            _cancellation: Option<&TurnCancellation>,
         ) -> Result<Option<ModelTurnEvent>, LoopError> {
             Ok(self.events.pop_front())
         }
     }
 
-    #[async_trait]
     impl ModelTurn for InterruptedStreamTurn {
         async fn next_event(
             &mut self,
-            _cancellation: Option<TurnCancellation>,
+            _cancellation: Option<&TurnCancellation>,
         ) -> Result<Option<ModelTurnEvent>, LoopError> {
             if let Some(event) = self.events.pop_front() {
                 if self.cancel_on_supersession
@@ -6438,11 +6467,10 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl ModelTurn for SlowTurn {
         async fn next_event(
             &mut self,
-            cancellation: Option<TurnCancellation>,
+            cancellation: Option<&TurnCancellation>,
         ) -> Result<Option<ModelTurnEvent>, LoopError> {
             if let Some(cancellation) = cancellation
                 && cancellation.is_cancelled()
@@ -6477,11 +6505,10 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl ModelTurn for RecordingTurn {
         async fn next_event(
             &mut self,
-            _cancellation: Option<TurnCancellation>,
+            _cancellation: Option<&TurnCancellation>,
         ) -> Result<Option<ModelTurnEvent>, LoopError> {
             if self.emitted {
                 Ok(None)
@@ -6510,21 +6537,19 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl ModelTurn for MultiToolTurn {
         async fn next_event(
             &mut self,
-            _cancellation: Option<TurnCancellation>,
+            _cancellation: Option<&TurnCancellation>,
         ) -> Result<Option<ModelTurnEvent>, LoopError> {
             Ok(self.events.pop_front())
         }
     }
 
-    #[async_trait]
     impl ModelTurn for DualApprovalTurn {
         async fn next_event(
             &mut self,
-            _cancellation: Option<TurnCancellation>,
+            _cancellation: Option<&TurnCancellation>,
         ) -> Result<Option<ModelTurnEvent>, LoopError> {
             Ok(self.events.pop_front())
         }
@@ -6846,8 +6871,8 @@ mod tests {
     }
 
     impl LoopObserver for RecordingObserver {
-        fn handle_event(&self, event: ObservedEvent) {
-            let event = event.event;
+        fn handle_event(&self, event: &ObservedEvent) {
+            let event = event.event.clone();
             self.events.lock().unwrap().push(event);
         }
     }
@@ -7857,7 +7882,6 @@ mod tests {
         saw_assistant_tail: StdArc<AtomicBool>,
     }
 
-    #[async_trait]
     impl ModelAdapter for RejectAssistantPrefillAdapter {
         type Session = RejectAssistantPrefillSession;
 
@@ -7868,14 +7892,13 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl ModelSession for RejectAssistantPrefillSession {
         type Turn = FakeTurn;
 
         async fn begin_turn(
             &mut self,
             request: TurnRequest,
-            _cancellation: Option<TurnCancellation>,
+            _cancellation: Option<&TurnCancellation>,
         ) -> Result<Self::Turn, LoopError> {
             if request.transcript.last().map(|item| item.kind) == Some(ItemKind::Assistant) {
                 self.saw_assistant_tail.store(true, Ordering::SeqCst);
@@ -10326,7 +10349,6 @@ mod tests {
     struct RetirementCountingAdapter(StdArc<AtomicUsize>);
     struct RetirementCountingSession(StdArc<AtomicUsize>);
 
-    #[async_trait]
     impl ModelAdapter for RetirementCountingAdapter {
         type Session = RetirementCountingSession;
 
@@ -10335,14 +10357,13 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl ModelSession for RetirementCountingSession {
         type Turn = FakeTurn;
 
         async fn begin_turn(
             &mut self,
             request: TurnRequest,
-            cancellation: Option<TurnCancellation>,
+            cancellation: Option<&TurnCancellation>,
         ) -> Result<Self::Turn, LoopError> {
             self.0.fetch_add(1, Ordering::SeqCst);
             FakeSession.begin_turn(request, cancellation).await
@@ -10786,7 +10807,7 @@ mod tests {
     async fn committed_input_stop_in_turn_started_retires_the_turn() {
         struct StopOnTurnStarted(CancellationController);
         impl LoopObserver for StopOnTurnStarted {
-            fn handle_event(&self, event: ObservedEvent) {
+            fn handle_event(&self, event: &ObservedEvent) {
                 if matches!(event.event, AgentEvent::TurnStarted { .. }) {
                     self.0.interrupt();
                 }
@@ -11045,5 +11066,151 @@ mod tests {
                 ],
             }
         );
+    }
+
+    #[tokio::test]
+    async fn loop_drains_ready_events_and_respects_cancellation_mid_batch() {
+        struct BatchTurn {
+            buffered: VecDeque<ModelTurnEvent>,
+            next_calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl ModelTurn for BatchTurn {
+            async fn next_event(
+                &mut self,
+                cancellation: Option<&TurnCancellation>,
+            ) -> Result<Option<ModelTurnEvent>, LoopError> {
+                if cancellation.is_some_and(TurnCancellation::is_cancelled) {
+                    return Err(LoopError::Cancelled);
+                }
+                self.next_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(self.buffered.pop_front())
+            }
+
+            fn drain_ready(&mut self, out: &mut VecDeque<ModelTurnEvent>) {
+                while let Some(front) = self.buffered.front() {
+                    if matches!(
+                        front,
+                        ModelTurnEvent::Finished(_) | ModelTurnEvent::ResponseAttemptSuperseded
+                    ) {
+                        break;
+                    }
+                    if let Some(ev) = self.buffered.pop_front() {
+                        out.push_back(ev);
+                    }
+                }
+            }
+        }
+        struct BatchSession {
+            next_calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl ModelSession for BatchSession {
+            type Turn = BatchTurn;
+            async fn begin_turn(
+                &mut self,
+                _request: TurnRequest,
+                _cancellation: Option<&TurnCancellation>,
+            ) -> Result<Self::Turn, LoopError> {
+                Ok(BatchTurn {
+                    buffered: VecDeque::from([
+                        ModelTurnEvent::Delta(Delta::BeginPart {
+                            part_id: PartId::new("p0"),
+                            kind: PartKind::Text,
+                        }),
+                        ModelTurnEvent::Delta(Delta::AppendText {
+                            part_id: PartId::new("p0"),
+                            chunk: "a".into(),
+                        }),
+                        ModelTurnEvent::Delta(Delta::AppendText {
+                            part_id: PartId::new("p0"),
+                            chunk: "b".into(),
+                        }),
+                        ModelTurnEvent::Finished(ModelTurnResult {
+                            finish_reason: FinishReason::Completed,
+                            output_items: vec![Item::text(ItemKind::Assistant, "ab")],
+                            usage: None,
+                            metadata: MetadataMap::new(),
+                            model: None,
+                            response_id: None,
+                        }),
+                    ]),
+                    next_calls: Arc::clone(&self.next_calls),
+                })
+            }
+        }
+        struct BatchAdapter {
+            next_calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl ModelAdapter for BatchAdapter {
+            type Session = BatchSession;
+            async fn start_session(
+                &self,
+                _config: SessionConfig,
+            ) -> Result<Self::Session, LoopError> {
+                Ok(BatchSession {
+                    next_calls: Arc::clone(&self.next_calls),
+                })
+            }
+        }
+
+        let next_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut driver = Agent::builder()
+            .model(BatchAdapter {
+                next_calls: Arc::clone(&next_calls),
+            })
+            .build()
+            .unwrap()
+            .start(SessionConfig::new("batch-drain"))
+            .await
+            .unwrap();
+        driver
+            .submit_input(vec![Item::text(ItemKind::User, "hi")])
+            .unwrap();
+        let step = driver.next().await.unwrap();
+        assert!(matches!(step, LoopStep::Finished(_)));
+        // 1 call for first Delta (which drained the next 2 Deltas synchronously) + 1 call for Finished.
+        assert_eq!(next_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn fan_out_borrows_for_earlier_observers_and_moves_to_final_observer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingObserver {
+            borrowed: AtomicUsize,
+            owned: AtomicUsize,
+        }
+
+        impl LoopObserver for CountingObserver {
+            fn handle_event(&self, _event: &ObservedEvent) {
+                self.borrowed.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn handle_event_owned(&self, _event: ObservedEvent) {
+                self.owned.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let first = Arc::new(CountingObserver {
+            borrowed: AtomicUsize::new(0),
+            owned: AtomicUsize::new(0),
+        });
+        let last = Arc::new(CountingObserver {
+            borrowed: AtomicUsize::new(0),
+            owned: AtomicUsize::new(0),
+        });
+        let observers: Vec<Arc<dyn LoopObserver>> = vec![first.clone(), last.clone()];
+        let session_id = Arc::new(SessionId::new("s1"));
+        fan_out_observed_event(
+            &observers,
+            &session_id,
+            AgentEvent::Warning {
+                message: "hi".into(),
+            },
+        );
+        assert_eq!(first.borrowed.load(Ordering::SeqCst), 1);
+        assert_eq!(first.owned.load(Ordering::SeqCst), 0);
+        assert_eq!(last.borrowed.load(Ordering::SeqCst), 0);
+        assert_eq!(last.owned.load(Ordering::SeqCst), 1);
     }
 }

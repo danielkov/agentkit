@@ -85,7 +85,6 @@ mod context_recovery {
             response_id: None,
         })
     }
-    #[async_trait]
     impl ModelAdapter for RecoveryAdapter {
         type Session = RecoverySession;
         async fn start_session(&self, _: SessionConfig) -> Result<Self::Session, LoopError> {
@@ -98,7 +97,6 @@ mod context_recovery {
             })
         }
     }
-    #[async_trait]
     impl ModelSession for RecoverySession {
         type Turn = RecoveryTurn;
         fn retry_after(&self) -> Option<Duration> {
@@ -107,7 +105,7 @@ mod context_recovery {
         async fn begin_turn(
             &mut self,
             request: TurnRequest,
-            cancellation: Option<TurnCancellation>,
+            cancellation: Option<&TurnCancellation>,
         ) -> Result<Self::Turn, LoopError> {
             let attempt = {
                 let mut requests = self.requests.lock().unwrap();
@@ -250,7 +248,6 @@ mod context_recovery {
             })
         }
     }
-    #[async_trait]
     impl ModelTurn for RecoveryTurn {
         fn retry_after(&self) -> Option<Duration> {
             self.retry_after
@@ -260,7 +257,7 @@ mod context_recovery {
         }
         async fn next_event(
             &mut self,
-            _: Option<TurnCancellation>,
+            _: Option<&TurnCancellation>,
         ) -> Result<Option<ModelTurnEvent>, LoopError> {
             self.polls.fetch_add(1, Ordering::SeqCst);
             if self.hold_when_empty && self.events.is_empty() {

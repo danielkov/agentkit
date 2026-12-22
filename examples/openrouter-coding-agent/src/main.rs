@@ -225,9 +225,8 @@ struct MeterObserver {
 }
 
 impl LoopObserver for MeterObserver {
-    fn handle_event(&self, event: ObservedEvent) {
-        let event = event.event;
-        if let AgentEvent::UsageUpdated(usage) = event
+    fn handle_event(&self, event: &ObservedEvent) {
+        if let AgentEvent::UsageUpdated(usage) = &event.event
             && let Some(tokens) = usage.tokens.as_ref()
         {
             self.meter
@@ -241,11 +240,10 @@ struct ChannelObserver {
 }
 
 impl LoopObserver for ChannelObserver {
-    fn handle_event(&self, event: ObservedEvent) {
-        let event = event.event;
+    fn handle_event(&self, event: &ObservedEvent) {
         // If the UI has gone away we simply drop events — the agent task
         // will notice via its own channel and shut down on the next tick.
-        let _ = self.tx.send(UiEvent::Agent(event));
+        let _ = self.tx.send(UiEvent::Agent(event.event.clone()));
     }
 }
 

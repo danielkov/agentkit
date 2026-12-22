@@ -7,10 +7,12 @@ The adapter boundary is the narrowest point in the architecture. Everything abov
 ## Three-level trait hierarchy
 
 ```rust
-#[async_trait]
 pub trait ModelAdapter: Send + Sync {
     type Session: ModelSession;
-    async fn start_session(&self, config: SessionConfig) -> Result<Self::Session, LoopError>;
+    fn start_session(
+        &self,
+        config: SessionConfig,
+    ) -> impl Future<Output = Result<Self::Session, LoopError>> + Send;
 
     // Optional. Lowercase provider identifier (e.g. `openrouter`,
     // `ollama`) stamped onto the `agent.turn` and `chat` spans as
@@ -18,14 +20,13 @@ pub trait ModelAdapter: Send + Sync {
     fn provider_name(&self) -> Option<&str> { None }
 }
 
-#[async_trait]
 pub trait ModelSession: Send {
     type Turn: ModelTurn;
-    async fn begin_turn(
+    fn begin_turn(
         &mut self,
         request: TurnRequest,
-        cancellation: Option<TurnCancellation>,
-    ) -> Result<Self::Turn, LoopError>;
+        cancellation: Option<&TurnCancellation>,
+    ) -> impl Future<Output = Result<Self::Turn, LoopError>> + Send;
 
     // Optional. Model identifier the session sends requests to, stamped
     // onto the loop's `chat` span as `gen_ai.request.model`. Defaults
@@ -33,12 +34,15 @@ pub trait ModelSession: Send {
     fn model_name(&self) -> Option<&str> { None }
 }
 
-#[async_trait]
 pub trait ModelTurn: Send {
-    async fn next_event(
+    fn next_event(
         &mut self,
-        cancellation: Option<TurnCancellation>,
-    ) -> Result<Option<ModelTurnEvent>, LoopError>;
+        cancellation: Option<&TurnCancellation>,
+    ) -> impl Future<Output = Result<Option<ModelTurnEvent>, LoopError>> + Send;
+
+    // Optional. Synchronously drains additional already-buffered non-terminal
+    // events into `out`. Defaults to a no-op.
+    fn drain_ready(&mut self, _out: &mut VecDeque<ModelTurnEvent>) {}
 }
 ```
 
@@ -183,7 +187,7 @@ The loop owns `TurnRequest` construction. The host doesn't rebuild model-facing 
 
 ## Cancellation threading
 
-Both `begin_turn` and `next_event` accept an `Option<TurnCancellation>`. The loop creates a checkpoint at the start of each turn and passes it through:
+Both `begin_turn` and `next_event` accept an `Option<&TurnCancellation>`. The loop creates a checkpoint at the start of each turn and passes it through:
 
 ```text
 Host calls controller.interrupt()
@@ -231,7 +235,7 @@ Mock the HTTP layer or use a local test server. Don't test against live provider
 
 ## Runtime independence
 
-`agentkit-loop` is runtime-agnostic — it depends on async traits, not on `tokio` directly. The model adapter traits use [`async_trait`](https://docs.rs/async-trait) and require only `Send`, not any runtime-specific bounds.
+`agentkit-loop` is runtime-agnostic — it depends on native async trait futures (`impl Future<...> + Send`), not on `tokio` directly, and requires only `Send` without any runtime-specific bounds.
 
 In practice, most adapters dispatch HTTP through the [`agentkit-http`](https://github.com/danielkov/agentkit/tree/main/crates/agentkit-http) crate. The default `HttpClient` is reqwest-backed on tokio; a `reqwest-middleware` client is available behind an optional feature, and custom impls can be supplied for tests. The loop crate itself stays executor-agnostic — `tokio`, `async-std`, or a custom runtime all work — because runtime-specific concerns live in leaf crates (provider adapters, task managers).
 

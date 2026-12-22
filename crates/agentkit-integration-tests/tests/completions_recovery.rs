@@ -83,12 +83,12 @@ impl HttpClient for DisconnectOnce {
 struct Events(Arc<Mutex<Vec<String>>>);
 
 impl LoopObserver for Events {
-    fn handle_event(&self, event: ObservedEvent) {
-        let label = match event.event {
+    fn handle_event(&self, event: &ObservedEvent) {
+        let label = match &event.event {
             AgentEvent::TurnStarted { .. } => "start".into(),
-            AgentEvent::ContentDelta(Delta::AppendText { chunk, .. }) => chunk,
+            AgentEvent::ContentDelta(Delta::AppendText { chunk, .. }) => chunk.clone(),
             AgentEvent::ResponseAttemptSuperseded => "superseded".into(),
-            AgentEvent::ToolExecutionStarted(call) => call.id.0,
+            AgentEvent::ToolExecutionStarted(call) => call.id.0.clone(),
             AgentEvent::TurnFinished(_) => "finish".into(),
             _ => return,
         };

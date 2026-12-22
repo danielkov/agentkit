@@ -55,7 +55,11 @@ impl ChannelReporter {
 }
 
 impl LoopObserver for ChannelReporter {
-    fn handle_event(&self, event: ObservedEvent) {
+    fn handle_event(&self, event: &ObservedEvent) {
+        self.handle_event_owned(event.clone());
+    }
+
+    fn handle_event_owned(&self, event: ObservedEvent) {
         let _ = self
             .sender
             .lock()
@@ -66,10 +70,14 @@ impl LoopObserver for ChannelReporter {
 
 impl FallibleObserver for ChannelReporter {
     fn try_handle_event(&self, event: &ObservedEvent) -> Result<(), ReportError> {
+        self.try_handle_event_owned(event.clone())
+    }
+
+    fn try_handle_event_owned(&self, event: ObservedEvent) -> Result<(), ReportError> {
         self.sender
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .send(event.clone())
+            .send(event)
             .map_err(|_| ReportError::ChannelSend)
     }
 }

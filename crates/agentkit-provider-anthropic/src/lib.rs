@@ -52,6 +52,7 @@ use agentkit_http::{
 use agentkit_loop::{
     LoopError, ModelAdapter, ModelSession, ModelTurn, ModelTurnEvent, SessionConfig, TurnRequest,
 };
+#[cfg(test)]
 use async_trait::async_trait;
 use futures_util::future::{BoxFuture, Either, select};
 
@@ -511,7 +512,6 @@ impl ReplayRequest {
     }
 }
 
-#[async_trait]
 impl ModelAdapter for AnthropicAdapter {
     type Session = AnthropicSession;
 
@@ -530,14 +530,13 @@ impl ModelAdapter for AnthropicAdapter {
     }
 }
 
-#[async_trait]
 impl ModelSession for AnthropicSession {
     type Turn = AnthropicTurn;
 
     async fn begin_turn(
         &mut self,
         turn_request: TurnRequest,
-        cancellation: Option<TurnCancellation>,
+        cancellation: Option<&TurnCancellation>,
     ) -> Result<AnthropicTurn, LoopError> {
         let config = self.config.clone();
 
@@ -663,16 +662,12 @@ impl ModelSession for AnthropicSession {
     }
 }
 
-#[async_trait]
 impl ModelTurn for AnthropicTurn {
     async fn next_event(
         &mut self,
-        cancellation: Option<TurnCancellation>,
+        cancellation: Option<&TurnCancellation>,
     ) -> Result<Option<ModelTurnEvent>, LoopError> {
-        if cancellation
-            .as_ref()
-            .is_some_and(TurnCancellation::is_cancelled)
-        {
+        if cancellation.is_some_and(TurnCancellation::is_cancelled) {
             return Err(LoopError::Cancelled);
         }
         match &mut self.inner {
@@ -697,6 +692,40 @@ impl ModelTurn for AnthropicTurn {
                     next.await
                 }
             }
+        }
+    }
+
+    fn drain_ready(&mut self, out: &mut VecDeque<ModelTurnEvent>) {
+        match &mut self.inner {
+            TurnInner::Buffered { events } => {
+                while let Some(front) = events.front() {
+                    if matches!(
+                        front,
+                        ModelTurnEvent::Finished(_) | ModelTurnEvent::ResponseAttemptSuperseded
+                    ) {
+                        break;
+                    }
+                    if let Some(ev) = events.pop_front() {
+                        out.push_back(ev);
+                    }
+                }
+            }
+            TurnInner::Streaming(state) if state.replacement.is_none() => {
+                while let Some(front) = state.pending.front() {
+                    if matches!(
+                        front,
+                        ModelTurnEvent::Finished(_) | ModelTurnEvent::ResponseAttemptSuperseded
+                    ) {
+                        break;
+                    }
+                    if let Some(ev) = state.pending.pop_front() {
+                        state.waiting_since = None;
+                        state.visible_output = true;
+                        out.push_back(ev);
+                    }
+                }
+            }
+            TurnInner::Streaming(_) => {}
         }
     }
 }
@@ -1101,7 +1130,11 @@ mod tests {
                 Err(LoopError::Provider("replacement failed".into()))
             })
         }));
-        assert!(futures_util::poll!(turn.next_event(None)).is_pending());
+        {
+            let first = turn.next_event(None);
+            futures_util::pin_mut!(first);
+            assert!(futures_util::poll!(first).is_pending());
+        }
         let error = turn.next_event(None).await.unwrap_err();
         assert!(error.to_string().contains("replacement failed"));
     }
@@ -1200,7 +1233,8 @@ mod tests {
             }
         }
         let controller = CancellationController::new();
-        let next = turn.next_event(Some(TurnCancellation::new(controller.handle())));
+        let cancellation = TurnCancellation::new(controller.handle());
+        let next = turn.next_event(Some(&cancellation));
         futures_util::pin_mut!(next);
         assert!(futures_util::poll!(&mut next).is_pending());
         controller.interrupt();
@@ -1316,7 +1350,8 @@ mod tests {
     async fn replay_rejection_body_is_cancellable() {
         let (mut turn, client) = replay_rejection_turn(vec![], true, Duration::from_secs(10)).await;
         let controller = CancellationController::new();
-        let future = turn.next_event(Some(TurnCancellation::new(controller.handle())));
+        let cancellation = TurnCancellation::new(controller.handle());
+        let future = turn.next_event(Some(&cancellation));
         futures_util::pin_mut!(future);
         for _ in 0..100 {
             assert!(futures_util::poll!(future.as_mut()).is_pending());
@@ -1755,7 +1790,7 @@ mod tests {
         // Fire cancellation before polling.
         controller.interrupt();
 
-        let err = turn.next_event(Some(checkpoint)).await.unwrap_err();
+        let err = turn.next_event(Some(&checkpoint)).await.unwrap_err();
         assert!(matches!(err, LoopError::Cancelled));
     }
 }

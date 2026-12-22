@@ -252,7 +252,7 @@ While the driver processes a turn, non-blocking events are delivered to observer
 
 ```rust
 pub trait LoopObserver: Send + Sync {
-    fn handle_event(&self, event: ObservedEvent);
+    fn handle_event(&self, event: &ObservedEvent);
 }
 ```
 
@@ -359,8 +359,8 @@ Host wires Ctrl-C:
 Driver flow:
 
   1. checkpoint = cancellation.checkpoint()
-  2. session.begin_turn(request, Some(checkpoint.clone()))
-  3. turn.next_event(Some(checkpoint.clone()))
+  2. session.begin_turn(request, Some(&checkpoint))
+  3. turn.next_event(Some(&checkpoint))
      └── if cancelled → LoopError::Cancelled
   4. tool.invoke(request, ctx)  // ctx.cancellation = Some(checkpoint)
      └── if cancelled → ToolError::Cancelled

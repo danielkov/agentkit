@@ -71,7 +71,7 @@ That means the simplest reporters implement:
 
 ```rust
 pub trait LoopObserver: Send + Sync {
-    fn handle_event(&self, event: ObservedEvent);
+    fn handle_event(&self, event: &ObservedEvent);
 }
 ```
 

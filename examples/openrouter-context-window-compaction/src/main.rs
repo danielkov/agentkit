@@ -58,14 +58,13 @@ const DEFAULT_PERCENTAGE: u32 = 60;
 struct DisplayObserver;
 
 impl LoopObserver for DisplayObserver {
-    fn handle_event(&self, event: ObservedEvent) {
-        let event = event.event;
-        match event {
+    fn handle_event(&self, event: &ObservedEvent) {
+        match &event.event {
             AgentEvent::TurnStarted { turn_id, .. } => {
                 println!("[turn] {turn_id} started");
             }
             AgentEvent::UsageUpdated(usage) => {
-                if let Some(tokens) = usage.tokens {
+                if let Some(tokens) = &usage.tokens {
                     println!(
                         "[usage] input_tokens={} output_tokens={} cached={:?}",
                         tokens.input_tokens, tokens.output_tokens, tokens.cached_input_tokens

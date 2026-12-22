@@ -179,7 +179,7 @@ impl InferenceRecoveryPolicy {
                 Ok(true)
             },
             recovery,
-            cancellation,
+            cancellation.as_ref(),
         )
         .await
     }
@@ -336,7 +336,6 @@ mod cancellation_hook_tests {
         notified: Arc<AtomicUsize>,
     }
 
-    #[async_trait::async_trait]
     impl ModelAdapter for CancellingModel {
         type Session = Self;
         async fn start_session(&self, _: SessionConfig) -> Result<Self, LoopError> {
@@ -344,26 +343,24 @@ mod cancellation_hook_tests {
         }
     }
 
-    #[async_trait::async_trait]
     impl ModelSession for CancellingModel {
         type Turn = Self;
         async fn begin_turn(
             &mut self,
             _: TurnRequest,
-            _: Option<TurnCancellation>,
+            _: Option<&TurnCancellation>,
         ) -> Result<Self, LoopError> {
             Ok(self.clone())
         }
     }
 
-    #[async_trait::async_trait]
     impl ModelTurn for CancellingModel {
         fn on_cancelled(&mut self) {
             self.notified.fetch_add(1, Ordering::SeqCst);
         }
         async fn next_event(
             &mut self,
-            _: Option<TurnCancellation>,
+            _: Option<&TurnCancellation>,
         ) -> Result<Option<ModelTurnEvent>, LoopError> {
             self.controller.interrupt();
             Ok(Some(ModelTurnEvent::Usage(Usage::default())))

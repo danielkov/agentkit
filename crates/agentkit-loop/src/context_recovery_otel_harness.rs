@@ -27,7 +27,6 @@ fn context_rejection() -> LoopError {
         accounting: Default::default(),
     }))
 }
-#[async_trait]
 impl ModelAdapter for RecoveryOtelAdapter {
     type Session = RecoveryOtelSession;
     async fn start_session(&self, _: SessionConfig) -> Result<Self::Session, LoopError> {
@@ -38,7 +37,6 @@ impl ModelAdapter for RecoveryOtelAdapter {
         })
     }
 }
-#[async_trait]
 impl ModelSession for RecoveryOtelSession {
     type Turn = RecoveryOtelTurn;
     fn model_name(&self) -> Option<&str> {
@@ -50,7 +48,7 @@ impl ModelSession for RecoveryOtelSession {
     async fn begin_turn(
         &mut self,
         request: TurnRequest,
-        _: Option<TurnCancellation>,
+        _: Option<&TurnCancellation>,
     ) -> Result<Self::Turn, LoopError> {
         let reject = {
             let mut requests = self.requests.lock().unwrap();
@@ -63,11 +61,10 @@ impl ModelSession for RecoveryOtelSession {
         Ok(RecoveryOtelTurn { reject })
     }
 }
-#[async_trait]
 impl ModelTurn for RecoveryOtelTurn {
     async fn next_event(
         &mut self,
-        _: Option<TurnCancellation>,
+        _: Option<&TurnCancellation>,
     ) -> Result<Option<ModelTurnEvent>, LoopError> {
         if self.reject {
             return Err(context_rejection());

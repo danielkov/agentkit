@@ -36,6 +36,11 @@ pub trait FallibleObserver: Send + Sync {
     /// Implementations store mutable state behind interior mutability so the
     /// wrapper can be shared as `Arc<dyn LoopObserver>`.
     fn try_handle_event(&self, event: &ObservedEvent) -> Result<(), ReportError>;
+
+    /// Process an owned event, avoiding clones when the observer retains it.
+    fn try_handle_event_owned(&self, event: ObservedEvent) -> Result<(), ReportError> {
+        self.try_handle_event(&event)
+    }
 }
 
 /// Adapter that wraps a [`FallibleObserver`] and applies a [`FailurePolicy`].
@@ -87,24 +92,36 @@ impl<T: FallibleObserver> PolicyReporter<T> {
     }
 }
 
-impl<T: FallibleObserver> LoopObserver for PolicyReporter<T> {
-    fn handle_event(&self, event: ObservedEvent) {
-        if let Err(e) = self.inner.try_handle_event(&event) {
-            match self.policy {
-                FailurePolicy::Ignore => {}
-                FailurePolicy::Log => {
-                    eprintln!("reporter error: {e}");
-                }
-                FailurePolicy::Accumulate => {
-                    self.errors
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(e);
-                }
-                FailurePolicy::FailFast => {
-                    panic!("reporter error: {e}");
-                }
+impl<T: FallibleObserver> PolicyReporter<T> {
+    fn handle_error(&self, e: ReportError) {
+        match self.policy {
+            FailurePolicy::Ignore => {}
+            FailurePolicy::Log => {
+                eprintln!("reporter error: {e}");
             }
+            FailurePolicy::Accumulate => {
+                self.errors
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(e);
+            }
+            FailurePolicy::FailFast => {
+                panic!("reporter error: {e}");
+            }
+        }
+    }
+}
+
+impl<T: FallibleObserver> LoopObserver for PolicyReporter<T> {
+    fn handle_event(&self, event: &ObservedEvent) {
+        if let Err(e) = self.inner.try_handle_event(event) {
+            self.handle_error(e);
+        }
+    }
+
+    fn handle_event_owned(&self, event: ObservedEvent) {
+        if let Err(e) = self.inner.try_handle_event_owned(event) {
+            self.handle_error(e);
         }
     }
 }

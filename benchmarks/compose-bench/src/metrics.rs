@@ -45,10 +45,9 @@ pub struct MetricsState {
 pub struct MetricsObserver(pub Arc<Mutex<MetricsState>>);
 
 impl LoopObserver for MetricsObserver {
-    fn handle_event(&self, event: ObservedEvent) {
-        let event = event.event;
+    fn handle_event(&self, event: &ObservedEvent) {
         let mut state = self.0.lock().expect("metrics lock");
-        match event {
+        match &event.event {
             AgentEvent::UsageUpdated(usage) => {
                 state.model_requests += 1;
                 if let Some(tokens) = usage.tokens.as_ref() {

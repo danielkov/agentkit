@@ -408,13 +408,12 @@ impl RecordingObserver {
 }
 
 impl LoopObserver for RecordingObserver {
-    fn handle_event(&self, event: ObservedEvent) {
-        let event = event.event;
+    fn handle_event(&self, event: &ObservedEvent) {
         if let AgentEvent::MutationFinished {
             dirty: true,
             metadata,
             ..
-        } = event
+        } = &event.event
         {
             let reason = metadata
                 .get("reason")
@@ -431,7 +430,7 @@ impl LoopObserver for RecordingObserver {
                 .push(CompactionEventRecord {
                     reason,
                     replaced_items,
-                    metadata,
+                    metadata: metadata.clone(),
                 });
         }
     }

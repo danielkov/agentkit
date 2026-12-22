@@ -205,7 +205,7 @@ Reporters observe deltas via the `LoopObserver` trait:
 
 ```rust
 pub trait LoopObserver: Send + Sync {
-    fn handle_event(&self, event: ObservedEvent);
+    fn handle_event(&self, event: &ObservedEvent);
 }
 ```
 
@@ -214,7 +214,7 @@ When the driver receives a `Delta` from the model turn, it wraps it as `AgentEve
 This is how real-time text rendering works — the `StdoutReporter` receives `AppendText` deltas and writes each chunk to the terminal immediately:
 
 ```rust
-fn handle_event(&self, event: ObservedEvent) {
+fn handle_event(&self, event: &ObservedEvent) {
     if let AgentEvent::ContentDelta(Delta::AppendText { chunk, .. }) = &event.event {
         print!("{}", chunk);
         std::io::stdout().flush().ok();

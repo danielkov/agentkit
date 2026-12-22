@@ -40,7 +40,6 @@ use agentkit_loop::{
     LoopError, ModelAdapter, PromptCacheBreakpoint, PromptCacheMode, PromptCacheRequest,
     PromptCacheRetention, PromptCacheStrategy, SessionConfig, TurnRequest,
 };
-use async_trait::async_trait;
 use serde::Serialize;
 use serde_json::Value;
 use thiserror::Error;
@@ -975,7 +974,6 @@ impl OpenRouterAdapter {
     }
 }
 
-#[async_trait]
 impl ModelAdapter for OpenRouterAdapter {
     type Session = OpenRouterSession;
 

@@ -22,7 +22,6 @@ use agentkit_loop::{
     LoopError, ModelAdapter, ModelSession, ModelTurn, ModelTurnEvent, ModelTurnResult,
     SessionConfig, TurnRequest,
 };
-use async_trait::async_trait;
 
 /// One full scripted model turn — a sequence of [`ModelTurnEvent`]s the
 /// mock will yield in order. The script must include exactly one
@@ -129,7 +128,6 @@ impl MockAdapter {
     }
 }
 
-#[async_trait]
 impl ModelAdapter for MockAdapter {
     type Session = MockSession;
 
@@ -145,14 +143,13 @@ pub struct MockSession {
     state: Arc<MockState>,
 }
 
-#[async_trait]
 impl ModelSession for MockSession {
     type Turn = MockTurn;
 
     async fn begin_turn(
         &mut self,
         request: TurnRequest,
-        _cancellation: Option<TurnCancellation>,
+        _cancellation: Option<&TurnCancellation>,
     ) -> Result<Self::Turn, LoopError> {
         self.state.observed.lock().unwrap().push(ObservedTurn {
             session_id: request.session_id.0.clone(),
@@ -192,11 +189,10 @@ impl MockTurn {
     }
 }
 
-#[async_trait]
 impl ModelTurn for MockTurn {
     async fn next_event(
         &mut self,
-        _cancellation: Option<TurnCancellation>,
+        _cancellation: Option<&TurnCancellation>,
     ) -> Result<Option<ModelTurnEvent>, LoopError> {
         Ok(self.queue.pop_front())
     }

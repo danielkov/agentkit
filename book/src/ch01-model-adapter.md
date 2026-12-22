@@ -209,28 +209,28 @@ start_session() ──▶   begin_turn() ──▶  next_event() ──▶ Model
 The trait signatures:
 
 ```rust
-#[async_trait]
 pub trait ModelAdapter: Send + Sync {
     type Session: ModelSession;
-    async fn start_session(&self, config: SessionConfig) -> Result<Self::Session, LoopError>;
+    fn start_session(
+        &self,
+        config: SessionConfig,
+    ) -> impl Future<Output = Result<Self::Session, LoopError>> + Send;
 }
 
-#[async_trait]
 pub trait ModelSession: Send {
     type Turn: ModelTurn;
-    async fn begin_turn(
+    fn begin_turn(
         &mut self,
         request: TurnRequest,
-        cancellation: Option<TurnCancellation>,
-    ) -> Result<Self::Turn, LoopError>;
+        cancellation: Option<&TurnCancellation>,
+    ) -> impl Future<Output = Result<Self::Turn, LoopError>> + Send;
 }
 
-#[async_trait]
 pub trait ModelTurn: Send {
-    async fn next_event(
+    fn next_event(
         &mut self,
-        cancellation: Option<TurnCancellation>,
-    ) -> Result<Option<ModelTurnEvent>, LoopError>;
+        cancellation: Option<&TurnCancellation>,
+    ) -> impl Future<Output = Result<Option<ModelTurnEvent>, LoopError>> + Send;
 }
 ```
 
@@ -304,7 +304,6 @@ pub struct AcmeSession {
     resilience: Option<ResilienceConfig>,
 }
 
-#[async_trait]
 impl ModelAdapter for AcmeAdapter {
     type Session = AcmeSession;
 
@@ -323,14 +322,13 @@ impl ModelAdapter for AcmeAdapter {
 `begin_turn` does the work. It must convert agentkit's transcript into Acme's request format and convert the response back into `ModelTurnEvent`s:
 
 ```rust
-#[async_trait]
 impl ModelSession for AcmeSession {
     type Turn = AcmeTurn;
 
     async fn begin_turn(
         &mut self,
         request: TurnRequest,
-        _cancellation: Option<TurnCancellation>,
+        _cancellation: Option<&TurnCancellation>,
     ) -> Result<AcmeTurn, LoopError> {
         // Extract the last user message as the prompt.
         // Acme doesn't support multi-turn — flatten the transcript.
@@ -427,11 +425,10 @@ pub struct AcmeTurn {
     events: VecDeque<ModelTurnEvent>,
 }
 
-#[async_trait]
 impl ModelTurn for AcmeTurn {
     async fn next_event(
         &mut self,
-        _cancellation: Option<TurnCancellation>,
+        _cancellation: Option<&TurnCancellation>,
     ) -> Result<Option<ModelTurnEvent>, LoopError> {
         Ok(self.events.pop_front())
     }
@@ -603,7 +600,6 @@ impl OllamaAdapter {
     }
 }
 
-#[async_trait]
 impl ModelAdapter for OllamaAdapter {
     type Session = CompletionsSession<OllamaProvider>;
 

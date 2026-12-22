@@ -28,7 +28,6 @@ use agentkit_loop::{
     LoopError, ModelAdapter, ModelSession, ModelTurn, ModelTurnEvent, SessionConfig, TurnRequest,
 };
 use agentkit_tools_core::ToolSpec;
-use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 /// A complete recording of one end-to-end test session: how it started,
@@ -165,7 +164,6 @@ impl SnapshotAdapter {
     }
 }
 
-#[async_trait]
 impl ModelAdapter for SnapshotAdapter {
     type Session = SnapshotSession;
 
@@ -181,14 +179,13 @@ pub struct SnapshotSession {
     state: Arc<Mutex<AdapterState>>,
 }
 
-#[async_trait]
 impl ModelSession for SnapshotSession {
     type Turn = SnapshotTurn;
 
     async fn begin_turn(
         &mut self,
         request: TurnRequest,
-        _cancellation: Option<TurnCancellation>,
+        _cancellation: Option<&TurnCancellation>,
     ) -> Result<Self::Turn, LoopError> {
         let mut state = self.state.lock().unwrap();
         let cursor = state.cursor;
@@ -224,11 +221,10 @@ pub struct SnapshotTurn {
     queue: VecDeque<ModelTurnEvent>,
 }
 
-#[async_trait]
 impl ModelTurn for SnapshotTurn {
     async fn next_event(
         &mut self,
-        _cancellation: Option<TurnCancellation>,
+        _cancellation: Option<&TurnCancellation>,
     ) -> Result<Option<ModelTurnEvent>, LoopError> {
         Ok(self.queue.pop_front())
     }

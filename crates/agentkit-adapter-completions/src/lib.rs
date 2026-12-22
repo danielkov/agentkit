@@ -45,7 +45,6 @@ use agentkit_loop::{
     ProviderFailure, ProviderFailureReason, ProviderRoute, RetryAccounting, SessionConfig,
     TurnRequest, UpstreamErrorKind,
 };
-use async_trait::async_trait;
 use futures_util::future::{BoxFuture, Either, select};
 use serde::Serialize;
 use serde_json::Value;
@@ -837,7 +836,6 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
     }
 }
 
-#[async_trait]
 impl<P: CompletionsProvider + 'static> ModelAdapter for CompletionsAdapter<P> {
     type Session = CompletionsSession<P>;
 
@@ -875,14 +873,13 @@ impl<P: CompletionsProvider + 'static> ModelAdapter for CompletionsAdapter<P> {
     }
 }
 
-#[async_trait]
 impl<P: CompletionsProvider + 'static> ModelSession for CompletionsSession<P> {
     type Turn = CompletionsTurn;
 
     async fn begin_turn(
         &mut self,
         turn_request: TurnRequest,
-        cancellation: Option<TurnCancellation>,
+        cancellation: Option<&TurnCancellation>,
     ) -> Result<CompletionsTurn, LoopError> {
         let provider = self.provider.clone();
         let provider_name = provider.provider_name().to_owned();
@@ -979,7 +976,7 @@ impl<P: CompletionsProvider + 'static> ModelSession for CompletionsSession<P> {
             }
         };
 
-        cancellable(request_future, cancellation.as_ref()).await
+        cancellable(request_future, cancellation).await
     }
 
     fn model_name(&self) -> Option<&str> {
@@ -991,16 +988,12 @@ impl<P: CompletionsProvider + 'static> ModelSession for CompletionsSession<P> {
     }
 }
 
-#[async_trait]
 impl ModelTurn for CompletionsTurn {
     async fn next_event(
         &mut self,
-        cancellation: Option<TurnCancellation>,
+        cancellation: Option<&TurnCancellation>,
     ) -> Result<Option<ModelTurnEvent>, LoopError> {
-        if cancellation
-            .as_ref()
-            .is_some_and(TurnCancellation::is_cancelled)
-        {
+        if cancellation.is_some_and(TurnCancellation::is_cancelled) {
             return Err(LoopError::Cancelled);
         }
         match &mut self.inner {
@@ -1013,12 +1006,42 @@ impl ModelTurn for CompletionsTurn {
                     state.visible_output = true;
                     return Ok(Some(event));
                 }
-                cancellable(
-                    next_streaming_event(state, cancellation.as_ref()),
-                    cancellation.as_ref(),
-                )
-                .await
+                cancellable(next_streaming_event(state, cancellation), cancellation).await
             }
+        }
+    }
+
+    fn drain_ready(&mut self, out: &mut VecDeque<ModelTurnEvent>) {
+        match &mut self.inner {
+            TurnInner::Buffered { events } => {
+                while let Some(front) = events.front() {
+                    if matches!(
+                        front,
+                        ModelTurnEvent::Finished(_) | ModelTurnEvent::ResponseAttemptSuperseded
+                    ) {
+                        break;
+                    }
+                    if let Some(ev) = events.pop_front() {
+                        out.push_back(ev);
+                    }
+                }
+            }
+            TurnInner::Streaming(state) if state.replacement.is_none() => {
+                while let Some(front) = state.pending.front() {
+                    if matches!(
+                        front,
+                        ModelTurnEvent::Finished(_) | ModelTurnEvent::ResponseAttemptSuperseded
+                    ) {
+                        break;
+                    }
+                    if let Some(ev) = state.pending.pop_front() {
+                        state.progress_started = None;
+                        state.visible_output = true;
+                        out.push_back(ev);
+                    }
+                }
+            }
+            TurnInner::Streaming(_) => {}
         }
     }
 }
