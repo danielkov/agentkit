@@ -1674,15 +1674,13 @@ async fn continuation_generated_image_reduces_into_real_transcript() {
 fn continuation_checkpoint_requires_identical_model_and_reasoning_settings() {
     let previous = json!({"type":"response.create", "model":"gpt-test", "reasoning":{"effort":"low", "summary":"auto"}, "input":[{"role":"user","content":"hello"}]});
     let output = json!({"type":"reasoning","id":"r", "summary":[], "encrypted_content":"opaque"});
-    let checkpoint = Checkpoint {
-        request: ZeroizingValue(previous.clone()),
-        response_id: "resp-1".into(),
-        raw_output: BTreeMap::new(),
-        replay_output: BTreeMap::from([(0, ZeroizingValue(json!([output])))]),
-        bytes: 0,
-        raw_output_bytes: 0,
-        completed: true,
-    };
+    let mut checkpoint = Checkpoint::from_request(&previous, 64 * 1024).unwrap();
+    checkpoint.response_id = "resp-1".into();
+    checkpoint.replay_output = BTreeMap::from([(
+        0,
+        PackedItems::encode(&[output.clone()], 64 * 1024).unwrap(),
+    )]);
+    checkpoint.completed = true;
     let mut current = previous.clone();
     current["input"]
         .as_array_mut()
@@ -2779,56 +2777,54 @@ fn upgrade_client_does_not_pool_rejected_keep_alive_connection_across_runtimes()
 }
 
 #[tokio::test]
-async fn continuation_checkpoint_bounds_annotation_heavy_value_heap() {
+async fn continuation_checkpoint_handles_reordered_terminal_output_keys() {
     let (endpoint, peer) = server(move |listener| {
         let mut ws = socket(&listener);
         receive(&mut ws);
-        success(&mut ws);
-        // Continuation must be disabled so the next turn sends the full request.
-        let wire = receive(&mut ws);
-        assert!(wire.get("previous_response_id").is_none());
-        assert_eq!(wire["input"].as_array().unwrap().len(), 5);
+        let frames = [
+            r#"{"type":"response.created","sequence_number":1,"response":{"id":"resp-1","model":"gpt-test"}}"#,
+            r#"{"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"id":"msg-1","type":"message"}}"#,
+            r#"{"type":"response.content_part.added","sequence_number":3,"item_id":"msg-1","output_index":0,"content_index":0,"part":{"type":"output_text"}}"#,
+            r#"{"type":"response.output_text.delta","sequence_number":4,"item_id":"msg-1","output_index":0,"content_index":0,"delta":"hello"}"#,
+            r#"{"type":"response.output_text.done","sequence_number":5,"item_id":"msg-1","output_index":0,"content_index":0,"text":"hello"}"#,
+            r#"{"type":"response.content_part.done","sequence_number":6,"item_id":"msg-1","output_index":0,"content_index":0,"part":{"type":"output_text","text":"hello"}}"#,
+            r#"{"type":"response.output_item.done","sequence_number":7,"output_index":0,"item":{"type":"message","id":"msg-1","role":"assistant","content":[{"type":"output_text","text":"hello"}]}}"#,
+            // Same JSON object with reordered top-level and nested object keys.
+            r#"{"type":"response.completed","sequence_number":8,"response":{"id":"resp-1","model":"gpt-test","status":"completed","output":[{"content":[{"text":"hello","type":"output_text"}],"role":"assistant","id":"msg-1","type":"message"}],"usage":{"input_tokens":3,"output_tokens":5}}}"#,
+        ];
+        for frame in frames {
+            ws.send(Message::Text(frame.into())).unwrap();
+        }
+
+        let next = receive_continuation(&mut ws);
+        assert_eq!(next["previous_response_id"], "resp-1");
+        assert_eq!(next["input"].as_array().unwrap().len(), 1);
         success_id(&mut ws, "resp-2");
     });
 
-    let mut cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket);
-    cfg.limits.max_request_bytes = 4096;
-    cfg.limits.max_text_bytes = 4096;
+    let cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket);
     let adapter = OpenAIResponsesAdapter::new(cfg).unwrap();
     let mut session = adapter
         .start_session(SessionConfig::new("session"))
         .await
         .unwrap();
     let mut request = request();
-    // Compact JSON for 200 empty objects in a tool schema is only ~600 bytes, well
-    // below max_request_bytes, but the decoded Value tree exceeds 4096 bytes.
-    request.available_tools.push(
-        serde_json::from_value(json!({
-            "name": "nested_schema",
-            "description": "desc",
-            "input_schema": {
-                "type": "object",
-                "anyOf": vec![json!({}); 200],
-            },
-            "annotations": {
-                "read_only_hint": false,
-                "destructive_hint": false,
-                "idempotent_hint": false,
-                "needs_approval_hint": false,
-                "supports_streaming_hint": false,
-            },
-            "metadata": {},
-        }))
-        .unwrap(),
-    );
     let mut turn = session.begin_turn(request.clone(), None).await.unwrap();
-    append_completed(&mut turn, &mut request).await;
+    let events = drain(&mut turn).await.unwrap();
+    let Some(ModelTurnEvent::Finished(result)) = events.into_iter().last() else {
+        panic!("expected Finished event");
+    };
+    request.transcript.extend(result.output_items);
     {
         let state = session.websocket.lock().unwrap();
-        let connection = state.idle.as_ref().unwrap();
-        assert!(connection.checkpoint.is_none());
+        let checkpoint = state.idle.as_ref().unwrap().checkpoint.as_ref().unwrap();
+        assert!(checkpoint.completed);
+        assert!(checkpoint.raw_output.is_empty());
+        assert_eq!(checkpoint.raw_output_bytes, 0);
     }
-    append_tool_result(&mut request);
+    request
+        .transcript
+        .push(Item::text(ItemKind::User, "follow-up"));
     let mut next = session.begin_turn(request, None).await.unwrap();
     finished(&drain(&mut next).await.unwrap());
     peer.join().unwrap();
@@ -2845,8 +2841,7 @@ fn zeroizing_value_scrubs_full_payload_tree() {
         ],
         "nested": [[1, true, "deep"]]
     });
-    assert!(retained_value_bytes_within(&value, 1024 * 1024).is_some());
-    assert!(retained_value_bytes_within(&value, 32).is_none());
+    assert!(PackedItems::encode(&[value.clone()], 32).is_none());
     zeroize_value(&mut value);
     assert!(value.is_null());
 }
