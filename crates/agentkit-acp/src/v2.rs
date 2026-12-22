@@ -779,31 +779,27 @@ impl AcpIntegration {
             _ => {}
         }
 
-        let update = {
-            let mut current_messages = session
-                .current_messages
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            let mut part_kinds = session
-                .part_kinds
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            if ensure_message && current_messages.is_none() {
-                let sequence = session.next_message.fetch_add(1, Ordering::Relaxed);
-                *current_messages = Some(CurrentMessageIds {
-                    agent: wire::MessageId::new(format!(
-                        "{}-agent-{sequence}",
-                        session.acp_session_id
-                    )),
-                    thought: wire::MessageId::new(format!(
-                        "{}-thought-{sequence}",
-                        session.acp_session_id
-                    )),
-                });
-                part_kinds.clear();
-            }
-            event_to_update(event, current_messages.as_ref(), &mut part_kinds)
-        };
+        let mut current_messages = session
+            .current_messages
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut part_kinds = session
+            .part_kinds
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if ensure_message && current_messages.is_none() {
+            let sequence = session.next_message.fetch_add(1, Ordering::Relaxed);
+            *current_messages = Some(CurrentMessageIds {
+                agent: wire::MessageId::new(format!("{}-agent-{sequence}", session.acp_session_id)),
+                thought: wire::MessageId::new(format!(
+                    "{}-thought-{sequence}",
+                    session.acp_session_id
+                )),
+            });
+            part_kinds.clear();
+        }
+        let update = event_to_update(event, current_messages.as_ref(), &mut part_kinds);
+        drop(current_messages);
         let Some(update) = update else {
             return;
         };

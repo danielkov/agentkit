@@ -452,12 +452,24 @@ impl PendingPrompts {
             if queue.entries.is_empty() {
                 Vec::new()
             } else {
-                let mut cancelled = Vec::new();
-                let mut keep = VecDeque::new();
+                let total = queue.entries.len();
+                let mut cancelled = if only_ordinary {
+                    Vec::new()
+                } else {
+                    Vec::with_capacity(total)
+                };
+                let mut keep = if only_ordinary {
+                    VecDeque::with_capacity(total)
+                } else {
+                    VecDeque::new()
+                };
                 for entry in std::mem::take(&mut queue.entries) {
                     if only_ordinary && explicit_delivery(&entry.request) {
                         keep.push_back(entry);
                     } else {
+                        if cancelled.is_empty() {
+                            cancelled.reserve(total);
+                        }
                         let group = queue.remove_group(&entry);
                         cancelled.push((entry, group));
                     }
@@ -536,16 +548,27 @@ impl PendingPrompts {
             if queue.entries.is_empty() {
                 return Vec::new();
             }
+            let total = queue.entries.len();
+            let claim_cap = match mode {
+                Claim::One(_) => 1,
+                Claim::Batch(_) => total,
+            };
             let mut cancelled = Vec::new();
             let mut claims = Vec::new();
-            let mut retained = VecDeque::with_capacity(queue.entries.len());
+            let mut retained = VecDeque::with_capacity(total);
             for entry in std::mem::take(&mut queue.entries) {
                 if queue.groups[&entry.group].cancelled() {
+                    if cancelled.is_empty() {
+                        cancelled.reserve(total);
+                    }
                     let group = queue.remove_group(&entry);
                     cancelled.push((entry, group));
                 } else if is_steer(&entry.request)
                     && (matches!(mode, Claim::Batch(_)) || claims.is_empty())
                 {
+                    if claims.is_empty() {
+                        claims.reserve(claim_cap);
+                    }
                     queue
                         .groups
                         .get_mut(&entry.group)
@@ -565,10 +588,14 @@ impl PendingPrompts {
                         .get_mut(&entry.group)
                         .expect("entry has a live group");
                     if group.cancelled() {
+                        if cancelled.is_empty() {
+                            cancelled.reserve(total);
+                        }
                         let group = queue.remove_group(&entry);
                         cancelled.push((entry, group));
                     } else {
                         group.claimed = true;
+                        claims.reserve(1);
                         claims.push(entry);
                         break;
                     }

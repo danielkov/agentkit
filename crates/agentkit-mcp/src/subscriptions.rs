@@ -249,12 +249,16 @@ fn verify_resources(
         .resource_subscriptions
         .as_deref()
         .unwrap_or_default();
-    let all_accepted = if accepted.len() > 16 && requested.len() > 1 {
-        let accepted_set: std::collections::HashSet<&str> =
-            accepted.iter().map(String::as_str).collect();
-        requested
-            .iter()
-            .all(|uri| accepted_set.contains(uri.as_str()))
+    let all_accepted = if accepted.len() > 16 && requested.len() > 4 {
+        if !accepted.contains(&requested[0]) {
+            false
+        } else {
+            let accepted_set: std::collections::HashSet<&str> =
+                accepted.iter().map(String::as_str).collect();
+            requested[1..]
+                .iter()
+                .all(|uri| accepted_set.contains(uri.as_str()))
+        }
     } else {
         requested.iter().all(|uri| accepted.contains(uri))
     };

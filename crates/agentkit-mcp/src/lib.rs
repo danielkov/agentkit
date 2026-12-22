@@ -3669,21 +3669,33 @@ impl McpServerManager {
             return;
         }
 
-        let tool_index = (upsert_count > 4 && snapshot.tools.len() > 8).then(|| {
-            let mut map = HashMap::with_capacity(snapshot.tools.len());
-            for tool in &snapshot.tools {
-                map.entry(tool.name.as_ref()).or_insert(tool);
-            }
-            map
-        });
+        const PREFIX_SCAN_LIMIT: usize = 16;
+        let mut tool_index: Option<HashMap<&str, &McpTool>> = None;
 
         for raw_name in added.iter().chain(changed.iter()) {
             let tool = if let Some(index) = &tool_index {
+                index.get(raw_name.as_str()).copied()
+            } else if let Some(found) = snapshot
+                .tools
+                .iter()
+                .take(PREFIX_SCAN_LIMIT)
+                .find(|tool| tool.name.as_ref() == raw_name.as_str())
+            {
+                Some(found)
+            } else if upsert_count > 4 && snapshot.tools.len() > PREFIX_SCAN_LIMIT {
+                let index = tool_index.get_or_insert_with(|| {
+                    let mut map = HashMap::with_capacity(snapshot.tools.len());
+                    for tool in &snapshot.tools {
+                        map.entry(tool.name.as_ref()).or_insert(tool);
+                    }
+                    map
+                });
                 index.get(raw_name.as_str()).copied()
             } else {
                 snapshot
                     .tools
                     .iter()
+                    .skip(PREFIX_SCAN_LIMIT)
                     .find(|tool| tool.name.as_ref() == raw_name.as_str())
             };
             if let Some(tool) = tool {
