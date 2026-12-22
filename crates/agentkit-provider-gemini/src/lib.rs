@@ -410,16 +410,19 @@ impl ReplayRequest {
             {
                 let next_attempt = bytes.len().saturating_add(chunk.len());
                 let prev_wire = wire_bytes.fetch_add(chunk.len(), Ordering::SeqCst);
-                if next_attempt > max_attempt || prev_wire.saturating_add(chunk.len()) > max_wire {
+                let next_wire = prev_wire.saturating_add(chunk.len());
+                if next_attempt > max_attempt || next_wire > max_wire {
                     return Err(HttpError::Other(
                         "Gemini response exceeded configured byte limit".into(),
                     ));
                 }
                 integrity.observe(&chunk);
                 if !chunk.is_empty() {
-                    if next_attempt > bytes.capacity() && hint > next_attempt {
-                        let target = hint.min(next_attempt.saturating_mul(2));
-                        bytes.reserve(target.saturating_sub(bytes.len()));
+                    let remaining_wire = max_wire.saturating_sub(next_wire);
+                    let max_target = hint.min(next_attempt.saturating_add(remaining_wire));
+                    if next_attempt > bytes.capacity() && max_target >= next_attempt {
+                        let target = max_target.min(next_attempt.saturating_mul(2));
+                        bytes.reserve_exact(target.saturating_sub(bytes.len()));
                     }
                     bytes.extend_from_slice(&chunk);
                 }

@@ -195,12 +195,11 @@ struct StreamingState {
 
 #[cfg(any(feature = "batch", test))]
 struct GuardedBodyStream {
-    body: BodyStream,
+    body: Option<BodyStream>,
     idle_timeout: Option<Duration>,
     idle_timer: StreamIdleTimer,
     deadline: Option<LogicalDeadline>,
     integrity: TruncatedStreamDetector,
-    done: bool,
 }
 
 #[cfg(any(feature = "batch", test))]
@@ -212,29 +211,29 @@ impl futures_util::Stream for GuardedBodyStream {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        if this.done {
+        let Some(body) = this.body.as_mut() else {
             return std::task::Poll::Ready(None);
-        }
-        match this.idle_timer.poll_next_chunk(
-            cx,
-            &mut this.body,
-            this.idle_timeout,
-            this.deadline.as_ref(),
-        ) {
+        };
+        match this
+            .idle_timer
+            .poll_next_chunk(cx, body, this.idle_timeout, this.deadline.as_ref())
+        {
             std::task::Poll::Pending => std::task::Poll::Pending,
             std::task::Poll::Ready(Ok(Some(bytes))) => {
                 this.integrity.observe(&bytes);
                 std::task::Poll::Ready(Some(Ok(bytes)))
             }
             std::task::Poll::Ready(Ok(None)) => {
-                this.done = true;
+                this.body = None;
+                this.idle_timer.reset_pending();
                 match this.integrity.finish() {
                     Ok(()) => std::task::Poll::Ready(None),
                     Err(error) => std::task::Poll::Ready(Some(Err(error))),
                 }
             }
             std::task::Poll::Ready(Err(error)) => {
-                this.done = true;
+                this.body = None;
+                this.idle_timer.reset_pending();
                 std::task::Poll::Ready(Some(Err(error)))
             }
         }
@@ -590,8 +589,7 @@ impl RequestExecutor {
             idle_timer: StreamIdleTimer::new(),
             deadline: self.deadline.clone(),
             integrity: TruncatedStreamDetector::from_headers(response.headers()),
-            body: response.bytes_stream(),
-            done: false,
+            body: Some(response.bytes_stream()),
         })
     }
 }
@@ -1944,5 +1942,113 @@ mod tests {
         controller.interrupt();
         let err = turn.next_event(Some(checkpoint)).await.unwrap_err();
         assert!(matches!(err, LoopError::Cancelled));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn guarded_body_stream_drops_underlying_body_on_timeout_and_eof() {
+        struct DropTrackedStream<S> {
+            inner: S,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl<S> Drop for DropTrackedStream<S> {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        impl<S: futures_util::Stream<Item = Result<Bytes, HttpError>> + Unpin> futures_util::Stream
+            for DropTrackedStream<S>
+        {
+            type Item = Result<Bytes, HttpError>;
+
+            fn poll_next(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Self::Item>> {
+                std::pin::Pin::new(&mut self.inner).poll_next(cx)
+            }
+        }
+
+        struct UnusedClient;
+
+        #[async_trait]
+        impl HttpClient for UnusedClient {
+            async fn execute(&self, _request: HttpRequest) -> Result<HttpResponse, HttpError> {
+                unreachable!("guard_body_stream does not execute HTTP requests")
+            }
+        }
+
+        let executor = RequestExecutor::new(
+            &Http::from_arc(Arc::new(UnusedClient)),
+            Authentication::bearer("test-key"),
+            Some(ResilienceConfig {
+                stream_idle_timeout: Some(Duration::from_millis(20)),
+                ..ResilienceConfig::unbounded()
+            }),
+        );
+
+        // Timeout drops the underlying body even while the finished stream is retained.
+        let dropped = Arc::new(AtomicBool::new(false));
+        let body: BodyStream = Box::pin(DropTrackedStream {
+            inner: stream::pending(),
+            dropped: dropped.clone(),
+        });
+        let response = HttpResponse::new(
+            StatusCode::OK,
+            HeaderMap::new(),
+            "https://example.invalid/files".to_string(),
+            body,
+        );
+        let mut guarded = executor.guard_body_stream(response);
+        assert!(matches!(
+            guarded.next().await,
+            Some(Err(HttpError::Timeout { .. }))
+        ));
+        assert!(guarded.next().await.is_none());
+        assert!(dropped.load(Ordering::SeqCst));
+
+        // Clean EOF also drops the underlying body while the stream wrapper is retained.
+        let dropped = Arc::new(AtomicBool::new(false));
+        let body: BodyStream = Box::pin(DropTrackedStream {
+            inner: stream::iter([Ok(Bytes::from_static(b"ok"))]),
+            dropped: dropped.clone(),
+        });
+        let response = HttpResponse::new(
+            StatusCode::OK,
+            HeaderMap::new(),
+            "https://example.invalid/files".to_string(),
+            body,
+        );
+        let mut guarded = executor.guard_body_stream(response);
+        assert_eq!(
+            guarded.next().await.unwrap().unwrap(),
+            Bytes::from_static(b"ok")
+        );
+        assert!(guarded.next().await.is_none());
+        assert!(dropped.load(Ordering::SeqCst));
+
+        // Truncated EOF drops the underlying body immediately when surfacing the integrity error.
+        let dropped = Arc::new(AtomicBool::new(false));
+        let body: BodyStream = Box::pin(DropTrackedStream {
+            inner: stream::iter([Ok(Bytes::from_static(b"ok"))]),
+            dropped: dropped.clone(),
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("100"));
+        let response = HttpResponse::new(
+            StatusCode::OK,
+            headers,
+            "https://example.invalid/files".to_string(),
+            body,
+        );
+        let mut guarded = executor.guard_body_stream(response);
+        assert_eq!(
+            guarded.next().await.unwrap().unwrap(),
+            Bytes::from_static(b"ok")
+        );
+        assert!(guarded.next().await.unwrap().is_err());
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(guarded.next().await.is_none());
     }
 }

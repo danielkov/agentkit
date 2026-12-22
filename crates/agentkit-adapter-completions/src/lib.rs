@@ -642,9 +642,9 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
                     integrity.observe(&chunk);
                     if !chunk.is_empty() {
                         let next_len = bytes.len().saturating_add(chunk.len());
-                        if next_len > bytes.capacity() && hint > next_len {
+                        if next_len > bytes.capacity() && hint >= next_len {
                             let target = hint.min(next_len.saturating_mul(2));
-                            bytes.reserve(target.saturating_sub(bytes.len()));
+                            bytes.reserve_exact(target.saturating_sub(bytes.len()));
                         }
                         bytes.extend_from_slice(&chunk);
                     }

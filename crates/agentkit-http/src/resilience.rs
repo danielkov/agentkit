@@ -306,12 +306,34 @@ impl Drop for DetachWakerOnDrop {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ChunkPollKey {
+    body_ptr: usize,
+    idle_timeout: Option<Duration>,
+    deadline: Option<(Instant, Duration)>,
+}
+
+impl ChunkPollKey {
+    fn new(
+        body: &BodyStream,
+        idle_timeout: Option<Duration>,
+        deadline: Option<&LogicalDeadline>,
+    ) -> Self {
+        let body_ptr = std::ptr::from_ref(body.as_ref().get_ref()) as *const () as usize;
+        Self {
+            body_ptr,
+            idle_timeout,
+            deadline: deadline.map(|d| (d.started_at, d.budget)),
+        }
+    }
+}
+
 struct IdlePollState {
     timeout: Duration,
     target: Instant,
     overflow: Duration,
-    budget_limited: bool,
-    timeout_operation: &'static str,
+    error_operation: &'static str,
+    error_timeout: Duration,
 }
 
 impl IdlePollState {
@@ -333,6 +355,14 @@ impl IdlePollState {
         };
         let budget_limited =
             remaining.is_some_and(|remaining| idle_timeout.is_none_or(|idle| remaining <= idle));
+        let (error_operation, error_timeout) = if budget_limited {
+            let budget = deadline
+                .expect("budget-limited timeout has deadline")
+                .budget;
+            ("logical request retry budget", budget)
+        } else {
+            (timeout_operation, timeout)
+        };
         let seg = timeout.min(MAX_SEGMENT);
         let overflow = timeout.saturating_sub(seg);
         let now = Instant::now();
@@ -341,21 +371,15 @@ impl IdlePollState {
             timeout,
             target,
             overflow,
-            budget_limited,
-            timeout_operation,
+            error_operation,
+            error_timeout,
         }))
     }
 
-    fn timeout_error(&self, deadline: Option<&LogicalDeadline>) -> HttpError {
-        if self.budget_limited {
-            deadline
-                .expect("budget-limited timeout has deadline")
-                .timeout_error()
-        } else {
-            HttpError::Timeout {
-                operation: self.timeout_operation,
-                timeout: self.timeout,
-            }
+    fn timeout_error(&self) -> HttpError {
+        HttpError::Timeout {
+            operation: self.error_operation,
+            timeout: self.error_timeout,
         }
     }
 }
@@ -370,7 +394,7 @@ impl IdlePollState {
 pub struct StreamIdleTimer {
     delay: Option<(Instant, Delay)>,
     waker: Option<(std::sync::Arc<ForwardWaker>, std::task::Waker)>,
-    pending_chunk: Option<IdlePollState>,
+    pending_chunk: Option<(ChunkPollKey, IdlePollState)>,
 }
 
 impl Drop for StreamIdleTimer {
@@ -415,6 +439,20 @@ impl StreamIdleTimer {
         }
     }
 
+    /// Clears any in-flight [`poll_next_chunk`](Self::poll_next_chunk) state
+    /// and detaches the forwarding waker.
+    ///
+    /// Call this if you abandon a `Poll::Pending` call to
+    /// [`poll_next_chunk`](Self::poll_next_chunk) and plan to reuse the timer
+    /// for another read with the same stream and timeout arguments.
+    pub fn reset_pending(&mut self) {
+        if self.pending_chunk.take().is_some()
+            && let Some((forward, _)) = &self.waker
+        {
+            forward.clear();
+        }
+    }
+
     /// Polls the next chunk from `body` in place, enforcing `idle_timeout` and
     /// `deadline` while reusing the underlying timer registration across polls.
     pub fn poll_next_chunk(
@@ -424,34 +462,38 @@ impl StreamIdleTimer {
         idle_timeout: Option<Duration>,
         deadline: Option<&LogicalDeadline>,
     ) -> std::task::Poll<Result<Option<Bytes>, HttpError>> {
-        if self.pending_chunk.is_none()
-            && let Some(deadline) = deadline
-            && deadline.budget != Duration::MAX
-            && let Err(err) = deadline.remaining()
+        let key = ChunkPollKey::new(body, idle_timeout, deadline);
+        if self
+            .pending_chunk
+            .as_ref()
+            .is_some_and(|(saved_key, _)| *saved_key != key)
         {
-            return std::task::Poll::Ready(Err(err));
+            self.reset_pending();
         }
-        if let std::task::Poll::Ready(item) = Stream::poll_next(std::pin::Pin::new(body), cx) {
-            if self.pending_chunk.take().is_some()
-                && let Some((forward, _)) = &self.waker
-            {
-                forward.clear();
+        let prepared = if self.pending_chunk.is_none() {
+            match IdlePollState::prepare(idle_timeout, deadline, "response stream idle") {
+                Ok(state) => state,
+                Err(err) => return std::task::Poll::Ready(Err(err)),
             }
+        } else {
+            None
+        };
+        if let std::task::Poll::Ready(item) = Stream::poll_next(std::pin::Pin::new(body), cx) {
+            self.reset_pending();
             return std::task::Poll::Ready(item.transpose());
         }
         let mut state = match self.pending_chunk.take() {
-            Some(state) => state,
-            None => match IdlePollState::prepare(idle_timeout, deadline, "response stream idle") {
-                Ok(Some(state)) => state,
-                Ok(None) => return std::task::Poll::Pending,
-                Err(err) => return std::task::Poll::Ready(Err(err)),
+            Some((_, state)) => state,
+            None => match prepared {
+                Some(state) => state,
+                None => return std::task::Poll::Pending,
             },
         };
         if state.timeout.is_zero() {
             if let Some((forward, _)) = &self.waker {
                 forward.clear();
             }
-            return std::task::Poll::Ready(Err(state.timeout_error(deadline)));
+            return std::task::Poll::Ready(Err(state.timeout_error()));
         }
         let mut dummy = DetachWakerOnDrop(None);
         let expired = self.poll_timer_expired(cx, &mut state, &mut dummy, false);
@@ -459,9 +501,9 @@ impl StreamIdleTimer {
             if let Some((forward, _)) = &self.waker {
                 forward.clear();
             }
-            return std::task::Poll::Ready(Err(state.timeout_error(deadline)));
+            return std::task::Poll::Ready(Err(state.timeout_error()));
         }
-        self.pending_chunk = Some(state);
+        self.pending_chunk = Some((key, state));
         std::task::Poll::Pending
     }
 
@@ -571,16 +613,10 @@ impl StreamIdleTimer {
     where
         F: Future<Output = Result<T, HttpError>>,
     {
-        self.pending_chunk = None;
-        if !timer_first
-            && let Some(deadline) = deadline
-            && deadline.budget != Duration::MAX
-        {
-            deadline.remaining()?;
-        }
+        self.reset_pending();
+        let mut call_state = IdlePollState::prepare(idle_timeout, deadline, timeout_operation)?;
 
         futures_util::pin_mut!(operation);
-        let mut call_state: Option<IdlePollState> = None;
         let mut detach_guard = DetachWakerOnDrop(None);
 
         futures_util::future::poll_fn(|cx| {
@@ -588,14 +624,7 @@ impl StreamIdleTimer {
                 return std::task::Poll::Ready(result);
             }
 
-            let Some(state) = (match &mut call_state {
-                Some(state) => Some(state),
-                None => match IdlePollState::prepare(idle_timeout, deadline, timeout_operation) {
-                    Ok(Some(state)) => Some(call_state.insert(state)),
-                    Ok(None) => None,
-                    Err(err) => return std::task::Poll::Ready(Err(err)),
-                },
-            }) else {
+            let Some(state) = call_state.as_mut() else {
                 return if timer_first {
                     operation.as_mut().poll(cx)
                 } else {
@@ -604,11 +633,11 @@ impl StreamIdleTimer {
             };
 
             if state.timeout.is_zero() {
-                return std::task::Poll::Ready(Err(state.timeout_error(deadline)));
+                return std::task::Poll::Ready(Err(state.timeout_error()));
             }
 
             if self.poll_timer_expired(cx, state, &mut detach_guard, true) {
-                return std::task::Poll::Ready(Err(state.timeout_error(deadline)));
+                return std::task::Poll::Ready(Err(state.timeout_error()));
             }
 
             if timer_first && let std::task::Poll::Ready(result) = operation.as_mut().poll(cx) {
@@ -643,11 +672,7 @@ impl Future for NextChunkFuture<'_> {
 
 impl Drop for NextChunkFuture<'_> {
     fn drop(&mut self) {
-        if self.timer.pending_chunk.take().is_some()
-            && let Some((forward, _)) = &self.timer.waker
-        {
-            forward.clear();
-        }
+        self.timer.reset_pending();
     }
 }
 
@@ -942,31 +967,48 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn stream_idle_timer_poll_next_chunk_times_out_and_detaches_on_drop() {
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::task::{Context, Wake, Waker};
 
-        struct CountingWaker(AtomicUsize);
-        impl Wake for CountingWaker {
-            fn wake(self: Arc<Self>) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
+        struct NoopWaker;
+        impl Wake for NoopWaker {
+            fn wake(self: Arc<Self>) {}
         }
 
-        // Dropping a timer that returned Pending must detach its waker.
-        let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
-        let waker = Waker::from(Arc::clone(&counter));
+        // Dropping a timer that returned Pending must detach its forwarding waker.
+        let waker = Waker::from(Arc::new(NoopWaker));
         let mut cx = Context::from_waker(&waker);
+        let forward = {
+            let mut timer = StreamIdleTimer::new();
+            let mut stalled: BodyStream = Box::pin(futures_util::stream::pending());
+            assert!(
+                timer
+                    .poll_next_chunk(&mut cx, &mut stalled, Some(Duration::from_secs(60)), None)
+                    .is_pending()
+            );
+            let forward = Arc::clone(&timer.waker.as_ref().expect("waker armed").0);
+            assert!(forward.target.lock().unwrap().is_some());
+            forward
+        };
+        assert!(forward.target.lock().unwrap().is_none());
+
+        // Switching from a pending poll_next_chunk to run_bounded detaches the waker.
         {
             let mut timer = StreamIdleTimer::new();
             let mut stalled: BodyStream = Box::pin(futures_util::stream::pending());
             assert!(
                 timer
-                    .poll_next_chunk(&mut cx, &mut stalled, Some(Duration::from_millis(25)), None)
+                    .poll_next_chunk(&mut cx, &mut stalled, Some(Duration::from_secs(60)), None)
                     .is_pending()
             );
+            let forward = Arc::clone(&timer.waker.as_ref().expect("waker armed").0);
+            assert!(forward.target.lock().unwrap().is_some());
+            let value = timer
+                .run_bounded(async { Ok::<_, HttpError>(7u8) }, None, None, "op")
+                .await
+                .unwrap();
+            assert_eq!(value, 7);
+            assert!(forward.target.lock().unwrap().is_none());
         }
-        Delay::new(Duration::from_millis(50)).await;
-        assert_eq!(counter.0.load(Ordering::SeqCst), 0);
 
         // Idle timeout fires via poll_next_chunk.
         let mut timer = StreamIdleTimer::new();
@@ -979,6 +1021,117 @@ mod tests {
             res,
             Err(HttpError::Timeout {
                 operation: "response stream idle",
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stream_idle_timer_cancelled_poll_does_not_leak_deadline_into_next_read() {
+        use std::sync::Arc;
+        use std::task::{Context, Wake, Waker};
+
+        struct NoopWaker;
+        impl Wake for NoopWaker {
+            fn wake(self: Arc<Self>) {}
+        }
+
+        let mut timer = StreamIdleTimer::new();
+        let mut stalled: BodyStream = Box::pin(futures_util::stream::pending());
+        let deadline = LogicalDeadline::new(Duration::from_millis(20));
+        {
+            let mut first = Box::pin(futures_util::future::poll_fn(|cx| {
+                timer.poll_next_chunk(cx, &mut stalled, None, Some(&deadline))
+            }));
+            assert!(futures_util::poll!(&mut first).is_pending());
+        }
+        Delay::new(Duration::from_millis(40)).await;
+
+        let waker = Waker::from(Arc::new(NoopWaker));
+        let mut cx = Context::from_waker(&waker);
+        let mut another_stalled: BodyStream = Box::pin(futures_util::stream::pending());
+        assert!(
+            timer
+                .poll_next_chunk(&mut cx, &mut another_stalled, None, None)
+                .is_pending()
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stream_idle_timer_chooses_limiting_timeout_before_first_poll() {
+        struct SlowFirstPollStream {
+            polled: bool,
+            delay: Duration,
+        }
+
+        impl Stream for SlowFirstPollStream {
+            type Item = Result<Bytes, HttpError>;
+
+            fn poll_next(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Self::Item>> {
+                if !self.polled {
+                    self.polled = true;
+                    std::thread::sleep(self.delay);
+                }
+                std::task::Poll::Pending
+            }
+        }
+
+        let mut timer = StreamIdleTimer::new();
+        let mut body: BodyStream = Box::pin(SlowFirstPollStream {
+            polled: false,
+            delay: Duration::from_millis(40),
+        });
+        let deadline = LogicalDeadline::new(Duration::from_millis(130));
+        let result = timer
+            .next_chunk(&mut body, Some(Duration::from_millis(100)), Some(&deadline))
+            .await;
+        assert!(matches!(
+            result,
+            Err(HttpError::Timeout {
+                operation: "response stream idle",
+                ..
+            })
+        ));
+
+        struct SlowFirstPollFuture {
+            polled: bool,
+            delay: Duration,
+        }
+
+        impl Future for SlowFirstPollFuture {
+            type Output = Result<(), HttpError>;
+
+            fn poll(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Self::Output> {
+                if !self.polled {
+                    self.polled = true;
+                    std::thread::sleep(self.delay);
+                }
+                std::task::Poll::Pending
+            }
+        }
+
+        let deadline = LogicalDeadline::new(Duration::from_millis(130));
+        let result = timer
+            .run_bounded(
+                SlowFirstPollFuture {
+                    polled: false,
+                    delay: Duration::from_millis(40),
+                },
+                Some(Duration::from_millis(100)),
+                Some(&deadline),
+                "op idle",
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(HttpError::Timeout {
+                operation: "op idle",
                 ..
             })
         ));
