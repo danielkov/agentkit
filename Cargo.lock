@@ -106,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-adapter-completions"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "agentkit-core",
  "agentkit-http",
@@ -169,7 +169,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-http"
-version = "0.10.8"
+version = "0.10.9"
 dependencies = [
  "async-trait",
  "bytes",
@@ -267,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-provider-anthropic"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "agentkit-core",
  "agentkit-http",
@@ -297,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-provider-cerebras"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "agentkit-core",
  "agentkit-http",
@@ -318,7 +318,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-provider-gemini"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "agentkit-core",
  "agentkit-http",
@@ -372,7 +372,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-provider-openai"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "agentkit-adapter-completions",
  "agentkit-core",
@@ -392,7 +392,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-provider-openrouter"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "agentkit-adapter-completions",
  "agentkit-core",

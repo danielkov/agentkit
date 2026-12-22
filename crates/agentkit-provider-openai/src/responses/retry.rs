@@ -1,5 +1,112 @@
 use super::*;
 
+/// The private endpoint sends independent reset windows, sometimes as
+/// compound durations. Normalize before dropping the HTTP or upgrade headers.
+pub(super) fn rejection_headers(
+    context: &ResponsesRequestContext,
+    status: StatusCode,
+    headers: &HeaderMap,
+) -> Option<HeaderMap> {
+    if context.config.profile != OpenAIResponsesProfile::ChatGptPrivate
+        || !context.client.retries_all_rejections()
+    {
+        return retry_headers(headers);
+    }
+    let delay = if status == StatusCode::TOO_MANY_REQUESTS {
+        private_rate_limit_delay(headers)?
+    } else {
+        agentkit_http::retry_hint(headers)?
+    }
+    .min(Duration::from_secs(10 * 60));
+    let mut normalized = HeaderMap::new();
+    normalized.insert(
+        "retry-after",
+        HeaderValue::from_str(&delay.as_secs_f64().to_string()).ok()?,
+    );
+    Some(normalized)
+}
+
+fn private_rate_limit_delay(headers: &HeaderMap) -> Option<Duration> {
+    headers
+        .iter()
+        .filter_map(|(name, value)| match name.as_str() {
+            // Parse each legacy window independently so a shorter first header
+            // cannot mask another, and preserve the shared Unix timestamp rules.
+            "retry-after" | "ratelimit-reset" | "x-rate-limit-reset" => {
+                let mut single = HeaderMap::with_capacity(1);
+                single.insert(name.clone(), value.clone());
+                agentkit_http::retry_hint(&single)
+            }
+            key if key.starts_with("x-ratelimit-reset") => {
+                parse_chatgpt_reset(value.to_str().ok()?)
+            }
+            _ => None,
+        })
+        .max()
+}
+
+#[test]
+fn legacy_reset_timestamps_compete_with_compound_windows_as_delays() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    for alias in ["ratelimit-reset", "x-rate-limit-reset"] {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            alias,
+            HeaderValue::from_str(&format!("{}s", now + 20)).unwrap(),
+        );
+        headers.insert("x-ratelimit-reset-tokens", HeaderValue::from_static("1s"));
+        headers.insert("retry-after", HeaderValue::from_static("2"));
+        let delay = private_rate_limit_delay(&headers).unwrap();
+        assert!((Duration::from_secs(15)..=Duration::from_secs(20)).contains(&delay));
+    }
+}
+
+fn parse_chatgpt_reset(value: &str) -> Option<Duration> {
+    let value = value.trim();
+    if let Ok(number) = value.strip_suffix('s').unwrap_or(value).parse::<f64>() {
+        if !number.is_finite() || number < 0.0 {
+            return None;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs_f64();
+        let seconds = if number >= 1e12 {
+            number / 1000.0 - now
+        } else if number >= 1e9 {
+            number - now
+        } else {
+            number
+        };
+        return Duration::try_from_secs_f64(seconds.max(0.0)).ok();
+    }
+    let mut total = Duration::ZERO;
+    let mut rest = value;
+    while !rest.is_empty() {
+        let number_len = rest
+            .find(|character: char| !character.is_ascii_digit() && character != '.')
+            .filter(|length| *length > 0)?;
+        let number = rest[..number_len].parse::<f64>().ok()?;
+        rest = &rest[number_len..];
+        let unit_len = rest
+            .find(|character: char| character.is_ascii_digit() || character == '.')
+            .unwrap_or(rest.len());
+        let seconds = match &rest[..unit_len] {
+            "h" => 3600.0,
+            "m" => 60.0,
+            "s" => 1.0,
+            "ms" => 0.001,
+            _ => return None,
+        };
+        total = total.saturating_add(Duration::try_from_secs_f64(number * seconds).ok()?);
+        rest = &rest[unit_len..];
+    }
+    (!value.is_empty()).then_some(total)
+}
+
 /// One accumulator per logical request; no event queue or background task.
 pub(super) struct RetryTracker {
     pub(super) started_at: Instant,
