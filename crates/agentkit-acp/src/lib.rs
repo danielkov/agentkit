@@ -478,15 +478,15 @@ impl AcpIntegration {
     fn route_event(&self, session_id: &AgentkitSessionId, event: AgentEvent) {
         let notification = {
             let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
-            let Some(acp_session_id) = inner.by_agentkit.get(session_id).cloned() else {
+            let Some(acp_session_id) = inner.by_agentkit.get(session_id) else {
                 tracing::debug!(%session_id, "dropping ACP event for unbound agentkit session");
                 return;
             };
-            let Some(state) = inner.by_acp.get(&acp_session_id) else {
+            let Some(state) = inner.by_acp.get(acp_session_id) else {
                 return;
             };
             let mut part_kinds = state.part_kinds.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(update) = event_to_update(&event, &mut part_kinds) else {
+            let Some(update) = event_to_update(event, &mut part_kinds) else {
                 return;
             };
             let notification = acp::SessionNotification::new(state.acp_session_id.clone(), update);
@@ -1467,7 +1467,7 @@ fn resource_item(resource: &acp::EmbeddedResource) -> Result<Item, AcpRuntimeErr
 }
 
 fn event_to_update(
-    event: &AgentEvent,
+    event: AgentEvent,
     part_kinds: &mut HashMap<PartId, PartKind>,
 ) -> Option<acp::SessionUpdate> {
     match event {
@@ -1477,12 +1477,14 @@ fn event_to_update(
             tool_status_update(&call.id, acp::ToolCallStatus::InProgress),
         )),
         AgentEvent::ToolExecutionProgress(result) => Some(acp::SessionUpdate::ToolCallUpdate(
-            tool_progress_update(result),
+            tool_progress_update(&result),
         )),
         AgentEvent::ToolResultReceived(result) => Some(acp::SessionUpdate::ToolCallUpdate(
-            tool_result_update(result),
+            tool_result_update(&result),
         )),
-        AgentEvent::UsageUpdated(usage) => usage_update(usage).map(acp::SessionUpdate::UsageUpdate),
+        AgentEvent::UsageUpdated(usage) => {
+            usage_update(&usage).map(acp::SessionUpdate::UsageUpdate)
+        }
         AgentEvent::Warning { message } => {
             tracing::warn!(%message, "agentkit warning while routing ACP event");
             None
@@ -1508,29 +1510,20 @@ fn event_to_update(
 }
 
 fn delta_to_update(
-    delta: &Delta,
+    delta: Delta,
     part_kinds: &mut HashMap<PartId, PartKind>,
 ) -> Option<acp::SessionUpdate> {
     match delta {
         Delta::BeginPart { part_id, kind } => {
-            part_kinds.insert(part_id.clone(), *kind);
+            part_kinds.insert(part_id, kind);
             None
         }
-        Delta::AppendText { part_id, chunk } => match part_kinds.get(part_id) {
+        Delta::AppendText { part_id, chunk } => match part_kinds.get(&part_id) {
             Some(PartKind::Reasoning) => Some(acp::SessionUpdate::AgentThoughtChunk(
-                acp::ContentChunk::new(acp::ContentBlock::Text(acp::TextContent::new(
-                    chunk.clone(),
-                ))),
+                acp::ContentChunk::new(acp::ContentBlock::Text(acp::TextContent::new(chunk))),
             )),
-            Some(PartKind::Text) => Some(acp::SessionUpdate::AgentMessageChunk(
-                acp::ContentChunk::new(acp::ContentBlock::Text(acp::TextContent::new(
-                    chunk.clone(),
-                ))),
-            )),
-            None => Some(acp::SessionUpdate::AgentMessageChunk(
-                acp::ContentChunk::new(acp::ContentBlock::Text(acp::TextContent::new(
-                    chunk.clone(),
-                ))),
+            Some(PartKind::Text) | None => Some(acp::SessionUpdate::AgentMessageChunk(
+                acp::ContentChunk::new(acp::ContentBlock::Text(acp::TextContent::new(chunk))),
             )),
             Some(_) => None,
         },
@@ -1544,10 +1537,10 @@ fn delta_to_update(
     }
 }
 
-fn tool_call(call: &ToolCallPart) -> acp::ToolCall {
-    acp::ToolCall::new(acp::ToolCallId::new(call.id.to_string()), call.name.clone())
+fn tool_call(call: ToolCallPart) -> acp::ToolCall {
+    acp::ToolCall::new(acp::ToolCallId::new(call.id.0), call.name)
         .status(acp::ToolCallStatus::Pending)
-        .raw_input(call.input.clone())
+        .raw_input(call.input)
 }
 
 fn tool_result_update(result: &ToolResultPart) -> acp::ToolCallUpdate {
@@ -2350,7 +2343,7 @@ mod tests {
 
     #[test]
     fn tool_call_update_starts_pending() {
-        let update = tool_call(&ToolCallPart::new("call-1", "example_tool", json!({})));
+        let update = tool_call(ToolCallPart::new("call-1", "example_tool", json!({})));
 
         assert_eq!(update.status, acp::ToolCallStatus::Pending);
     }
@@ -3092,7 +3085,7 @@ mod tests {
         let mut part_kinds = HashMap::new();
         assert!(
             delta_to_update(
-                &Delta::BeginPart {
+                Delta::BeginPart {
                     part_id: PartId::new("reasoning"),
                     kind: PartKind::Reasoning,
                 },
@@ -3102,7 +3095,7 @@ mod tests {
         );
         assert!(
             delta_to_update(
-                &Delta::BeginPart {
+                Delta::BeginPart {
                     part_id: PartId::new("text"),
                     kind: PartKind::Text,
                 },
@@ -3112,7 +3105,7 @@ mod tests {
         );
         assert!(
             delta_to_update(
-                &Delta::CommitPart {
+                Delta::CommitPart {
                     part: Part::text("visible"),
                 },
                 &mut part_kinds,
@@ -3121,7 +3114,7 @@ mod tests {
         );
 
         let update = delta_to_update(
-            &Delta::AppendText {
+            Delta::AppendText {
                 part_id: PartId::new("reasoning"),
                 chunk: "hidden".into(),
             },

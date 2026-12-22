@@ -504,9 +504,9 @@ impl AcpIntegration {
             .by_acp
             .remove(session_id)
             .ok_or_else(|| AcpRuntimeError::SessionNotFound(session_id.to_string()))?;
-        inner
-            .by_agentkit
-            .retain(|_, mapped| mapped != &session.acp_session_id);
+        if inner.by_agentkit.get(&session.agentkit_session_id) == Some(&session.acp_session_id) {
+            inner.by_agentkit.remove(&session.agentkit_session_id);
+        }
         drop(inner);
         AcpSessionHandle { session }.close();
         Ok(())
@@ -719,6 +719,10 @@ impl AcpIntegration {
             Arc::clone(session)
         };
 
+        let ensure_message = matches!(
+            event,
+            AgentEvent::ContentDelta(_) | AgentEvent::ToolCallRequested(_)
+        );
         match &event {
             AgentEvent::TurnStarted { turn_id, .. } => {
                 let prompt_owned = session
@@ -772,29 +776,35 @@ impl AcpIntegration {
             AgentEvent::ToolExecutionStarted(_) | AgentEvent::ToolResultReceived(_) => {
                 finish_model_message(&session);
             }
-            AgentEvent::ContentDelta(_) | AgentEvent::ToolCallRequested(_) => {
-                let has_message = session
-                    .current_messages
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .is_some();
-                if !has_message {
-                    start_model_message(&session);
-                }
-            }
             _ => {}
         }
 
-        let message_ids = session
-            .current_messages
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        let mut part_kinds = session
-            .part_kinds
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let Some(update) = event_to_update(&event, message_ids.as_ref(), &mut part_kinds) else {
+        let update = {
+            let mut current_messages = session
+                .current_messages
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let mut part_kinds = session
+                .part_kinds
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if ensure_message && current_messages.is_none() {
+                let sequence = session.next_message.fetch_add(1, Ordering::Relaxed);
+                *current_messages = Some(CurrentMessageIds {
+                    agent: wire::MessageId::new(format!(
+                        "{}-agent-{sequence}",
+                        session.acp_session_id
+                    )),
+                    thought: wire::MessageId::new(format!(
+                        "{}-thought-{sequence}",
+                        session.acp_session_id
+                    )),
+                });
+                part_kinds.clear();
+            }
+            event_to_update(event, current_messages.as_ref(), &mut part_kinds)
+        };
+        let Some(update) = update else {
             return;
         };
         if let Err(error) = session.sink.update(wire::UpdateSessionNotification::new(
@@ -1323,11 +1333,7 @@ where
             })
             .map(|entry| entry.info.clone())
             .collect::<Vec<_>>();
-        infos.sort_by(|left, right| {
-            left.session_id
-                .to_string()
-                .cmp(&right.session_id.to_string())
-        });
+        infos.sort_by_cached_key(|info| info.session_id.to_string());
         Ok(wire::ListSessionsResponse::new(infos))
     }
 
@@ -1973,7 +1979,7 @@ fn resource_item(resource: &wire::EmbeddedResource) -> Result<Item, AcpRuntimeEr
 }
 
 fn event_to_update(
-    event: &AgentEvent,
+    event: AgentEvent,
     message_ids: Option<&CurrentMessageIds>,
     part_kinds: &mut HashMap<PartId, PartKind>,
 ) -> Option<wire::SessionUpdate> {
@@ -1986,11 +1992,11 @@ fn event_to_update(
             tool_status_update(&call.id, wire::ToolCallStatus::InProgress),
         )),
         AgentEvent::ToolExecutionProgress(result) => Some(wire::SessionUpdate::ToolCallUpdate(
-            tool_result_update(result, wire::ToolCallStatus::InProgress),
+            tool_result_update(&result, wire::ToolCallStatus::InProgress),
         )),
         AgentEvent::ToolResultReceived(result) => {
             Some(wire::SessionUpdate::ToolCallUpdate(tool_result_update(
-                result,
+                &result,
                 if result.is_error {
                     wire::ToolCallStatus::Failed
                 } else {
@@ -2011,19 +2017,19 @@ fn event_to_update(
 }
 
 fn delta_to_update(
-    delta: &Delta,
+    delta: Delta,
     message_ids: Option<&CurrentMessageIds>,
     part_kinds: &mut HashMap<PartId, PartKind>,
 ) -> Option<wire::SessionUpdate> {
     match delta {
         Delta::BeginPart { part_id, kind } => {
-            part_kinds.insert(part_id.clone(), *kind);
+            part_kinds.insert(part_id, kind);
             None
         }
         Delta::AppendText { part_id, chunk } => {
             let message_ids = message_ids?;
-            let content = wire::ContentBlock::Text(wire::TextContent::new(chunk.clone()));
-            match part_kinds.get(part_id) {
+            let content = wire::ContentBlock::Text(wire::TextContent::new(chunk));
+            match part_kinds.get(&part_id) {
                 Some(PartKind::Reasoning) => Some(wire::SessionUpdate::AgentThoughtChunk(
                     wire::ContentChunk::new(content, message_ids.thought.clone()),
                 )),
@@ -2040,11 +2046,11 @@ fn delta_to_update(
     }
 }
 
-fn tool_call_update(call: &ToolCallPart) -> wire::ToolCallUpdate {
-    wire::ToolCallUpdate::new(call.id.to_string())
-        .title(call.name.clone())
+fn tool_call_update(call: ToolCallPart) -> wire::ToolCallUpdate {
+    wire::ToolCallUpdate::new(call.id.0)
+        .title(call.name)
         .status(wire::ToolCallStatus::Pending)
-        .raw_input(call.input.clone())
+        .raw_input(call.input)
 }
 
 fn tool_status_update(
