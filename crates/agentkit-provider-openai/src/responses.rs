@@ -1190,12 +1190,29 @@ struct BoundedZeroizingWriter {
 
 impl std::io::Write for BoundedZeroizingWriter {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        if self.buf.len().saturating_add(data.len()) > self.limit {
+        let next_len = self.buf.len().saturating_add(data.len());
+        if next_len > self.limit {
             self.exceeded = true;
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "byte limit exceeded",
             ));
+        }
+        if next_len > self.buf.capacity() {
+            // Allocate a fresh zeroizing buffer and replace the old one so
+            // `Zeroizing::drop` wipes every byte of the previous backing
+            // allocation before freeing it (avoiding raw `Vec` realloc).
+            let new_cap = self
+                .buf
+                .capacity()
+                .saturating_mul(2)
+                .max(next_len)
+                .min(self.limit);
+            let mut grown = Zeroizing::new(Vec::with_capacity(new_cap));
+            grown.extend_from_slice(&self.buf);
+            let mut old = std::mem::replace(&mut self.buf, grown);
+            old.zeroize();
+            drop(old);
         }
         self.buf.extend_from_slice(data);
         Ok(data.len())
@@ -1503,18 +1520,30 @@ impl Drop for ZeroizingValues {
     }
 }
 
-enum RawToolBytes {
-    Shared(Arc<[u8]>),
-    Owned(Vec<u8>),
-    Zeroizing(Zeroizing<Vec<u8>>),
+enum EncodedTool {
+    Cached(Arc<[u8]>),
+    Sensitive(usize),
 }
 
-impl RawToolBytes {
-    fn as_slice(&self) -> &[u8] {
+enum EncodedTools {
+    Empty,
+    Shared(Arc<[u8]>),
+    Owned(Vec<u8>),
+    /// Contains at least one sensitive tool schema; streamed directly into the
+    /// final `BoundedZeroizingWriter` with no intermediate scratch buffer.
+    Streamed {
+        entries: Vec<EncodedTool>,
+        len: usize,
+    },
+}
+
+impl EncodedTools {
+    fn len_est(&self) -> usize {
         match self {
-            Self::Shared(b) => b,
-            Self::Owned(b) => b,
-            Self::Zeroizing(b) => b.as_slice(),
+            Self::Empty => 2,
+            Self::Shared(b) => b.len(),
+            Self::Owned(b) => b.len(),
+            Self::Streamed { len, .. } => *len,
         }
     }
 }
@@ -1692,7 +1721,9 @@ fn encode_request_bound_bytes_cached(
     enum InputFragment {
         CachedSlot(usize),
         FreshCached(usize),
-        FreshSensitive(Zeroizing<Vec<u8>>),
+        /// Sensitive encoded values streamed directly into the final
+        /// `BoundedZeroizingWriter` with no intermediate scratch byte buffer.
+        FreshSensitive(ZeroizingValues),
     }
 
     // Match unchanged transcript-aligned prefix across both Cached and Skipped
@@ -1755,18 +1786,19 @@ fn encode_request_bound_bytes_cached(
             if !encoded.0.is_empty() {
                 let extra = usize::from(!input_fragments.is_empty());
                 charge_responses_wire_budget(&mut remaining_wire_budget, extra, max_req)?;
-                let mut z_writer = BoundedZeroizingWriter {
-                    buf: Zeroizing::new(Vec::new()),
+                let mut counter = BoundedCountingWriter {
+                    bytes: 0,
                     limit: remaining_wire_budget,
-                    exceeded: false,
                 };
                 for (i, val) in encoded.0.iter().enumerate() {
-                    if i > 0 {
-                        write_zeroizing_raw(&mut z_writer, b",", max_req)?;
+                    if i > 0 && counter.write_all(b",").is_err() {
+                        return Err(invalid_request(format!(
+                            "Responses serialized request exceeds {max_req} bytes"
+                        )));
                     }
-                    match serde_json::to_writer(&mut z_writer, val) {
+                    match serde_json::to_writer(&mut counter, val) {
                         Ok(()) => {}
-                        Err(_) if z_writer.exceeded => {
+                        Err(_) if counter.bytes > counter.limit => {
                             return Err(invalid_request(format!(
                                 "Responses serialized request exceeds {max_req} bytes"
                             )));
@@ -1774,9 +1806,9 @@ fn encode_request_bound_bytes_cached(
                         Err(err) => return Err(OpenAIResponsesError::Serialize(err)),
                     }
                 }
-                remaining_wire_budget = remaining_wire_budget.saturating_sub(z_writer.buf.len());
-                input_bytes_est = input_bytes_est.saturating_add(z_writer.buf.len() + 1);
-                input_fragments.push(InputFragment::FreshSensitive(z_writer.buf));
+                remaining_wire_budget = remaining_wire_budget.saturating_sub(counter.bytes);
+                input_bytes_est = input_bytes_est.saturating_add(counter.bytes + 1);
+                input_fragments.push(InputFragment::FreshSensitive(encoded));
             }
             continue;
         }
@@ -1991,9 +2023,9 @@ fn encode_request_bound_bytes_cached(
     let mut next_tools_bytes = 0usize;
     let mut next_toolset: Option<CachedResponsesToolset> = None;
 
-    let tools_bytes: RawToolBytes = if !has_tools {
+    let encoded_tools_plan: EncodedTools = if !has_tools {
         charge_responses_wire_budget(&mut remaining_wire_budget, 2, max_req)?;
-        RawToolBytes::Owned(b"[]".to_vec())
+        EncodedTools::Empty
     } else if let Some(ts) = cache
         .toolset
         .as_ref()
@@ -2001,13 +2033,9 @@ fn encode_request_bound_bytes_cached(
     {
         charge_responses_wire_budget(&mut remaining_wire_budget, ts.bytes.len(), max_req)?;
         toolset_hit = true;
-        RawToolBytes::Shared(Arc::clone(&ts.bytes))
+        EncodedTools::Shared(Arc::clone(&ts.bytes))
     } else {
         charge_responses_wire_budget(&mut remaining_wire_budget, 2, max_req)?; // `[` + `]`
-        enum EncodedTool {
-            Cached(Arc<[u8]>),
-            Sensitive(Zeroizing<Vec<u8>>),
-        }
         let mut encoded_tools: Vec<EncodedTool> = Vec::with_capacity(tools_len);
         let mut total_len = 2usize;
         let mut any_sensitive_tool = false;
@@ -2063,23 +2091,22 @@ fn encode_request_bound_bytes_cached(
 
             if value_contains_sensitive_key(&tool.input_schema) {
                 any_sensitive_tool = true;
-                let mut z_writer = BoundedZeroizingWriter {
-                    buf: Zeroizing::new(Vec::new()),
+                let mut counter = BoundedCountingWriter {
+                    bytes: 0,
                     limit: remaining_wire_budget,
-                    exceeded: false,
                 };
-                match serde_json::to_writer(&mut z_writer, &wire) {
+                match serde_json::to_writer(&mut counter, &wire) {
                     Ok(()) => {}
-                    Err(_) if z_writer.exceeded => {
+                    Err(_) if counter.bytes > counter.limit => {
                         return Err(invalid_request(format!(
                             "Responses serialized request exceeds {max_req} bytes"
                         )));
                     }
                     Err(err) => return Err(OpenAIResponsesError::Serialize(err)),
                 }
-                remaining_wire_budget = remaining_wire_budget.saturating_sub(z_writer.buf.len());
-                total_len = total_len.saturating_add(z_writer.buf.len());
-                encoded_tools.push(EncodedTool::Sensitive(z_writer.buf));
+                remaining_wire_budget = remaining_wire_budget.saturating_sub(counter.bytes);
+                total_len = total_len.saturating_add(counter.bytes);
+                encoded_tools.push(EncodedTool::Sensitive(idx));
                 continue;
             }
 
@@ -2117,19 +2144,10 @@ fn encode_request_bound_bytes_cached(
         }
 
         if any_sensitive_tool {
-            let mut array = Zeroizing::new(Vec::with_capacity(total_len));
-            array.push(b'[');
-            for (i, tool) in encoded_tools.iter().enumerate() {
-                if i > 0 {
-                    array.push(b',');
-                }
-                match tool {
-                    EncodedTool::Cached(b) => array.extend_from_slice(b),
-                    EncodedTool::Sensitive(b) => array.extend_from_slice(b.as_slice()),
-                }
+            EncodedTools::Streamed {
+                entries: encoded_tools,
+                len: total_len,
             }
-            array.push(b']');
-            RawToolBytes::Zeroizing(array)
         } else {
             let mut array = Vec::with_capacity(total_len);
             array.push(b'[');
@@ -2157,9 +2175,9 @@ fn encode_request_bound_bytes_cached(
                     }),
                     bytes: Arc::clone(&shared),
                 });
-                RawToolBytes::Shared(shared)
+                EncodedTools::Shared(shared)
             } else {
-                RawToolBytes::Owned(array)
+                EncodedTools::Owned(array)
             }
         }
     };
@@ -2186,7 +2204,7 @@ fn encode_request_bound_bytes_cached(
         .flatten();
 
     let initial_cap = input_bytes_est
-        .saturating_add(tools_bytes.as_slice().len())
+        .saturating_add(encoded_tools_plan.len_est())
         .saturating_add(512)
         .min(max_req)
         .min(MAX_WIRE_CACHE_BYTES);
@@ -2219,8 +2237,21 @@ fn encode_request_bound_bytes_cached(
                     let entry = fresh_cached[*tx_idx].as_ref().expect("encoded above");
                     write_zeroizing_raw(writer, &entry.bytes, max_req)?;
                 }
-                InputFragment::FreshSensitive(bytes) => {
-                    write_zeroizing_raw(writer, bytes.as_slice(), max_req)?;
+                InputFragment::FreshSensitive(values) => {
+                    for (i, val) in values.0.iter().enumerate() {
+                        if i > 0 {
+                            write_zeroizing_raw(writer, b",", max_req)?;
+                        }
+                        match serde_json::to_writer(&mut *writer, val) {
+                            Ok(()) => {}
+                            Err(_) if writer.exceeded => {
+                                return Err(invalid_request(format!(
+                                    "Responses serialized request exceeds {max_req} bytes"
+                                )));
+                            }
+                            Err(err) => return Err(OpenAIResponsesError::Serialize(err)),
+                        }
+                    }
                 }
             }
         }
@@ -2231,7 +2262,40 @@ fn encode_request_bound_bytes_cached(
                        first: &mut bool|
      -> Result<(), OpenAIResponsesError> {
         write_zeroizing_key(writer, first, "tools", max_req)?;
-        write_zeroizing_raw(writer, tools_bytes.as_slice(), max_req)
+        match &encoded_tools_plan {
+            EncodedTools::Empty => write_zeroizing_raw(writer, b"[]", max_req),
+            EncodedTools::Shared(b) => write_zeroizing_raw(writer, b, max_req),
+            EncodedTools::Owned(b) => write_zeroizing_raw(writer, b, max_req),
+            EncodedTools::Streamed { entries, .. } => {
+                write_zeroizing_raw(writer, b"[", max_req)?;
+                for (i, entry) in entries.iter().enumerate() {
+                    if i > 0 {
+                        write_zeroizing_raw(writer, b",", max_req)?;
+                    }
+                    match entry {
+                        EncodedTool::Cached(b) => write_zeroizing_raw(writer, b, max_req)?,
+                        EncodedTool::Sensitive(idx) => {
+                            let tool = &request.available_tools[*idx];
+                            let wire = ResponsesToolWire {
+                                name: tool.name.0.as_str(),
+                                description: tool.description.as_str(),
+                                parameters: &tool.input_schema,
+                            };
+                            match serde_json::to_writer(&mut *writer, &wire) {
+                                Ok(()) => {}
+                                Err(_) if writer.exceeded => {
+                                    return Err(invalid_request(format!(
+                                        "Responses serialized request exceeds {max_req} bytes"
+                                    )));
+                                }
+                                Err(err) => return Err(OpenAIResponsesError::Serialize(err)),
+                            }
+                        }
+                    }
+                }
+                write_zeroizing_raw(writer, b"]", max_req)
+            }
+        }
     };
 
     let preserve = map_preserves_insertion_order();
@@ -8254,5 +8318,31 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
         encode_request_bound_bytes_cached(&cfg, &elided_req, None, &mut bounded_cache).unwrap();
         assert!(bounded_cache.cached_item_count() <= 4);
         assert!(bounded_cache.cached_position_count() <= 4);
+    }
+
+    #[test]
+    fn bounded_zeroizing_writer_grows_via_zeroizing_replacement_and_enforces_limit() {
+        let mut writer = BoundedZeroizingWriter {
+            buf: Zeroizing::new(Vec::with_capacity(8)),
+            limit: 128,
+            exceeded: false,
+        };
+        writer.write_all(b"secret01").unwrap();
+        assert_eq!(writer.buf.as_slice(), b"secret01");
+
+        // Force multiple capacity growths past the initial 8-byte buffer.
+        let chunk = b"-sensitive-payload-that-exceeds-initial-cap";
+        writer.write_all(chunk).unwrap();
+        writer.write_all(chunk).unwrap();
+        let mut expected = b"secret01".to_vec();
+        expected.extend_from_slice(chunk);
+        expected.extend_from_slice(chunk);
+        assert_eq!(writer.buf.as_slice(), expected.as_slice());
+        assert!(!writer.exceeded);
+
+        // Writing past `limit` fails cleanly and marks `exceeded`.
+        assert!(writer.write_all(&[b'x'; 64]).is_err());
+        assert!(writer.exceeded);
+        assert_eq!(writer.buf.as_slice(), expected.as_slice());
     }
 }
