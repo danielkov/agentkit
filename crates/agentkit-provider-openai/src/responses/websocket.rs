@@ -442,15 +442,48 @@ fn serialize_request(
     Ok(request)
 }
 
+#[derive(PartialEq, Eq)]
+struct ProxyEnvSnapshot([Option<std::ffi::OsString>; 8]);
+
+impl ProxyEnvSnapshot {
+    fn current() -> Self {
+        const KEYS: [&str; 8] = [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "NO_PROXY",
+            "no_proxy",
+        ];
+        Self(KEYS.map(std::env::var_os))
+    }
+}
+
+pub(super) struct CachedUpgradeClient {
+    proxy_env: Option<ProxyEnvSnapshot>,
+    client: reqwest::Client,
+}
+
 fn websocket_upgrade_client(
-    slot: &std::sync::OnceLock<reqwest::Client>,
+    slot: &Mutex<Option<CachedUpgradeClient>>,
     no_proxy: bool,
-) -> Result<&reqwest::Client, AttemptFailure> {
-    if let Some(client) = slot.get() {
-        return Ok(client);
+) -> Result<reqwest::Client, AttemptFailure> {
+    let proxy_env = (!no_proxy).then(ProxyEnvSnapshot::current);
+    {
+        let guard = slot
+            .lock()
+            .map_err(|_| protocol_failure("WebSocket client lock poisoned"))?;
+        if let Some(cached) = guard.as_ref()
+            && cached.proxy_env == proxy_env
+        {
+            return Ok(cached.client.clone());
+        }
     }
     let builder = reqwest::Client::builder()
         .http1_only()
+        .pool_max_idle_per_host(0)
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .connect_timeout(HANDSHAKE_TIMEOUT)
@@ -460,10 +493,17 @@ fn websocket_upgrade_client(
     } else {
         builder
     };
-    let built = builder
+    let client = builder
         .build()
         .map_err(|_| protocol_failure("could not build WebSocket upgrade client"))?;
-    Ok(slot.get_or_init(|| built))
+    let mut guard = slot
+        .lock()
+        .map_err(|_| protocol_failure("WebSocket client lock poisoned"))?;
+    *guard = Some(CachedUpgradeClient {
+        proxy_env,
+        client: client.clone(),
+    });
+    Ok(client)
 }
 
 async fn connect(

@@ -221,7 +221,7 @@ fn content_to_parts(content: ResponseContent) -> Result<Vec<Part>, CompletionsEr
             metadata: MetadataMap::new(),
         })]),
         ResponseContent::Parts(parts) => {
-            let mut normalized = Vec::with_capacity(parts.len());
+            let mut normalized = Vec::new();
             for part in parts {
                 match part.kind.as_str() {
                     "text" => {

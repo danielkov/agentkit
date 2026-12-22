@@ -161,7 +161,10 @@ pub(crate) fn build_request_body(
             let name = spec.name.0.as_str();
             match config.cached_tools.get(name) {
                 None => uncovered.push(name),
-                Some(cached_spec) if !tool_declarations_equal(spec, cached_spec) => {
+                Some(cached_spec)
+                    if FunctionDeclaration::from_spec(spec)
+                        != FunctionDeclaration::from_spec(cached_spec) =>
+                {
                     schema_mismatches.push(name);
                 }
                 Some(_) => {}
@@ -709,25 +712,31 @@ fn tool_output_to_gemini(
     }
 }
 
-fn tool_declarations_equal(left: &ToolSpec, right: &ToolSpec) -> bool {
-    left.name == right.name
-        && left.description == right.description
-        && left.input_schema == right.input_schema
+#[derive(PartialEq, serde::Serialize)]
+struct FunctionDeclaration<'a> {
+    name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<&'a str>,
+    #[serde(
+        rename = "parametersJsonSchema",
+        skip_serializing_if = "Option::is_none"
+    )]
+    parameters_json_schema: Option<&'a Value>,
+}
+
+impl<'a> FunctionDeclaration<'a> {
+    fn from_spec(spec: &'a ToolSpec) -> Self {
+        Self {
+            name: spec.name.0.as_str(),
+            description: (!spec.description.is_empty()).then_some(spec.description.as_str()),
+            parameters_json_schema: (!spec.input_schema.is_null()).then_some(&spec.input_schema),
+        }
+    }
 }
 
 fn build_function_declaration(spec: &ToolSpec) -> Value {
-    let mut decl = Map::new();
-    decl.insert("name".into(), Value::String(spec.name.to_string()));
-    if !spec.description.is_empty() {
-        decl.insert(
-            "description".into(),
-            Value::String(spec.description.clone()),
-        );
-    }
-    if !spec.input_schema.is_null() {
-        decl.insert("parametersJsonSchema".into(), spec.input_schema.clone());
-    }
-    Value::Object(decl)
+    let decl = FunctionDeclaration::from_spec(spec);
+    serde_json::to_value(&decl).expect("FunctionDeclaration serialization is infallible")
 }
 
 fn part_kind(part: &Part) -> PartKind {

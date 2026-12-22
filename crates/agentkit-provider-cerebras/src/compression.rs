@@ -35,7 +35,7 @@ struct ThresholdJsonBuffer {
 impl ThresholdJsonBuffer {
     fn new(threshold: usize) -> Self {
         Self {
-            buf: Vec::with_capacity(threshold.min(4096)),
+            buf: Vec::new(),
             threshold,
             reached: false,
         }
@@ -154,6 +154,7 @@ mod tests {
         let out = encode_body(&small, &cfg).unwrap();
         assert_eq!(out.content_type, "application/json");
         assert!(out.content_encoding.is_none());
+        assert!(out.body.capacity() <= 256);
     }
 
     #[test]

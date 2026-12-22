@@ -307,7 +307,7 @@ fn build_user_content(parts: &[Part]) -> Result<UserContent, CompletionsError> {
     if let [Part::Text(text)] = parts {
         return Ok(UserContent::Text(text.text.clone()));
     }
-    let mut content = Vec::with_capacity(parts.len());
+    let mut content = Vec::new();
 
     for part in parts {
         match part {

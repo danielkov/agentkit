@@ -391,12 +391,19 @@ impl RequestExecutor {
             async {
                 let mut body = response.bytes_stream();
                 let mut idle_timer = StreamIdleTimer::new();
-                let mut bytes = Vec::with_capacity(hint);
+                let mut bytes = Vec::new();
                 while let Some(chunk) = idle_timer
                     .next_chunk(&mut body, idle, self.deadline.as_ref())
                     .await?
                 {
-                    bytes.extend_from_slice(&chunk);
+                    if !chunk.is_empty() {
+                        let next_len = bytes.len().saturating_add(chunk.len());
+                        if next_len > bytes.capacity() && hint > next_len {
+                            let target = hint.min(next_len.saturating_mul(2));
+                            bytes.reserve(target.saturating_sub(bytes.len()));
+                        }
+                        bytes.extend_from_slice(&chunk);
+                    }
                 }
                 Ok(bytes)
             },

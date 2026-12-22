@@ -382,7 +382,7 @@ pub enum OpenAIResponsesError {
 pub struct OpenAIResponsesAdapter {
     client: Http,
     config: Arc<OpenAIResponsesConfig>,
-    websocket_client: Arc<std::sync::OnceLock<reqwest::Client>>,
+    websocket_client: Arc<Mutex<Option<websocket::CachedUpgradeClient>>>,
 }
 
 impl OpenAIResponsesAdapter {
@@ -405,7 +405,7 @@ impl OpenAIResponsesAdapter {
         Self {
             client,
             config: Arc::new(config),
-            websocket_client: Arc::new(std::sync::OnceLock::new()),
+            websocket_client: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -453,7 +453,7 @@ impl ModelAdapter for OpenAIResponsesAdapter {
 pub struct OpenAIResponsesSession {
     client: Http,
     config: Arc<OpenAIResponsesConfig>,
-    websocket_client: Arc<std::sync::OnceLock<reqwest::Client>>,
+    websocket_client: Arc<Mutex<Option<websocket::CachedUpgradeClient>>>,
     session: SessionConfig,
     retry_observer: Option<Arc<dyn RetryObserver>>,
     websocket: Arc<Mutex<websocket::Session>>,
@@ -1064,7 +1064,7 @@ fn build_request_value(
         ));
     }
     let session_id = request.session_id.to_string();
-    let mut input = Vec::with_capacity(request.transcript.len());
+    let mut input = Vec::new();
     for item in &request.transcript {
         let encoded = encode_item(config, &session_id, authentication_binding, item)?;
         if input.len().saturating_add(encoded.len()) > config.limits.max_items {
@@ -1604,15 +1604,16 @@ fn validate_base64(value: &str, field: &str) -> Result<(), OpenAIResponsesError>
             )));
         }
     }
-    // Canonical RFC 4648 base64 requires unused trailing bits before `=` to be zero.
+    // RFC 4648 base64 requires unused trailing bits before `=` to be zero;
+    // keep the same "is not valid base64" detail previously returned by `STANDARD.decode`.
     if pad == 1 && (BASE64_TABLE[data[data.len() - 1] as usize] & 0x03) != 0 {
         return Err(invalid_request(format!(
-            "Responses {field} is not canonical base64"
+            "Responses {field} is not valid base64"
         )));
     }
     if pad == 2 && (BASE64_TABLE[data[data.len() - 1] as usize] & 0x0F) != 0 {
         return Err(invalid_request(format!(
-            "Responses {field} is not canonical base64"
+            "Responses {field} is not valid base64"
         )));
     }
     Ok(())
@@ -2030,7 +2031,7 @@ impl AttemptFailure {
 struct ResponsesRequestContext {
     client: Http,
     config: Arc<OpenAIResponsesConfig>,
-    websocket_client: Arc<std::sync::OnceLock<reqwest::Client>>,
+    websocket_client: Arc<Mutex<Option<websocket::CachedUpgradeClient>>>,
     body: agentkit_http::Bytes,
     idempotency_key: String,
     session_id: String,
@@ -6810,6 +6811,17 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
                 validate_base64(case, "test").is_ok(),
                 expected,
                 "mismatch for base64 input {case:?}"
+            );
+        }
+        for input in ["AB==", "AQF="] {
+            let err = validate_base64(input, "inline media").unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    OpenAIResponsesError::InvalidRequest(ref detail)
+                        if detail == "Responses inline media is not valid base64"
+                ),
+                "unexpected detail for {input}: {err:?}"
             );
         }
         for len in 1..=32 {

@@ -1,5 +1,5 @@
 use bytes::{Bytes, BytesMut};
-use futures_util::{StreamExt, stream::BoxStream};
+use futures_util::{FutureExt, StreamExt, stream::BoxStream};
 use http::{HeaderMap, StatusCode};
 use serde::de::DeserializeOwned;
 
@@ -66,6 +66,16 @@ impl HttpResponse {
             .unwrap_or(0)
     }
 
+    /// Bounds speculative `Content-Length` reservation in proportion to bytes
+    /// already received so truncated or slow downloads cannot tie up large
+    /// allocations before data actually arrives.
+    fn bounded_capacity(hint: usize, received: usize) -> usize {
+        if received == 0 {
+            return 0;
+        }
+        hint.min(received.saturating_mul(2)).max(received)
+    }
+
     pub async fn bytes(self) -> Result<Bytes, HttpError> {
         let hint = self.content_length_hint();
         let mut stream = self.body;
@@ -76,18 +86,43 @@ impl HttpResponse {
                 None => return Ok(Bytes::new()),
             }
         };
-        let second = loop {
-            match stream.next().await.transpose()? {
-                Some(chunk) if chunk.is_empty() => continue,
-                Some(chunk) => break chunk,
-                None => return Ok(first),
+        // Only hold `first` across a non-blocking lookahead so transports using
+        // a single reusable owner-backed buffer cannot deadlock waiting for `first`
+        // to drop before producing the next chunk.
+        let mut second: Option<Bytes> = None;
+        loop {
+            match stream.next().now_or_never() {
+                Some(None) => return Ok(first),
+                Some(Some(Err(err))) => return Err(err),
+                Some(Some(Ok(chunk))) if chunk.is_empty() => continue,
+                Some(Some(Ok(chunk))) => {
+                    second = Some(chunk);
+                    break;
+                }
+                None => break,
             }
-        };
-        let mut buf = BytesMut::with_capacity(hint.max(first.len().saturating_add(second.len())));
+        }
+        let received = first
+            .len()
+            .saturating_add(second.as_ref().map_or(0, Bytes::len));
+        let mut buf = BytesMut::with_capacity(Self::bounded_capacity(hint, received));
         buf.extend_from_slice(&first);
-        buf.extend_from_slice(&second);
+        drop(first);
+        if let Some(chunk) = second.take() {
+            buf.extend_from_slice(&chunk);
+            drop(chunk);
+        }
         while let Some(chunk) = stream.next().await {
-            buf.extend_from_slice(&chunk?);
+            let chunk = chunk?;
+            if !chunk.is_empty() {
+                let next_len = buf.len().saturating_add(chunk.len());
+                if next_len > buf.capacity() {
+                    let target = Self::bounded_capacity(hint, next_len);
+                    buf.reserve(target.saturating_sub(buf.len()));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            drop(chunk);
         }
         Ok(buf.freeze())
     }
@@ -102,21 +137,43 @@ impl HttpResponse {
                 None => return Ok(String::new()),
             }
         };
-        let second = loop {
-            match stream.next().await.transpose()? {
-                Some(chunk) if chunk.is_empty() => continue,
-                Some(chunk) => break chunk,
-                None => {
+        let mut second: Option<Bytes> = None;
+        loop {
+            match stream.next().now_or_never() {
+                Some(None) => {
                     return String::from_utf8(Vec::from(first))
                         .map_err(|e| HttpError::Body(Box::new(e)));
                 }
+                Some(Some(Err(err))) => return Err(err),
+                Some(Some(Ok(chunk))) if chunk.is_empty() => continue,
+                Some(Some(Ok(chunk))) => {
+                    second = Some(chunk);
+                    break;
+                }
+                None => break,
             }
-        };
-        let mut buf = Vec::with_capacity(hint.max(first.len().saturating_add(second.len())));
+        }
+        let received = first
+            .len()
+            .saturating_add(second.as_ref().map_or(0, Bytes::len));
+        let mut buf = Vec::with_capacity(Self::bounded_capacity(hint, received));
         buf.extend_from_slice(&first);
-        buf.extend_from_slice(&second);
+        drop(first);
+        if let Some(chunk) = second.take() {
+            buf.extend_from_slice(&chunk);
+            drop(chunk);
+        }
         while let Some(chunk) = stream.next().await {
-            buf.extend_from_slice(&chunk?);
+            let chunk = chunk?;
+            if !chunk.is_empty() {
+                let next_len = buf.len().saturating_add(chunk.len());
+                if next_len > buf.capacity() {
+                    let target = Self::bounded_capacity(hint, next_len);
+                    buf.reserve(target.saturating_sub(buf.len()));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            drop(chunk);
         }
         String::from_utf8(buf).map_err(|e| HttpError::Body(Box::new(e)))
     }
@@ -184,5 +241,98 @@ mod tests {
             })),
         );
         assert!(matches!(invalid.text().await, Err(HttpError::Body(_))));
+    }
+
+    #[tokio::test]
+    async fn response_releases_pooled_chunk_before_awaiting_next_and_bounds_prealloc() {
+        use std::pin::Pin;
+        use std::sync::{Arc, Mutex};
+        use std::task::{Context, Poll, Waker};
+        use std::time::Duration;
+
+        struct PoolState {
+            in_use: bool,
+            waker: Option<Waker>,
+        }
+        struct PooledChunk {
+            data: &'static [u8],
+            pool: Arc<Mutex<PoolState>>,
+        }
+        impl AsRef<[u8]> for PooledChunk {
+            fn as_ref(&self) -> &[u8] {
+                self.data
+            }
+        }
+        impl Drop for PooledChunk {
+            fn drop(&mut self) {
+                let waker = {
+                    let mut guard = self.pool.lock().unwrap();
+                    guard.in_use = false;
+                    guard.waker.take()
+                };
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+            }
+        }
+        struct SingleBufferStream {
+            chunks: std::collections::VecDeque<&'static [u8]>,
+            pool: Arc<Mutex<PoolState>>,
+        }
+        impl futures_util::Stream for SingleBufferStream {
+            type Item = Result<Bytes, HttpError>;
+            fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+                let this = self.get_mut();
+                let mut guard = this.pool.lock().unwrap();
+                if guard.in_use {
+                    guard.waker = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                let Some(data) = this.chunks.pop_front() else {
+                    return Poll::Ready(None);
+                };
+                guard.in_use = true;
+                drop(guard);
+                Poll::Ready(Some(Ok(Bytes::from_owner(PooledChunk {
+                    data,
+                    pool: this.pool.clone(),
+                }))))
+            }
+        }
+
+        let make_stream = || {
+            Box::pin(SingleBufferStream {
+                chunks: std::collections::VecDeque::from([
+                    b"hello ".as_slice(),
+                    b"world".as_slice(),
+                ]),
+                pool: Arc::new(Mutex::new(PoolState {
+                    in_use: false,
+                    waker: None,
+                })),
+            }) as BodyStream
+        };
+
+        let resp_bytes = HttpResponse::new(
+            StatusCode::OK,
+            HeaderMap::new(),
+            String::new(),
+            make_stream(),
+        );
+        let bytes = tokio::time::timeout(Duration::from_secs(1), resp_bytes.bytes())
+            .await
+            .expect("bytes() must release pooled buffer before awaiting next chunk")
+            .unwrap();
+        assert_eq!(&bytes[..], b"hello world");
+
+        let mut headers = HeaderMap::new();
+        headers.insert(http::header::CONTENT_LENGTH, "16777216".parse().unwrap());
+        let resp_text = HttpResponse::new(StatusCode::OK, headers, String::new(), make_stream());
+        let text = tokio::time::timeout(Duration::from_secs(1), resp_text.text())
+            .await
+            .expect("text() must release pooled buffer before awaiting next chunk")
+            .unwrap();
+        assert_eq!(text, "hello world");
+        assert!(text.capacity() <= 4096);
     }
 }
