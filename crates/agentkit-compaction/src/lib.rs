@@ -20,7 +20,8 @@
 //! optional backend) into the loop, or implement [`Compactor`] directly for
 //! stateful triggers.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use agentkit_core::{Item, ItemKind, MetadataMap, Part, SessionId, TurnCancellation};
@@ -356,13 +357,21 @@ impl CompactionPipeline {
 impl CompactionStrategy for CompactionPipeline {
     async fn apply(
         &self,
-        mut request: CompactionRequest,
+        request: CompactionRequest,
         ctx: &mut CompactionContext<'_>,
     ) -> Result<CompactionResult, CompactionError> {
+        let CompactionRequest {
+            mut transcript,
+            reason,
+            metadata: request_metadata,
+        } = request;
         let mut replaced_items = 0;
         let mut metadata = MetadataMap::new();
+        let last_idx = self.strategies.len().saturating_sub(1);
+        let mut reason = Some(reason);
+        let mut request_metadata = Some(request_metadata);
 
-        for strategy in &self.strategies {
+        for (idx, strategy) in self.strategies.iter().enumerate() {
             if ctx
                 .cancellation
                 .as_ref()
@@ -370,14 +379,39 @@ impl CompactionStrategy for CompactionPipeline {
             {
                 return Err(CompactionError::Cancelled);
             }
-            let result = strategy.apply(request.clone(), ctx).await?;
-            request.transcript = result.transcript;
+            let (stage_reason, stage_metadata) = if idx == last_idx {
+                (
+                    reason.take().expect("last stage consumes reason"),
+                    request_metadata
+                        .take()
+                        .expect("last stage consumes metadata"),
+                )
+            } else {
+                (
+                    reason.as_ref().expect("reason available").clone(),
+                    request_metadata
+                        .as_ref()
+                        .expect("metadata available")
+                        .clone(),
+                )
+            };
+            let result = strategy
+                .apply(
+                    CompactionRequest {
+                        transcript: std::mem::take(&mut transcript),
+                        reason: stage_reason,
+                        metadata: stage_metadata,
+                    },
+                    ctx,
+                )
+                .await?;
+            transcript = result.transcript;
             replaced_items += result.replaced_items;
             metadata.extend(result.metadata);
         }
 
         Ok(CompactionResult {
-            transcript: request.transcript,
+            transcript,
             replaced_items,
             metadata,
         })
@@ -431,31 +465,25 @@ impl DropReasoningStrategy {
 impl CompactionStrategy for DropReasoningStrategy {
     async fn apply(
         &self,
-        request: CompactionRequest,
+        mut request: CompactionRequest,
         _ctx: &mut CompactionContext<'_>,
     ) -> Result<CompactionResult, CompactionError> {
-        let mut transcript = Vec::with_capacity(request.transcript.len());
         let mut replaced_items = 0;
+        let drop_empty_items = self.drop_empty_items;
 
-        for mut item in request.transcript {
+        request.transcript.retain_mut(|item| {
             let original_len = item.parts.len();
             item.parts
                 .retain(|part| !matches!(part, Part::Reasoning(_)));
             let changed = item.parts.len() != original_len;
-            if item.parts.is_empty() && self.drop_empty_items {
-                if changed {
-                    replaced_items += 1;
-                }
-                continue;
-            }
             if changed {
                 replaced_items += 1;
             }
-            transcript.push(item);
-        }
+            !(item.parts.is_empty() && drop_empty_items)
+        });
 
         Ok(CompactionResult {
-            transcript,
+            transcript: request.transcript,
             replaced_items,
             metadata: MetadataMap::new(),
         })
@@ -510,7 +538,7 @@ impl DropFailedToolResultsStrategy {
 impl CompactionStrategy for DropFailedToolResultsStrategy {
     async fn apply(
         &self,
-        request: CompactionRequest,
+        mut request: CompactionRequest,
         _ctx: &mut CompactionContext<'_>,
     ) -> Result<CompactionResult, CompactionError> {
         let failed_call_ids = request
@@ -521,31 +549,35 @@ impl CompactionStrategy for DropFailedToolResultsStrategy {
                 Part::ToolResult(result) if result.is_error => Some(result.call_id.clone()),
                 _ => None,
             })
-            .collect::<BTreeSet<_>>();
-        let mut transcript = Vec::with_capacity(request.transcript.len());
-        let mut replaced_items = 0;
+            .collect::<HashSet<_>>();
+        let drop_empty_items = self.drop_empty_items;
+        if failed_call_ids.is_empty() {
+            if drop_empty_items {
+                request.transcript.retain(|item| !item.parts.is_empty());
+            }
+            return Ok(CompactionResult {
+                transcript: request.transcript,
+                replaced_items: 0,
+                metadata: MetadataMap::new(),
+            });
+        }
 
-        for mut item in request.transcript {
+        let mut replaced_items = 0;
+        request.transcript.retain_mut(|item| {
             let original_len = item.parts.len();
             item.parts.retain(|part| {
                 !matches!(part, Part::ToolResult(result) if result.is_error)
                     && !matches!(part, Part::ToolCall(call) if failed_call_ids.contains(&call.id))
             });
             let changed = item.parts.len() != original_len;
-            if item.parts.is_empty() && self.drop_empty_items {
-                if changed {
-                    replaced_items += 1;
-                }
-                continue;
-            }
             if changed {
                 replaced_items += 1;
             }
-            transcript.push(item);
-        }
+            !(item.parts.is_empty() && drop_empty_items)
+        });
 
         Ok(CompactionResult {
-            transcript,
+            transcript: request.transcript,
             replaced_items,
             metadata: MetadataMap::new(),
         })
@@ -596,7 +628,7 @@ impl KeepRecentStrategy {
 impl CompactionStrategy for KeepRecentStrategy {
     async fn apply(
         &self,
-        request: CompactionRequest,
+        mut request: CompactionRequest,
         _ctx: &mut CompactionContext<'_>,
     ) -> Result<CompactionResult, CompactionError> {
         let removable = removable_indices(&request.transcript, &self.preserve_kinds);
@@ -608,29 +640,22 @@ impl CompactionStrategy for KeepRecentStrategy {
             });
         }
 
-        let keep_indices = removable
-            .iter()
-            .skip(removable.len() - self.keep_last)
-            .copied()
-            .collect::<BTreeSet<_>>();
-        let keep_indices =
-            expand_indices_to_tool_pairs(&request.transcript, keep_indices, &self.preserve_kinds);
-        let replaced_items = removable
-            .iter()
-            .filter(|index| !keep_indices.contains(index))
-            .count();
-        let transcript = request
-            .transcript
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, item)| {
-                (self.preserve_kinds.contains(&item.kind) || keep_indices.contains(&index))
-                    .then_some(item)
-            })
-            .collect::<Vec<_>>();
+        let mut keep = vec![false; request.transcript.len()];
+        for &index in removable.iter().skip(removable.len() - self.keep_last) {
+            keep[index] = true;
+        }
+        expand_indices_to_tool_pairs(&request.transcript, &mut keep, &self.preserve_kinds);
+
+        let replaced_items = removable.iter().filter(|&&index| !keep[index]).count();
+        let mut index = 0usize;
+        request.transcript.retain(|_| {
+            let retained = keep[index];
+            index += 1;
+            retained
+        });
 
         Ok(CompactionResult {
-            transcript,
+            transcript: request.transcript,
             replaced_items,
             metadata: MetadataMap::new(),
         })
@@ -703,59 +728,62 @@ impl CompactionStrategy for SummarizeOlderStrategy {
             });
         }
 
-        let keep_indices = removable
-            .iter()
-            .skip(removable.len() - self.keep_last)
-            .copied()
-            .collect::<BTreeSet<_>>();
-        let keep_indices =
-            expand_indices_to_tool_pairs(&request.transcript, keep_indices, &self.preserve_kinds);
-        let summary_indices = removable
-            .iter()
-            .copied()
-            .filter(|index| !keep_indices.contains(index))
-            .collect::<Vec<_>>();
-        if summary_indices.is_empty() {
+        let mut keep = vec![false; request.transcript.len()];
+        for &index in removable.iter().skip(removable.len() - self.keep_last) {
+            keep[index] = true;
+        }
+        expand_indices_to_tool_pairs(&request.transcript, &mut keep, &self.preserve_kinds);
+
+        let mut first_summary_index = None;
+        let mut summary_count = 0usize;
+        for &index in &removable {
+            if !keep[index] {
+                if first_summary_index.is_none() {
+                    first_summary_index = Some(index);
+                }
+                summary_count += 1;
+            }
+        }
+        let Some(first_summary_index) = first_summary_index else {
             return Ok(CompactionResult {
                 transcript: request.transcript,
                 replaced_items: 0,
                 metadata: MetadataMap::new(),
             });
+        };
+
+        let mut kept_prefix = Vec::with_capacity(first_summary_index);
+        let mut summary_items = Vec::with_capacity(summary_count);
+        let mut kept_suffix =
+            Vec::with_capacity(request.transcript.len() - summary_count - first_summary_index);
+        for (index, item) in request.transcript.into_iter().enumerate() {
+            if !keep[index] {
+                summary_items.push(item);
+            } else if index < first_summary_index {
+                kept_prefix.push(item);
+            } else {
+                kept_suffix.push(item);
+            }
         }
-        let first_summary_index = summary_indices[0];
-        let summary_index_set = summary_indices.iter().copied().collect::<BTreeSet<_>>();
-        let summary_items = summary_indices
-            .iter()
-            .map(|index| request.transcript[*index].clone())
-            .collect::<Vec<_>>();
+
         let summary = backend
             .summarize(
                 SummaryRequest {
                     items: summary_items,
-                    reason: request.reason.clone(),
-                    metadata: request.metadata.clone(),
+                    reason: request.reason,
+                    metadata: request.metadata,
                 },
                 ctx.cancellation.clone(),
             )
             .await?;
 
-        let mut transcript = Vec::new();
-        let mut inserted_summary = false;
-        let mut summary_output = Some(summary.items);
-        for (index, item) in request.transcript.into_iter().enumerate() {
-            if summary_index_set.contains(&index) {
-                if !inserted_summary && index == first_summary_index {
-                    transcript.extend(summary_output.take().unwrap_or_default());
-                    inserted_summary = true;
-                }
-                continue;
-            }
-            transcript.push(item);
-        }
+        kept_prefix.reserve(summary.items.len() + kept_suffix.len());
+        kept_prefix.extend(summary.items);
+        kept_prefix.extend(kept_suffix);
 
         Ok(CompactionResult {
-            transcript,
-            replaced_items: summary_indices.len(),
+            transcript: kept_prefix,
+            replaced_items: summary_count,
             metadata: summary.metadata,
         })
     }
@@ -771,27 +799,30 @@ fn removable_indices(transcript: &[Item], preserve_kinds: &BTreeSet<ItemKind>) -
 
 fn expand_indices_to_tool_pairs(
     transcript: &[Item],
-    mut keep_indices: BTreeSet<usize>,
+    keep: &mut [bool],
     preserve_kinds: &BTreeSet<ItemKind>,
-) -> BTreeSet<usize> {
-    keep_indices.extend(
-        transcript
-            .iter()
-            .enumerate()
-            .filter_map(|(index, item)| preserve_kinds.contains(&item.kind).then_some(index)),
-    );
+) {
+    let mut worklist = Vec::new();
+    for (index, item) in transcript.iter().enumerate() {
+        if preserve_kinds.contains(&item.kind) {
+            keep[index] = true;
+        }
+        if keep[index] {
+            worklist.push(index);
+        }
+    }
 
-    let mut calls = HashMap::new();
-    let mut results: HashMap<_, Vec<usize>> = HashMap::new();
+    let mut calls: HashMap<&str, usize> = HashMap::new();
+    let mut results: HashMap<&str, Vec<usize>> = HashMap::new();
     for (index, item) in transcript.iter().enumerate() {
         for part in &item.parts {
             match part {
                 Part::ToolCall(call) => {
-                    calls.entry(call.id.clone()).or_insert(index);
+                    calls.entry(call.id.0.as_str()).or_insert(index);
                 }
                 Part::ToolResult(result) => {
                     results
-                        .entry(result.call_id.clone())
+                        .entry(result.call_id.0.as_str())
                         .or_default()
                         .push(index);
                 }
@@ -800,30 +831,37 @@ fn expand_indices_to_tool_pairs(
         }
     }
 
-    loop {
-        let before_len = keep_indices.len();
-        for (call_id, call_index) in &calls {
-            if keep_indices.contains(call_index)
-                && let Some(result_indices) = results.get(call_id)
-            {
-                keep_indices.extend(result_indices.iter().copied());
-            }
-        }
-        for (call_id, result_indices) in &results {
-            if result_indices
-                .iter()
-                .any(|result_index| keep_indices.contains(result_index))
-                && let Some(call_index) = calls.get(call_id)
-            {
-                keep_indices.insert(*call_index);
-            }
-        }
-        if keep_indices.len() == before_len {
-            break;
-        }
+    if calls.is_empty() || results.is_empty() {
+        return;
     }
 
-    keep_indices
+    while let Some(index) = worklist.pop() {
+        for part in &transcript[index].parts {
+            match part {
+                Part::ToolCall(call) => {
+                    if calls.get(call.id.0.as_str()).copied() == Some(index)
+                        && let Some(result_indices) = results.get(call.id.0.as_str())
+                    {
+                        for &result_index in result_indices {
+                            if !keep[result_index] {
+                                keep[result_index] = true;
+                                worklist.push(result_index);
+                            }
+                        }
+                    }
+                }
+                Part::ToolResult(result) => {
+                    if let Some(&call_index) = calls.get(result.call_id.0.as_str())
+                        && !keep[call_index]
+                    {
+                        keep[call_index] = true;
+                        worklist.push(call_index);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// Errors that can occur during compaction.
@@ -1271,17 +1309,17 @@ impl<M: ModelAdapter + Clone + 'static> CompactionBackend for AgentCompactor<M> 
             return Err(CompactionError::Cancelled);
         }
 
-        let rendered = render_items_for_summary(&request.items);
+        const SUMMARY_PROMPT_PREFIX: &str = "Compress the transcript below into a durable context note. \
+             Preserve names, places, dates, decisions, and tool outcomes.\n\n";
+        let mut prompt = String::with_capacity(
+            SUMMARY_PROMPT_PREFIX.len() + estimate_rendered_summary_bytes(&request.items),
+        );
+        prompt.push_str(SUMMARY_PROMPT_PREFIX);
+        render_items_for_summary_into(&request.items, &mut prompt);
 
         let driver_input = vec![
             Item::text(ItemKind::System, self.system_prompt.clone()),
-            Item::text(
-                ItemKind::User,
-                format!(
-                    "Compress the transcript below into a durable context note. \
-                     Preserve names, places, dates, decisions, and tool outcomes.\n\n{rendered}"
-                ),
-            ),
+            Item::text(ItemKind::User, prompt),
         ];
 
         let mut driver = self
@@ -1339,33 +1377,63 @@ where
     }
 }
 
+fn estimate_rendered_summary_bytes(items: &[Item]) -> usize {
+    let mut cap = items.len().saturating_mul(16);
+    for item in items {
+        for part in &item.parts {
+            if let Part::Text(t) = part {
+                cap = cap.saturating_add(t.text.len()).saturating_add(1);
+            }
+        }
+    }
+    cap
+}
+
+fn render_items_for_summary_into(items: &[Item], out: &mut String) {
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push_str("\n\n");
+        }
+        let kind = match item.kind {
+            ItemKind::User => "USER",
+            ItemKind::Assistant => "ASSISTANT",
+            ItemKind::System => "SYSTEM",
+            ItemKind::Developer => "DEVELOPER",
+            ItemKind::Tool => "TOOL",
+            ItemKind::Context => "CONTEXT",
+            ItemKind::Notification => "NOTIFICATION",
+        };
+        out.push('[');
+        out.push_str(kind);
+        out.push_str("]\n");
+        let mut wrote_part = false;
+        for part in &item.parts {
+            match part {
+                Part::Text(t) => {
+                    if wrote_part {
+                        out.push('\n');
+                    }
+                    out.push_str(&t.text);
+                    wrote_part = true;
+                }
+                Part::Structured(v) => {
+                    if wrote_part {
+                        out.push('\n');
+                    }
+                    let _ = write!(out, "{}", v.value);
+                    wrote_part = true;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 fn render_items_for_summary(items: &[Item]) -> String {
-    items
-        .iter()
-        .map(|item| {
-            let kind = match item.kind {
-                ItemKind::User => "USER",
-                ItemKind::Assistant => "ASSISTANT",
-                ItemKind::System => "SYSTEM",
-                ItemKind::Developer => "DEVELOPER",
-                ItemKind::Tool => "TOOL",
-                ItemKind::Context => "CONTEXT",
-                ItemKind::Notification => "NOTIFICATION",
-            };
-            let body = item
-                .parts
-                .iter()
-                .filter_map(|p| match p {
-                    Part::Text(t) => Some(t.text.clone()),
-                    Part::Structured(v) => Some(v.value.to_string()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            format!("[{kind}]\n{body}")
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n")
+    let mut out = String::with_capacity(estimate_rendered_summary_bytes(items));
+    render_items_for_summary_into(items, &mut out);
+    out
 }
 
 #[cfg(test)]
@@ -1645,5 +1713,97 @@ mod tests {
 
         let error = pipeline.apply(request, &mut ctx).await.unwrap_err();
         assert!(matches!(error, CompactionError::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn keep_recent_expands_chained_tool_pairs_transitively() {
+        let mut transcript = Vec::new();
+        for i in 0..4 {
+            let mut parts = Vec::new();
+            if i > 0 {
+                parts.push(Part::ToolResult(ToolResultPart::success(
+                    format!("chain-{}", i - 1),
+                    ToolOutput::Text("ok".to_string()),
+                )));
+            }
+            if i < 3 {
+                parts.push(Part::ToolCall(ToolCallPart::new(
+                    format!("chain-{i}"),
+                    "step",
+                    serde_json::json!({ "i": i }),
+                )));
+            }
+            transcript.push(Item::new(ItemKind::Assistant, parts));
+        }
+
+        let request = CompactionRequest {
+            transcript,
+            reason: CompactionReason::TranscriptTooLong,
+            metadata: MetadataMap::new(),
+        };
+        let strategy = KeepRecentStrategy::new(1);
+        let mut ctx = CompactionContext {
+            backend: None,
+            cancellation: None,
+        };
+        let result = strategy.apply(request, &mut ctx).await.unwrap();
+        assert_eq!(result.replaced_items, 0);
+        assert_eq!(result.transcript.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn summarize_older_keeps_interleaved_preserved_items_in_order() {
+        let request = CompactionRequest {
+            transcript: vec![
+                Item::text(ItemKind::System, "sys-0"),
+                user_item("old-1"),
+                Item::text(ItemKind::Context, "ctx-2"),
+                user_item("old-3"),
+                user_item("recent-4"),
+            ],
+            reason: CompactionReason::TranscriptTooLong,
+            metadata: MetadataMap::new(),
+        };
+        let strategy = SummarizeOlderStrategy::new(1)
+            .preserve_kind(ItemKind::System)
+            .preserve_kind(ItemKind::Context);
+        let mut ctx = CompactionContext {
+            backend: Some(&FakeBackend),
+            cancellation: None,
+        };
+        let result = strategy.apply(request, &mut ctx).await.unwrap();
+        assert_eq!(result.replaced_items, 2);
+        let texts: Vec<&str> = result
+            .transcript
+            .iter()
+            .map(|item| match &item.parts[0] {
+                Part::Text(t) => t.text.as_str(),
+                other => panic!("unexpected part: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            vec!["sys-0", "summary of 2 items", "ctx-2", "recent-4"]
+        );
+    }
+
+    #[test]
+    fn render_items_for_summary_formats_text_and_structured_parts() {
+        let items = vec![
+            Item::new(
+                ItemKind::User,
+                vec![
+                    Part::Text(TextPart::new("hello")),
+                    Part::Structured(agentkit_core::StructuredPart::new(
+                        serde_json::json!({"a": 1}),
+                    )),
+                ],
+            ),
+            Item::text(ItemKind::Assistant, "world"),
+        ];
+        assert_eq!(
+            render_items_for_summary(&items),
+            "[USER]\nhello\n{\"a\":1}\n\n[ASSISTANT]\nworld"
+        );
     }
 }
