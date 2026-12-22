@@ -1569,7 +1569,7 @@ async fn continuation_raw_output_is_bounded_and_overflow_uses_full_request() {
                 let checkpoint = connection.checkpoint.as_ref().unwrap();
                 assert_eq!(checkpoint.raw_output.len(), 3);
                 assert!(checkpoint.bytes <= 4096);
-                let raw: Value = serde_json::from_str(&checkpoint.raw_output[&0]).unwrap();
+                let raw = &checkpoint.raw_output[&0].0;
                 assert_eq!(raw["provider_padding"], "x".repeat(16));
             }
         }
@@ -1675,10 +1675,10 @@ fn continuation_checkpoint_requires_identical_model_and_reasoning_settings() {
     let previous = json!({"type":"response.create", "model":"gpt-test", "reasoning":{"effort":"low", "summary":"auto"}, "input":[{"role":"user","content":"hello"}]});
     let output = json!({"type":"reasoning","id":"r", "summary":[], "encrypted_content":"opaque"});
     let checkpoint = Checkpoint {
-        request: Zeroizing::new(previous.to_string()),
+        request: ZeroizingValue(previous.clone()),
         response_id: "resp-1".into(),
         raw_output: BTreeMap::new(),
-        replay_output: BTreeMap::from([(0, Zeroizing::new(json!([output]).to_string()))]),
+        replay_output: BTreeMap::from([(0, ZeroizingValue(json!([output])))]),
         bytes: 0,
         completed: true,
     };
@@ -1689,7 +1689,7 @@ fn continuation_checkpoint_requires_identical_model_and_reasoning_settings() {
         .extend([output, json!({"role":"user","content":"next"})]);
     assert_eq!(
         checkpoint.suffix(&current),
-        Some(vec![json!({"role":"user","content":"next"})])
+        Some([json!({"role":"user","content":"next"})].as_slice())
     );
     for (key, value) in [
         ("model", json!("other-model")),
