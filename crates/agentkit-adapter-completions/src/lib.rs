@@ -41,16 +41,104 @@ use agentkit_http::{
     sleep as resilience_sleep,
 };
 use agentkit_loop::{
-    LoopError, ModelAdapter, ModelSession, ModelTurn, ModelTurnEvent, ProviderClassification,
-    ProviderFailure, ProviderFailureReason, ProviderRoute, RetryAccounting, SessionConfig,
-    TurnRequest, UpstreamErrorKind,
+    LoopError, ModelAdapter, ModelSession, ModelTurn, ModelTurnEvent, PromptCacheBreakpoint,
+    ProviderClassification, ProviderFailure, ProviderFailureReason, ProviderRoute, RetryAccounting,
+    SessionConfig, TurnRequest, UpstreamErrorKind,
 };
 use futures_util::future::{BoxFuture, Either, select};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use crate::error::CompletionsError;
 use crate::stream::{EventTranslator, PostprocessResponse, SseDecoder};
+
+/// Typed `stream_options` object for streaming chat completions requests.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletionsStreamOptions {
+    /// Whether the upstream should emit a terminal usage chunk in the SSE stream.
+    pub include_usage: bool,
+}
+
+impl CompletionsStreamOptions {
+    /// Requests usage statistics in the final streaming chunk (`{"include_usage": true}`).
+    pub const fn include_usage() -> Self {
+        Self {
+            include_usage: true,
+        }
+    }
+}
+
+/// Provider-native `cache_control` object attached to explicit prompt cache
+/// breakpoints on messages or tool definitions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletionsCacheControl {
+    /// Cache control type (for example `"ephemeral"`).
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Optional retention TTL (for example `"1h"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<String>,
+}
+
+impl CompletionsCacheControl {
+    /// Ephemeral cache control with default retention (`{"type": "ephemeral"}`).
+    pub fn ephemeral() -> Self {
+        Self {
+            kind: "ephemeral".into(),
+            ttl: None,
+        }
+    }
+
+    /// Ephemeral cache control with an explicit TTL (`{"type": "ephemeral", "ttl": ttl}`).
+    pub fn ephemeral_with_ttl(ttl: impl Into<String>) -> Self {
+        Self {
+            kind: "ephemeral".into(),
+            ttl: Some(ttl.into()),
+        }
+    }
+}
+
+/// Explicit prompt-cache breakpoints applied directly to typed wire messages
+/// and tool definitions before JSON serialization.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompletionsExplicitPromptCache {
+    /// Breakpoints to apply (if more than `max_breakpoints`, the trailing
+    /// `max_breakpoints` entries are applied).
+    pub breakpoints: Vec<PromptCacheBreakpoint>,
+    /// Cache control metadata attached to each targeted message block or tool.
+    pub cache_control: CompletionsCacheControl,
+    /// When `true`, fail encoding if any selected breakpoint cannot be placed.
+    pub required: bool,
+    /// Maximum number of breakpoints supported by the provider (e.g. `4`).
+    pub max_breakpoints: usize,
+}
+
+/// Typed prompt-caching plan returned by [`CompletionsProvider::prompt_cache_plan`].
+///
+/// The adapter applies these fields directly onto the borrowed wire request
+/// without constructing an intermediate `serde_json::Value` DOM for messages
+/// or tools.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CompletionsPromptCachePlan {
+    /// Optional top-level `prompt_cache_key` field (e.g. OpenAI automatic caching).
+    pub prompt_cache_key: Option<String>,
+    /// Optional top-level `prompt_cache_retention` field (e.g. `"in_memory"` or `"24h"`).
+    pub prompt_cache_retention: Option<String>,
+    /// Optional explicit breakpoint placement (e.g. OpenRouter / Anthropic routes).
+    pub explicit: Option<CompletionsExplicitPromptCache>,
+    /// Optional provider-specific top-level fields merged into the request body.
+    pub extra_fields: serde_json::Map<String, Value>,
+}
+
+/// Encodes a [`TurnRequest`] for `provider` directly into UTF-8 JSON bytes
+/// without constructing an intermediate `serde_json::Value` tree for messages
+/// or tool definitions.
+pub fn encode_request_bytes<P: CompletionsProvider>(
+    provider: &P,
+    request: &TurnRequest,
+) -> Result<Vec<u8>, CompletionsError> {
+    request::build_request_bytes(provider, request)
+}
 
 /// Trait implemented by each provider to customise the generic chat completions adapter.
 ///
@@ -69,7 +157,8 @@ use crate::stream::{EventTranslator, PostprocessResponse, SseDecoder};
 /// All have default implementations that pass through unchanged:
 ///
 /// - [`preprocess_request`](CompletionsProvider::preprocess_request) — add auth headers, custom user-agent, etc.
-/// - [`apply_prompt_cache`](CompletionsProvider::apply_prompt_cache) — map normalized cache requests into provider request fields
+/// - [`prompt_cache_plan`](CompletionsProvider::prompt_cache_plan) — map normalized cache requests into typed wire caching controls
+/// - [`stream_options`](CompletionsProvider::stream_options) — supply typed `stream_options` when streaming is enabled
 /// - [`preprocess_response`](CompletionsProvider::preprocess_response) — inspect/reject raw response before parsing
 /// - [`postprocess_response`](CompletionsProvider::postprocess_response) — enrich parsed usage/metadata from raw response
 pub trait CompletionsProvider: Send + Sync + Clone {
@@ -111,18 +200,18 @@ pub trait CompletionsProvider: Send + Sync + Clone {
         None
     }
 
-    /// Hook to map a normalized prompt cache request into the provider's JSON
-    /// request body.
+    /// Hook to map a normalized prompt cache request into typed wire caching
+    /// controls.
     ///
-    /// Called after the adapter has constructed the standard chat-completions
-    /// payload. Providers can inspect [`TurnRequest::cache`] and mutate the
-    /// request body accordingly.
-    fn apply_prompt_cache(
+    /// Providers can inspect [`TurnRequest::cache`] and return top-level cache
+    /// keys/retentions, explicit breakpoints, or extra fields. The adapter
+    /// applies the returned plan directly onto the borrowed wire request before
+    /// serializing JSON bytes.
+    fn prompt_cache_plan(
         &self,
-        _body: &mut serde_json::Map<String, Value>,
         _request: &TurnRequest,
-    ) -> Result<(), LoopError> {
-        Ok(())
+    ) -> Result<CompletionsPromptCachePlan, LoopError> {
+        Ok(CompletionsPromptCachePlan::default())
     }
 
     /// Whether to request an SSE streaming response. Defaults to `true`.
@@ -130,15 +219,11 @@ pub trait CompletionsProvider: Send + Sync + Clone {
         true
     }
 
-    /// Hook to add provider-specific streaming options to the JSON request.
-    ///
-    /// Providers that support terminal usage frames can insert fields such as
-    /// `stream_options`; the default leaves the request unchanged.
-    fn apply_stream_options(
-        &self,
-        _body: &mut serde_json::Map<String, Value>,
-    ) -> Result<(), LoopError> {
-        Ok(())
+    /// Optional typed `stream_options` emitted when [`streaming`](Self::streaming)
+    /// is `true` and the provider's [`Config`](Self::Config) did not already set
+    /// `stream_options`.
+    fn stream_options(&self) -> Option<CompletionsStreamOptions> {
+        None
     }
 
     /// Whether the upstream chat template enforces strict
@@ -889,11 +974,9 @@ impl<P: CompletionsProvider + 'static> ModelSession for CompletionsSession<P> {
             .and_then(ResilienceConfig::logical_deadline);
 
         let request_future = async {
-            let body = request::build_request_body(provider.as_ref(), &turn_request)
-                .map_err(|e| LoopError::Provider(e.to_string()))?;
-            let body = serde_json::to_vec(&body)
+            let body = request::build_request_bytes(provider.as_ref(), &turn_request)
                 .map(Bytes::from)
-                .map_err(|e| LoopError::Provider(format!("failed to serialize request: {e}")))?;
+                .map_err(|e| LoopError::Provider(e.to_string()))?;
             let replay_request = ReplayRequest {
                 client: self.client.clone(),
                 provider: provider.clone(),

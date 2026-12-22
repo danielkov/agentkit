@@ -34,11 +34,13 @@
 use agentkit_adapter_completions::{
     CompletionsAdapter, CompletionsError, CompletionsProvider, CompletionsSession, CompletionsTurn,
 };
-use agentkit_core::{CostUsage, Item, ItemKind, MetadataMap, Part, Usage};
+use agentkit_core::{CostUsage, Item, ItemKind, MetadataMap, Usage};
 use agentkit_http::{Authentication, AuthenticationProvider, ResilienceConfig};
+#[cfg(test)]
+use agentkit_loop::PromptCacheRequest;
 use agentkit_loop::{
-    LoopError, ModelAdapter, PromptCacheBreakpoint, PromptCacheMode, PromptCacheRequest,
-    PromptCacheRetention, PromptCacheStrategy, SessionConfig, TurnRequest,
+    LoopError, ModelAdapter, PromptCacheBreakpoint, PromptCacheMode, PromptCacheRetention,
+    PromptCacheStrategy, SessionConfig, TurnRequest,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -444,37 +446,34 @@ impl CompletionsProvider for OpenRouterProvider {
         self.streaming
     }
 
-    fn apply_stream_options(
-        &self,
-        body: &mut serde_json::Map<String, Value>,
-    ) -> Result<(), LoopError> {
-        body.entry("stream_options")
-            .or_insert_with(|| serde_json::json!({ "include_usage": true }));
-        Ok(())
+    fn stream_options(&self) -> Option<agentkit_adapter_completions::CompletionsStreamOptions> {
+        Some(agentkit_adapter_completions::CompletionsStreamOptions::include_usage())
     }
 
-    fn apply_prompt_cache(
+    fn prompt_cache_plan(
         &self,
-        body: &mut serde_json::Map<String, Value>,
         request: &TurnRequest,
-    ) -> Result<(), LoopError> {
+    ) -> Result<agentkit_adapter_completions::CompletionsPromptCachePlan, LoopError> {
+        let mut plan = agentkit_adapter_completions::CompletionsPromptCachePlan::default();
         let Some(cache) = &request.cache else {
-            return Ok(());
+            return Ok(plan);
         };
         if matches!(cache.mode, PromptCacheMode::Disabled) {
-            return Ok(());
+            return Ok(plan);
         }
 
         match &cache.strategy {
             PromptCacheStrategy::Automatic => {
                 if model_supports_openrouter_explicit_cache(&self.request_config.model) {
-                    let breakpoints = plan_automatic_prompt_cache_breakpoints(request);
-                    return apply_openrouter_explicit_cache_breakpoints(
-                        body,
-                        &request.transcript,
-                        cache,
-                        &breakpoints,
+                    plan.explicit = Some(
+                        agentkit_adapter_completions::CompletionsExplicitPromptCache {
+                            breakpoints: plan_automatic_prompt_cache_breakpoints(request),
+                            cache_control: openrouter_cache_control(cache.retention),
+                            required: matches!(cache.mode, PromptCacheMode::Required),
+                            max_breakpoints: 4,
+                        },
                     );
+                    return Ok(plan);
                 }
 
                 if matches!(cache.mode, PromptCacheMode::Required) {
@@ -484,7 +483,7 @@ impl CompletionsProvider for OpenRouterProvider {
                     )));
                 }
 
-                Ok(())
+                Ok(plan)
             }
             PromptCacheStrategy::Explicit { breakpoints } => {
                 if !model_supports_openrouter_explicit_cache(&self.request_config.model) {
@@ -494,15 +493,18 @@ impl CompletionsProvider for OpenRouterProvider {
                             self.request_config.model
                         )));
                     }
-                    return Ok(());
+                    return Ok(plan);
                 }
 
-                apply_openrouter_explicit_cache_breakpoints(
-                    body,
-                    &request.transcript,
-                    cache,
-                    breakpoints,
-                )
+                plan.explicit = Some(
+                    agentkit_adapter_completions::CompletionsExplicitPromptCache {
+                        breakpoints: breakpoints.clone(),
+                        cache_control: openrouter_cache_control(cache.retention),
+                        required: matches!(cache.mode, PromptCacheMode::Required),
+                        max_breakpoints: 4,
+                    },
+                );
+                Ok(plan)
             }
         }
     }
@@ -598,13 +600,15 @@ fn model_supports_openrouter_explicit_cache(model: &str) -> bool {
         || bytes.windows(6).any(|w| w.eq_ignore_ascii_case(b"claude"))
 }
 
-fn openrouter_cache_control(retention: Option<PromptCacheRetention>) -> Value {
+fn openrouter_cache_control(
+    retention: Option<PromptCacheRetention>,
+) -> agentkit_adapter_completions::CompletionsCacheControl {
     match retention.unwrap_or(PromptCacheRetention::Default) {
         PromptCacheRetention::Default | PromptCacheRetention::Short => {
-            serde_json::json!({ "type": "ephemeral" })
+            agentkit_adapter_completions::CompletionsCacheControl::ephemeral()
         }
         PromptCacheRetention::Extended => {
-            serde_json::json!({ "type": "ephemeral", "ttl": "1h" })
+            agentkit_adapter_completions::CompletionsCacheControl::ephemeral_with_ttl("1h")
         }
     }
 }
@@ -669,245 +673,6 @@ fn dedupe_breakpoints(breakpoints: Vec<PromptCacheBreakpoint>) -> Vec<PromptCach
         }
     }
     deduped
-}
-
-fn apply_openrouter_explicit_cache_breakpoints(
-    body: &mut serde_json::Map<String, Value>,
-    transcript: &[std::sync::Arc<Item>],
-    cache: &PromptCacheRequest,
-    breakpoints: &[PromptCacheBreakpoint],
-) -> Result<(), LoopError> {
-    let cache_control = openrouter_cache_control(cache.retention);
-    let selected = if breakpoints.len() > 4 {
-        &breakpoints[breakpoints.len() - 4..]
-    } else {
-        breakpoints
-    };
-
-    let mut unsupported = Vec::new();
-
-    for breakpoint in selected {
-        let applied = match breakpoint {
-            PromptCacheBreakpoint::ToolsEnd => {
-                apply_cache_control_to_last_tool(body, cache_control.clone())
-            }
-            PromptCacheBreakpoint::TranscriptItemEnd { index } => {
-                resolve_item_message_end(transcript, *index).is_some_and(|message_index| {
-                    apply_cache_control_to_message(
-                        body,
-                        transcript,
-                        *index,
-                        message_index,
-                        None,
-                        cache_control.clone(),
-                    )
-                })
-            }
-            PromptCacheBreakpoint::TranscriptPartEnd {
-                item_index,
-                part_index,
-            } => resolve_part_message_target(transcript, *item_index, *part_index).is_some_and(
-                |(message_index, content_part_index)| {
-                    apply_cache_control_to_message(
-                        body,
-                        transcript,
-                        *item_index,
-                        message_index,
-                        content_part_index,
-                        cache_control.clone(),
-                    )
-                },
-            ),
-        };
-
-        if !applied {
-            unsupported.push(format!("{breakpoint:?}"));
-        }
-    }
-
-    if !unsupported.is_empty() && matches!(cache.mode, PromptCacheMode::Required) {
-        return Err(LoopError::Provider(format!(
-            "OpenRouter could not apply required cache breakpoints: {}",
-            unsupported.join(", ")
-        )));
-    }
-
-    Ok(())
-}
-
-fn apply_cache_control_to_last_tool(
-    body: &mut serde_json::Map<String, Value>,
-    cache_control: Value,
-) -> bool {
-    let Some(Value::Array(tools)) = body.get_mut("tools") else {
-        return false;
-    };
-    let Some(Value::Object(tool)) = tools.last_mut() else {
-        return false;
-    };
-    tool.insert("cache_control".into(), cache_control);
-    true
-}
-
-fn resolve_item_message_end(
-    transcript: &[std::sync::Arc<Item>],
-    target_index: usize,
-) -> Option<usize> {
-    let mut message_index = 0usize;
-
-    for (item_index, item) in transcript.iter().enumerate() {
-        if item.kind == ItemKind::Tool {
-            let tool_result_count = item
-                .parts
-                .iter()
-                .filter(|part| matches!(part, agentkit_core::Part::ToolResult(_)))
-                .count();
-            if item_index == target_index {
-                return tool_result_count
-                    .checked_sub(1)
-                    .map(|offset| message_index + offset);
-            }
-            message_index += tool_result_count;
-        } else {
-            if item_index == target_index {
-                return Some(message_index);
-            }
-            message_index += 1;
-        }
-    }
-
-    None
-}
-
-fn resolve_part_message_target(
-    transcript: &[std::sync::Arc<Item>],
-    target_item_index: usize,
-    target_part_index: usize,
-) -> Option<(usize, Option<usize>)> {
-    let mut message_index = 0usize;
-
-    for (item_index, item) in transcript.iter().enumerate() {
-        if item.kind == ItemKind::Tool {
-            for (part_index, part) in item.parts.iter().enumerate() {
-                if matches!(part, agentkit_core::Part::ToolResult(_)) {
-                    if item_index == target_item_index && part_index == target_part_index {
-                        return Some((message_index, Some(0)));
-                    }
-                    message_index += 1;
-                }
-            }
-            continue;
-        }
-
-        if item_index == target_item_index {
-            return Some((message_index, Some(target_part_index)));
-        }
-
-        message_index += 1;
-    }
-
-    None
-}
-
-fn apply_cache_control_to_message(
-    body: &mut serde_json::Map<String, Value>,
-    transcript: &[std::sync::Arc<Item>],
-    transcript_item_index: usize,
-    message_index: usize,
-    content_part_index: Option<usize>,
-    cache_control: Value,
-) -> bool {
-    let Some(Value::Array(messages)) = body.get_mut("messages") else {
-        return false;
-    };
-    let Some(Value::Object(message)) = messages.get_mut(message_index) else {
-        return false;
-    };
-    let Some(item) = transcript.get(transcript_item_index) else {
-        return false;
-    };
-
-    match message.get_mut("content") {
-        Some(Value::Array(blocks)) => {
-            let target_block_index = match content_part_index {
-                Some(part_index) => {
-                    let mapping = if item.kind == ItemKind::Tool {
-                        vec![0; blocks.len()]
-                    } else {
-                        cacheable_content_part_indices(item)
-                    };
-                    mapping.iter().position(|mapped| *mapped == part_index)
-                }
-                None => blocks.len().checked_sub(1),
-            };
-            let Some(block_index) = target_block_index else {
-                return false;
-            };
-            let Some(Value::Object(block)) = blocks.get_mut(block_index) else {
-                return false;
-            };
-            block.insert("cache_control".into(), cache_control);
-            true
-        }
-        Some(Value::String(_)) => {
-            if item.kind != ItemKind::Tool && item.parts.len() != 1 {
-                return false;
-            }
-            if content_part_index.is_some_and(|part_index| part_index != 0) {
-                return false;
-            }
-            let Some(Value::String(text)) = message.remove("content") else {
-                unreachable!("matched string content above");
-            };
-            let mut block = serde_json::Map::with_capacity(3);
-            block.insert("type".into(), Value::String("text".into()));
-            block.insert("text".into(), Value::String(text));
-            block.insert("cache_control".into(), cache_control);
-            message.insert("content".into(), Value::Array(vec![Value::Object(block)]));
-            true
-        }
-        Some(Value::Object(_)) => {
-            if content_part_index.is_some_and(|part_index| part_index != 0) {
-                return false;
-            }
-            let Some(Value::Object(mut block)) = message.remove("content") else {
-                unreachable!("matched object content above");
-            };
-            block.insert("cache_control".into(), cache_control);
-            message.insert("content".into(), Value::Array(vec![Value::Object(block)]));
-            true
-        }
-        Some(Value::Null) | Some(_) | None => false,
-    }
-}
-
-fn cacheable_content_part_indices(item: &Item) -> Vec<usize> {
-    item.parts
-        .iter()
-        .enumerate()
-        .filter_map(|(index, part)| match item.kind {
-            ItemKind::System | ItemKind::Developer | ItemKind::Context => match part {
-                Part::Text(_) | Part::Structured(_) => Some(index),
-                Part::Reasoning(reasoning) if reasoning.summary.is_some() => Some(index),
-                _ => None,
-            },
-            ItemKind::User => match part {
-                Part::Text(_) | Part::Structured(_) | Part::Media(_) | Part::File(_) => Some(index),
-                Part::Reasoning(reasoning) if reasoning.summary.is_some() => Some(index),
-                _ => None,
-            },
-            ItemKind::Notification => match part {
-                Part::Text(_) | Part::Structured(_) => Some(index),
-                _ => None,
-            },
-            ItemKind::Assistant => match part {
-                Part::Text(_) | Part::Structured(_) => Some(index),
-                Part::Reasoning(reasoning) if reasoning.summary.is_some() => Some(index),
-                _ => None,
-            },
-            ItemKind::Tool => None,
-        })
-        .collect()
 }
 
 // --- Adapter newtype (preserves the existing public API) ---
@@ -1100,59 +865,42 @@ mod tests {
             "sk-or-test",
             "anthropic/claude-sonnet-4.6",
         ));
-        let mut body = serde_json::Map::new();
-        body.insert(
-            "messages".into(),
-            Value::Array(vec![
-                serde_json::json!({
-                    "role": "system",
-                    "content": "system prompt"
-                }),
-                serde_json::json!({
-                    "role": "user",
-                    "content": "latest input"
-                }),
-            ]),
+        let request = empty_turn_request(
+            vec![
+                Item {
+                    id: None,
+                    kind: ItemKind::System,
+                    parts: vec![Part::Text(TextPart {
+                        text: "system prompt".into(),
+                        metadata: MetadataMap::new(),
+                    })],
+                    metadata: MetadataMap::new(),
+                    usage: None,
+                    finish_reason: None,
+                    created_at: None,
+                },
+                Item {
+                    id: None,
+                    kind: ItemKind::User,
+                    parts: vec![Part::Text(TextPart {
+                        text: "latest input".into(),
+                        metadata: MetadataMap::new(),
+                    })],
+                    metadata: MetadataMap::new(),
+                    usage: None,
+                    finish_reason: None,
+                    created_at: None,
+                },
+            ],
+            Some(
+                PromptCacheRequest::best_effort(PromptCacheStrategy::Automatic)
+                    .with_retention(PromptCacheRetention::Extended),
+            ),
         );
-        body.insert("tools".into(), Value::Array(Vec::new()));
 
-        provider
-            .apply_prompt_cache(
-                &mut body,
-                &empty_turn_request(
-                    vec![
-                        Item {
-                            id: None,
-                            kind: ItemKind::System,
-                            parts: vec![Part::Text(TextPart {
-                                text: "system prompt".into(),
-                                metadata: MetadataMap::new(),
-                            })],
-                            metadata: MetadataMap::new(),
-                            usage: None,
-                            finish_reason: None,
-                            created_at: None,
-                        },
-                        Item {
-                            id: None,
-                            kind: ItemKind::User,
-                            parts: vec![Part::Text(TextPart {
-                                text: "latest input".into(),
-                                metadata: MetadataMap::new(),
-                            })],
-                            metadata: MetadataMap::new(),
-                            usage: None,
-                            finish_reason: None,
-                            created_at: None,
-                        },
-                    ],
-                    Some(
-                        PromptCacheRequest::best_effort(PromptCacheStrategy::Automatic)
-                            .with_retention(PromptCacheRetention::Extended),
-                    ),
-                ),
-            )
-            .unwrap();
+        let bytes =
+            agentkit_adapter_completions::encode_request_bytes(&provider, &request).unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
 
         assert_eq!(
             body.get("messages"),
@@ -1184,42 +932,29 @@ mod tests {
             "sk-or-test",
             "anthropic/claude-sonnet-4.6",
         ));
-        let mut body = serde_json::Map::new();
-        body.insert(
-            "messages".into(),
-            Value::Array(vec![serde_json::json!({
-                "role": "user",
-                "content": "hello"
-            })]),
+        let request = empty_turn_request(
+            vec![Item {
+                id: None,
+                kind: ItemKind::User,
+                parts: vec![Part::Text(TextPart {
+                    text: "hello".into(),
+                    metadata: MetadataMap::new(),
+                })],
+                metadata: MetadataMap::new(),
+                usage: None,
+                finish_reason: None,
+                created_at: None,
+            }],
+            Some(PromptCacheRequest::required(
+                PromptCacheStrategy::Explicit {
+                    breakpoints: vec![PromptCacheBreakpoint::TranscriptItemEnd { index: 0 }],
+                },
+            )),
         );
-        body.insert("tools".into(), Value::Array(Vec::new()));
 
-        provider
-            .apply_prompt_cache(
-                &mut body,
-                &empty_turn_request(
-                    vec![Item {
-                        id: None,
-                        kind: ItemKind::User,
-                        parts: vec![Part::Text(TextPart {
-                            text: "hello".into(),
-                            metadata: MetadataMap::new(),
-                        })],
-                        metadata: MetadataMap::new(),
-                        usage: None,
-                        finish_reason: None,
-                        created_at: None,
-                    }],
-                    Some(PromptCacheRequest::required(
-                        PromptCacheStrategy::Explicit {
-                            breakpoints: vec![PromptCacheBreakpoint::TranscriptItemEnd {
-                                index: 0,
-                            }],
-                        },
-                    )),
-                ),
-            )
-            .unwrap();
+        let bytes =
+            agentkit_adapter_completions::encode_request_bytes(&provider, &request).unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
 
         assert_eq!(
             body.get("messages"),

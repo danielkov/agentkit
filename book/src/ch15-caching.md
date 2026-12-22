@@ -181,11 +181,10 @@ The loop does not interpret cache semantics itself. It passes the normalized req
 For completions-style providers, the mapping hook is:
 
 ```rust
-fn apply_prompt_cache(
+fn prompt_cache_plan(
     &self,
-    body: &mut serde_json::Map<String, Value>,
     request: &TurnRequest,
-) -> Result<(), LoopError>;
+) -> Result<CompletionsPromptCachePlan, LoopError>;
 ```
 
 That gives adapters three implementation choices:

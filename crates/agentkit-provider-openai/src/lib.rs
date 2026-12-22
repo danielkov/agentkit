@@ -312,36 +312,28 @@ impl CompletionsProvider for OpenAIProvider {
         self.streaming
     }
 
-    fn apply_stream_options(
-        &self,
-        body: &mut serde_json::Map<String, Value>,
-    ) -> Result<(), LoopError> {
-        body.entry("stream_options")
-            .or_insert_with(|| serde_json::json!({ "include_usage": true }));
-        Ok(())
+    fn stream_options(&self) -> Option<agentkit_adapter_completions::CompletionsStreamOptions> {
+        Some(agentkit_adapter_completions::CompletionsStreamOptions::include_usage())
     }
 
-    fn apply_prompt_cache(
+    fn prompt_cache_plan(
         &self,
-        body: &mut serde_json::Map<String, Value>,
         request: &TurnRequest,
-    ) -> Result<(), LoopError> {
+    ) -> Result<agentkit_adapter_completions::CompletionsPromptCachePlan, LoopError> {
+        let mut plan = agentkit_adapter_completions::CompletionsPromptCachePlan::default();
         let Some(cache) = &request.cache else {
-            return Ok(());
+            return Ok(plan);
         };
         if matches!(cache.mode, PromptCacheMode::Disabled) {
-            return Ok(());
+            return Ok(plan);
         }
 
         if let Some(key) = &cache.key {
-            body.insert("prompt_cache_key".into(), Value::String(key.clone()));
+            plan.prompt_cache_key = Some(key.clone());
         }
 
         if let Some(retention) = cache.retention {
-            body.insert(
-                "prompt_cache_retention".into(),
-                Value::String(prompt_cache_retention_value(retention).into()),
-            );
+            plan.prompt_cache_retention = Some(prompt_cache_retention_value(retention).into());
         }
 
         if matches!(cache.strategy, PromptCacheStrategy::Explicit { .. })
@@ -352,7 +344,7 @@ impl CompletionsProvider for OpenAIProvider {
             ));
         }
 
-        Ok(())
+        Ok(plan)
     }
 
     fn preprocess_response(
@@ -555,18 +547,15 @@ mod tests {
     #[test]
     fn openai_maps_automatic_cache_request() {
         let provider = OpenAIProvider::from(OpenAIConfig::new("sk-test", "gpt-5.1"));
-        let mut body = serde_json::Map::new();
+        let request = empty_turn_request(Some(
+            agentkit_loop::PromptCacheRequest::best_effort(PromptCacheStrategy::Automatic)
+                .with_key("cache-key")
+                .with_retention(PromptCacheRetention::Extended),
+        ));
 
-        provider
-            .apply_prompt_cache(
-                &mut body,
-                &empty_turn_request(Some(
-                    agentkit_loop::PromptCacheRequest::best_effort(PromptCacheStrategy::Automatic)
-                        .with_key("cache-key")
-                        .with_retention(PromptCacheRetention::Extended),
-                )),
-            )
-            .unwrap();
+        let bytes =
+            agentkit_adapter_completions::encode_request_bytes(&provider, &request).unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
 
         assert_eq!(
             body.get("prompt_cache_key"),
@@ -581,20 +570,16 @@ mod tests {
     #[test]
     fn openai_rejects_required_explicit_breakpoints() {
         let provider = OpenAIProvider::from(OpenAIConfig::new("sk-test", "gpt-5.1"));
-        let mut body = serde_json::Map::new();
+        let request = empty_turn_request(Some(agentkit_loop::PromptCacheRequest::required(
+            PromptCacheStrategy::Explicit {
+                breakpoints: vec![agentkit_loop::PromptCacheBreakpoint::TranscriptItemEnd {
+                    index: 0,
+                }],
+            },
+        )));
 
-        let error = provider
-            .apply_prompt_cache(
-                &mut body,
-                &empty_turn_request(Some(agentkit_loop::PromptCacheRequest::required(
-                    PromptCacheStrategy::Explicit {
-                        breakpoints: vec![
-                            agentkit_loop::PromptCacheBreakpoint::TranscriptItemEnd { index: 0 },
-                        ],
-                    },
-                ))),
-            )
-            .unwrap_err();
+        let error =
+            agentkit_adapter_completions::encode_request_bytes(&provider, &request).unwrap_err();
 
         assert!(
             error

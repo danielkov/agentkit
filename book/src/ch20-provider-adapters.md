@@ -34,7 +34,8 @@ pub trait CompletionsProvider: Send + Sync + Clone {
 
     // Hooks — defaults pass through unchanged:
     fn preprocess_request(&self, builder: HttpRequestBuilder) -> HttpRequestBuilder { builder }
-    fn apply_prompt_cache(&self, body: &mut Map<String, Value>, request: &TurnRequest) -> Result<(), LoopError> { Ok(()) }
+    fn prompt_cache_plan(&self, _request: &TurnRequest) -> Result<CompletionsPromptCachePlan, LoopError> { Ok(CompletionsPromptCachePlan::default()) }
+    fn stream_options(&self) -> Option<CompletionsStreamOptions> { None }
     fn preprocess_response(&self, _status: StatusCode, _body: &str) -> Result<(), LoopError> { Ok(()) }
     fn postprocess_response(&self, _usage: &mut Option<Usage>, _metadata: &mut MetadataMap, _raw: &Value) {}
 }
@@ -55,7 +56,7 @@ Request lifecycle with hooks:
        │
        ├── preprocess_request(builder) ← add auth headers, custom headers
        │
-       ├── apply_prompt_cache(body, request) ← map normalized cache requests
+       ├── prompt_cache_plan(request) ← map normalized cache requests into typed wire controls
        │
        ▼
   HTTP POST to endpoint_url()
