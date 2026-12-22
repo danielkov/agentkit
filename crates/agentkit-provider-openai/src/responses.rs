@@ -1101,13 +1101,13 @@ fn build_request_value(
     let session_id = request.session_id.to_string();
     let mut input = Vec::new();
     for item in &request.transcript {
-        let encoded = encode_item(config, &session_id, authentication_binding, item)?;
-        if input.len().saturating_add(encoded.len()) > config.limits.max_items {
+        let mut encoded = encode_item(config, &session_id, authentication_binding, item)?;
+        if input.len().saturating_add(encoded.0.len()) > config.limits.max_items {
             return Err(invalid_request(
                 "Responses transcript expands beyond the configured item limit",
             ));
         }
-        input.extend(encoded);
+        input.extend(std::mem::take(&mut encoded.0));
     }
     let tools = request
         .available_tools
@@ -1510,6 +1510,20 @@ fn zeroize_all_strings(value: &mut Value) {
     }
 }
 
+struct ZeroizingValue(Value);
+
+impl ZeroizingValue {
+    fn take(&mut self) -> Value {
+        std::mem::replace(&mut self.0, Value::Null)
+    }
+}
+
+impl Drop for ZeroizingValue {
+    fn drop(&mut self) {
+        zeroize_all_strings(&mut self.0);
+    }
+}
+
 struct ZeroizingValues(Vec<Value>);
 
 impl Drop for ZeroizingValues {
@@ -1518,6 +1532,67 @@ impl Drop for ZeroizingValues {
             zeroize_all_strings(value);
         }
     }
+}
+
+/// Serializes `value` into an exact-sized `Zeroizing<String>` without intermediate
+/// reallocations or unzeroed temporary copies, enforcing `max_text_bytes` before
+/// allocating.
+fn serialize_bounded_zeroizing_string<T: serde::Serialize + ?Sized>(
+    value: &T,
+    max_text_bytes: usize,
+    field: &str,
+) -> Result<Zeroizing<String>, OpenAIResponsesError> {
+    let mut counter = BoundedCountingWriter {
+        bytes: 0,
+        limit: max_text_bytes,
+    };
+    match serde_json::to_writer(&mut counter, value) {
+        Ok(()) => {}
+        Err(_) if counter.bytes > max_text_bytes => {
+            return Err(invalid_request(format!(
+                "Responses {field} exceeds {max_text_bytes} bytes"
+            )));
+        }
+        Err(err) => return Err(OpenAIResponsesError::Serialize(err)),
+    }
+    let mut writer = BoundedZeroizingWriter {
+        buf: Zeroizing::new(Vec::with_capacity(counter.bytes)),
+        limit: counter.bytes,
+        exceeded: false,
+    };
+    serde_json::to_writer(&mut writer, value).map_err(OpenAIResponsesError::Serialize)?;
+    let bytes = std::mem::take(&mut *writer.buf);
+    let text = String::from_utf8(bytes).expect("serde_json always emits valid UTF-8");
+    Ok(Zeroizing::new(text))
+}
+
+fn serialize_pretty_zeroizing_string<T: serde::Serialize + ?Sized>(
+    value: &T,
+    max_text_bytes: usize,
+    field: &str,
+) -> Result<Zeroizing<String>, OpenAIResponsesError> {
+    let mut counter = BoundedCountingWriter {
+        bytes: 0,
+        limit: max_text_bytes,
+    };
+    match serde_json::to_writer_pretty(&mut counter, value) {
+        Ok(()) => {}
+        Err(_) if counter.bytes > max_text_bytes => {
+            return Err(invalid_request(format!(
+                "Responses {field} exceeds {max_text_bytes} bytes"
+            )));
+        }
+        Err(err) => return Err(OpenAIResponsesError::Serialize(err)),
+    }
+    let mut writer = BoundedZeroizingWriter {
+        buf: Zeroizing::new(Vec::with_capacity(counter.bytes)),
+        limit: counter.bytes,
+        exceeded: false,
+    };
+    serde_json::to_writer_pretty(&mut writer, value).map_err(OpenAIResponsesError::Serialize)?;
+    let bytes = std::mem::take(&mut *writer.buf);
+    let text = String::from_utf8(bytes).expect("serde_json always emits valid UTF-8");
+    Ok(Zeroizing::new(text))
 }
 
 enum EncodedTool {
@@ -1776,7 +1851,7 @@ fn encode_request_bound_bytes_cached(
 
         if !item_is_cacheable(item) {
             let sid = session_id_owned.get_or_insert_with(|| request.session_id.to_string());
-            let encoded = ZeroizingValues(encode_item(config, sid, authentication_binding, item)?);
+            let encoded = encode_item(config, sid, authentication_binding, item)?;
             total_input_items = total_input_items.saturating_add(encoded.0.len());
             if total_input_items > config.limits.max_items {
                 return Err(invalid_request(
@@ -1863,7 +1938,7 @@ fn encode_request_bound_bytes_cached(
 
         let sid = session_id_owned.get_or_insert_with(|| request.session_id.to_string());
         let encoded = encode_item(config, sid, authentication_binding, item)?;
-        let emitted_items = encoded.len();
+        let emitted_items = encoded.0.len();
         total_input_items = total_input_items.saturating_add(emitted_items);
         if total_input_items > config.limits.max_items {
             return Err(invalid_request(
@@ -1871,14 +1946,14 @@ fn encode_request_bound_bytes_cached(
             ));
         }
 
-        let extra = usize::from(!encoded.is_empty() && !input_fragments.is_empty());
+        let extra = usize::from(!encoded.0.is_empty() && !input_fragments.is_empty());
         charge_responses_wire_budget(&mut remaining_wire_budget, extra, max_req)?;
         let mut p_writer = BoundedPlainWriter {
             buf: Vec::new(),
             limit: remaining_wire_budget,
             exceeded: false,
         };
-        for (i, val) in encoded.iter().enumerate() {
+        for (i, val) in encoded.0.iter().enumerate() {
             if i > 0 {
                 if p_writer.write_all(b",").is_err() {
                     return Err(invalid_request(format!(
@@ -2451,7 +2526,7 @@ fn encode_item(
     session_id: &str,
     authentication_binding: Option<&str>,
     item: &Item,
-) -> Result<Vec<Value>, OpenAIResponsesError> {
+) -> Result<ZeroizingValues, OpenAIResponsesError> {
     if item.parts.len() > config.limits.max_items {
         return Err(invalid_request(
             "Responses transcript item has too many parts",
@@ -2473,22 +2548,30 @@ fn encode_item(
         item.kind,
         ItemKind::System | ItemKind::Developer | ItemKind::Context | ItemKind::Notification
     ) {
-        let mut text = stringify_message_parts(&item.parts, item.kind)?;
-        if item.kind == ItemKind::Notification {
-            text = wrap_notification(&text);
-        }
+        let mut text = stringify_message_parts(
+            &item.parts,
+            item.kind,
+            config.limits.max_text_bytes,
+            item.kind == ItemKind::Notification,
+        )?;
         if text.is_empty() {
-            return Ok(Vec::new());
+            return Ok(ZeroizingValues(Vec::new()));
         }
         validate_request_field(&text, config.limits.max_text_bytes, "message text")?;
-        return Ok(vec![json!({
-            "type": "message",
-            "role": role,
-            "content": [{"type": "input_text", "text": text}]
-        })]);
+        let mut part_obj = Map::with_capacity(2);
+        part_obj.insert("type".into(), Value::String("input_text".into()));
+        part_obj.insert("text".into(), Value::String(std::mem::take(&mut *text)));
+        let mut msg = Map::with_capacity(3);
+        msg.insert("type".into(), Value::String("message".into()));
+        msg.insert("role".into(), Value::String(role.into()));
+        msg.insert(
+            "content".into(),
+            Value::Array(vec![Value::Object(part_obj)]),
+        );
+        return Ok(ZeroizingValues(vec![Value::Object(msg)]));
     }
-    let mut output = Vec::new();
-    let mut content = Vec::new();
+    let mut output = ZeroizingValues(Vec::new());
+    let mut content = ZeroizingValues(Vec::new());
     for part in &item.parts {
         validate_part_role(item.kind, part)?;
         match part {
@@ -2500,23 +2583,41 @@ fn encode_item(
                     _ => text.text.clone(),
                 };
                 validate_request_field(&text, config.limits.max_text_bytes, "message text")?;
-                content.push(json!({
-                    "type": if role == "assistant" { "output_text" } else { "input_text" },
-                    "text": text
-                }));
+                let mut obj = Map::with_capacity(2);
+                obj.insert(
+                    "type".into(),
+                    Value::String(
+                        if role == "assistant" {
+                            "output_text"
+                        } else {
+                            "input_text"
+                        }
+                        .into(),
+                    ),
+                );
+                obj.insert("text".into(), Value::String(text));
+                content.0.push(Value::Object(obj));
             }
             Part::Structured(value) => {
-                let text =
-                    serde_json::to_string(&value.value).map_err(OpenAIResponsesError::Serialize)?;
-                validate_request_field(
-                    &text,
+                let mut text = serialize_bounded_zeroizing_string(
+                    &value.value,
                     config.limits.max_text_bytes,
                     "structured message text",
                 )?;
-                content.push(json!({
-                    "type": if role == "assistant" { "output_text" } else { "input_text" },
-                    "text": text
-                }));
+                let mut obj = Map::with_capacity(2);
+                obj.insert(
+                    "type".into(),
+                    Value::String(
+                        if role == "assistant" {
+                            "output_text"
+                        } else {
+                            "input_text"
+                        }
+                        .into(),
+                    ),
+                );
+                obj.insert("text".into(), Value::String(std::mem::take(&mut *text)));
+                content.0.push(Value::Object(obj));
             }
             Part::ToolCall(call) => {
                 validate_tool_name(&call.name)?;
@@ -2528,29 +2629,35 @@ fn encode_item(
                     "function_call",
                     false,
                 )?;
-                let arguments =
-                    serde_json::to_string(&call.input).map_err(OpenAIResponsesError::Serialize)?;
-                validate_request_field(
-                    &arguments,
+                let mut arguments = serialize_bounded_zeroizing_string(
+                    &call.input,
                     config.limits.max_text_bytes,
                     "function arguments",
                 )?;
-                let mut value = json!({
-                    "type": "function_call",
-                    "call_id": call.id.0,
-                    "name": call.name,
-                    "arguments": arguments
-                });
+                let mut obj = Map::with_capacity(if continuation.is_some() { 5 } else { 4 });
+                obj.insert("type".into(), Value::String("function_call".into()));
+                obj.insert("call_id".into(), Value::String(call.id.0.to_string()));
+                obj.insert("name".into(), Value::String(call.name.clone()));
+                obj.insert(
+                    "arguments".into(),
+                    Value::String(std::mem::take(&mut *arguments)),
+                );
                 if let Some(continuation) = continuation {
-                    value["id"] = Value::String(continuation.item_id.to_owned());
+                    obj.insert("id".into(), Value::String(continuation.item_id.to_owned()));
                 }
-                output.push(value);
+                output.0.push(Value::Object(obj));
             }
-            Part::ToolResult(result) => output.push(json!({
-                "type": "function_call_output",
-                "call_id": result.call_id.0,
-                "output": encode_tool_output(&result.output, config)?
-            })),
+            Part::ToolResult(result) => {
+                let mut encoded_output = encode_tool_output(&result.output, config)?;
+                let mut obj = Map::with_capacity(3);
+                obj.insert("type".into(), Value::String("function_call_output".into()));
+                obj.insert(
+                    "call_id".into(),
+                    Value::String(result.call_id.0.to_string()),
+                );
+                obj.insert("output".into(), encoded_output.take());
+                output.0.push(Value::Object(obj));
+            }
             Part::Reasoning(reasoning) => {
                 if let Some(continuation) = continuation_from_metadata(
                     &reasoning.metadata,
@@ -2560,12 +2667,20 @@ fn encode_item(
                     "reasoning",
                     true,
                 )? {
-                    output.push(json!({
-                        "id": continuation.item_id,
-                        "type": "reasoning",
-                        "summary": [],
-                        "encrypted_content": continuation.encrypted_content.expect("validated encrypted reasoning")
-                    }));
+                    let mut obj = Map::with_capacity(4);
+                    obj.insert("id".into(), Value::String(continuation.item_id.to_owned()));
+                    obj.insert("type".into(), Value::String("reasoning".into()));
+                    obj.insert("summary".into(), Value::Array(Vec::new()));
+                    obj.insert(
+                        "encrypted_content".into(),
+                        Value::String(
+                            continuation
+                                .encrypted_content
+                                .expect("validated encrypted reasoning")
+                                .to_owned(),
+                        ),
+                    );
+                    output.0.push(Value::Object(obj));
                 }
                 // A readable summary without encrypted continuation state is deliberately not
                 // converted into ordinary assistant text.
@@ -2575,7 +2690,7 @@ fn encode_item(
                     let generated =
                         generated_image_item(media, config, session_id, authentication_binding)?;
                     if let Some(generated) = generated {
-                        output.push(generated);
+                        output.0.push(generated);
                     } else {
                         return Err(invalid_request(
                             "assistant media is not a persisted Responses generated image",
@@ -2586,7 +2701,7 @@ fn encode_item(
                         "tool item media must be carried by a tool result",
                     ));
                 } else {
-                    content.push(encode_media(media, config)?);
+                    content.0.push(encode_media(media, config)?);
                 }
             }
             Part::File(_) | Part::Custom(_) => {
@@ -2596,11 +2711,15 @@ fn encode_item(
             }
         }
     }
-    if !content.is_empty() && role != "tool" {
-        output.insert(
-            0,
-            json!({"type": "message", "role": role, "content": content}),
+    if !content.0.is_empty() && role != "tool" {
+        let mut msg = Map::with_capacity(3);
+        msg.insert("type".into(), Value::String("message".into()));
+        msg.insert("role".into(), Value::String(role.into()));
+        msg.insert(
+            "content".into(),
+            Value::Array(std::mem::take(&mut content.0)),
         );
+        output.0.insert(0, Value::Object(msg));
     }
     Ok(output)
 }
@@ -2661,29 +2780,58 @@ fn unsupported_part(role: ItemKind, part: &Part) -> OpenAIResponsesError {
     ))
 }
 
-fn stringify_message_parts(parts: &[Part], role: ItemKind) -> Result<String, OpenAIResponsesError> {
-    let mut segments = Vec::new();
+fn stringify_message_parts(
+    parts: &[Part],
+    role: ItemKind,
+    max_text_bytes: usize,
+    wrap_as_notification: bool,
+) -> Result<Zeroizing<String>, OpenAIResponsesError> {
+    let mut segments: Vec<Zeroizing<String>> = Vec::with_capacity(parts.len());
     for part in parts {
         validate_part_role(role, part)?;
         match part {
-            Part::Text(text) => segments.push(text.text.clone()),
-            Part::Structured(value) => segments.push(
-                serde_json::to_string_pretty(&value.value)
-                    .map_err(OpenAIResponsesError::Serialize)?,
-            ),
+            Part::Text(text) => segments.push(Zeroizing::new(text.text.clone())),
+            Part::Structured(value) => segments.push(serialize_pretty_zeroizing_string(
+                &value.value,
+                max_text_bytes,
+                "message text",
+            )?),
             Part::Reasoning(reasoning) => {
                 if let Some(summary) = &reasoning.summary {
-                    segments.push(summary.clone());
+                    segments.push(Zeroizing::new(summary.clone()));
                 }
             }
             _ => unreachable!("validated string content"),
         }
     }
-    Ok(segments.join("\n\n"))
-}
-
-fn wrap_notification(text: &str) -> String {
-    format!("<system-reminder>\n{text}\n</system-reminder>")
+    let sep_len = segments.len().saturating_sub(1).saturating_mul(2);
+    let body_len: usize = segments
+        .iter()
+        .map(|s| s.len())
+        .fold(sep_len, usize::saturating_add);
+    let (prefix, suffix) = if wrap_as_notification {
+        ("<system-reminder>\n", "\n</system-reminder>")
+    } else {
+        ("", "")
+    };
+    let total_len = body_len
+        .saturating_add(prefix.len())
+        .saturating_add(suffix.len());
+    if total_len > max_text_bytes {
+        return Err(invalid_request(format!(
+            "Responses message text exceeds {max_text_bytes} bytes"
+        )));
+    }
+    let mut joined = Zeroizing::new(String::with_capacity(total_len));
+    joined.push_str(prefix);
+    for (i, seg) in segments.iter().enumerate() {
+        if i > 0 {
+            joined.push_str("\n\n");
+        }
+        joined.push_str(seg);
+    }
+    joined.push_str(suffix);
+    Ok(joined)
 }
 
 fn apply_prompt_cache(
@@ -2945,13 +3093,16 @@ fn generated_image_item(
         config.limits.max_text_bytes,
         "persisted generated image result",
     )?;
-    Ok(Some(json!({
-        "id": item_id,
-        "type": "image_generation_call",
-        "status": "completed",
-        "revised_prompt": revised_prompt,
-        "result": result,
-    })))
+    let mut obj = Map::with_capacity(5);
+    obj.insert("id".into(), Value::String(item_id.to_owned()));
+    obj.insert("type".into(), Value::String("image_generation_call".into()));
+    obj.insert("status".into(), Value::String("completed".into()));
+    obj.insert(
+        "revised_prompt".into(),
+        revised_prompt.map_or(Value::Null, |p| Value::String(p.to_owned())),
+    );
+    obj.insert("result".into(), Value::String(result));
+    Ok(Some(Value::Object(obj)))
 }
 
 struct Continuation<'a> {
@@ -3114,64 +3265,123 @@ fn protocol_error(message: impl Into<String>) -> OpenAIResponsesError {
 fn encode_tool_output(
     output: &ToolOutput,
     config: &OpenAIResponsesConfig,
-) -> Result<Value, OpenAIResponsesError> {
-    let value = if config.profile == OpenAIResponsesProfile::Public {
+) -> Result<ZeroizingValue, OpenAIResponsesError> {
+    let max_text_bytes = config.limits.max_text_bytes;
+    let encoded = if config.profile == OpenAIResponsesProfile::Public {
         match output {
-            ToolOutput::Text(value) => Ok(Value::String(value.clone())),
-            ToolOutput::Structured(value) => serde_json::to_string(value)
-                .map(Value::String)
-                .map_err(OpenAIResponsesError::Serialize),
-            ToolOutput::Parts(parts) => serde_json::to_string(parts)
-                .map(Value::String)
-                .map_err(OpenAIResponsesError::Serialize),
-            ToolOutput::Files(files) => serde_json::to_string(files)
-                .map(Value::String)
-                .map_err(OpenAIResponsesError::Serialize),
+            ToolOutput::Text(value) => {
+                validate_request_field(value, max_text_bytes, "tool output")?;
+                ZeroizingValue(Value::String(value.clone()))
+            }
+            ToolOutput::Structured(value) => {
+                let mut text =
+                    serialize_bounded_zeroizing_string(value, max_text_bytes, "tool output")?;
+                ZeroizingValue(Value::String(std::mem::take(&mut *text)))
+            }
+            ToolOutput::Parts(parts) => {
+                let mut text =
+                    serialize_bounded_zeroizing_string(parts, max_text_bytes, "tool output")?;
+                ZeroizingValue(Value::String(std::mem::take(&mut *text)))
+            }
+            ToolOutput::Files(files) => {
+                let mut text =
+                    serialize_bounded_zeroizing_string(files, max_text_bytes, "tool output")?;
+                ZeroizingValue(Value::String(std::mem::take(&mut *text)))
+            }
         }
     } else {
         match output {
-            ToolOutput::Text(value) => Ok(Value::String(value.clone())),
-            ToolOutput::Structured(value) => serde_json::to_string(value)
-                .map(Value::String)
-                .map_err(OpenAIResponsesError::Serialize),
-            ToolOutput::Parts(parts) if parts.iter().any(|part| matches!(part, Part::Media(_))) => {
-                parts
-                    .iter()
-                    .map(|part| match part {
-                        Part::Text(text) => Ok(json!({"type": "input_text", "text": text.text})),
-                        Part::Structured(value) => Ok(json!({
-                            "type": "input_text",
-                            "text": serde_json::to_string(&value.value)
-                                .map_err(OpenAIResponsesError::Serialize)?,
-                        })),
-                        Part::Media(media) => encode_media(media, config),
-                        _ => Err(invalid_request(
-                            "private Responses tool output contains unsupported content",
-                        )),
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-                    .map(Value::Array)
+            ToolOutput::Text(value) => {
+                validate_request_field(value, max_text_bytes, "tool output")?;
+                ZeroizingValue(Value::String(value.clone()))
             }
-            ToolOutput::Parts(parts) => parts
-                .iter()
-                .map(|part| match part {
-                    Part::Text(text) => Ok(text.text.clone()),
-                    Part::Structured(value) => {
-                        serde_json::to_string(&value.value).map_err(OpenAIResponsesError::Serialize)
+            ToolOutput::Structured(value) => {
+                let mut text =
+                    serialize_bounded_zeroizing_string(value, max_text_bytes, "tool output")?;
+                ZeroizingValue(Value::String(std::mem::take(&mut *text)))
+            }
+            ToolOutput::Parts(parts) if parts.iter().any(|part| matches!(part, Part::Media(_))) => {
+                let mut encoded_parts = ZeroizingValues(Vec::with_capacity(parts.len()));
+                for part in parts {
+                    match part {
+                        Part::Text(text) => {
+                            validate_request_field(&text.text, max_text_bytes, "tool output")?;
+                            let mut obj = Map::with_capacity(2);
+                            obj.insert("type".into(), Value::String("input_text".into()));
+                            obj.insert("text".into(), Value::String(text.text.clone()));
+                            encoded_parts.0.push(Value::Object(obj));
+                        }
+                        Part::Structured(value) => {
+                            let mut text = serialize_bounded_zeroizing_string(
+                                &value.value,
+                                max_text_bytes,
+                                "tool output",
+                            )?;
+                            let mut obj = Map::with_capacity(2);
+                            obj.insert("type".into(), Value::String("input_text".into()));
+                            obj.insert("text".into(), Value::String(std::mem::take(&mut *text)));
+                            encoded_parts.0.push(Value::Object(obj));
+                        }
+                        Part::Media(media) => {
+                            let val = encode_media(media, config)?;
+                            validate_request_value(&val, max_text_bytes, "tool output")?;
+                            encoded_parts.0.push(val);
+                        }
+                        _ => {
+                            return Err(invalid_request(
+                                "private Responses tool output contains unsupported content",
+                            ));
+                        }
                     }
-                    _ => Err(invalid_request(
-                        "private Responses tool output contains unsupported content",
-                    )),
-                })
-                .collect::<Result<Vec<_>, _>>()
-                .map(|parts| Value::String(parts.join("\n"))),
-            ToolOutput::Files(_) => Err(invalid_request(
-                "private Responses file tool output is unsupported",
-            )),
+                }
+                ZeroizingValue(Value::Array(std::mem::take(&mut encoded_parts.0)))
+            }
+            ToolOutput::Parts(parts) => {
+                let mut segments: Vec<Zeroizing<String>> = Vec::with_capacity(parts.len());
+                for part in parts {
+                    match part {
+                        Part::Text(text) => segments.push(Zeroizing::new(text.text.clone())),
+                        Part::Structured(value) => {
+                            segments.push(serialize_bounded_zeroizing_string(
+                                &value.value,
+                                max_text_bytes,
+                                "tool output",
+                            )?);
+                        }
+                        _ => {
+                            return Err(invalid_request(
+                                "private Responses tool output contains unsupported content",
+                            ));
+                        }
+                    }
+                }
+                let sep_len = segments.len().saturating_sub(1);
+                let total_len = segments
+                    .iter()
+                    .map(|s| s.len())
+                    .fold(sep_len, usize::saturating_add);
+                if total_len > max_text_bytes {
+                    return Err(invalid_request(format!(
+                        "Responses tool output exceeds {max_text_bytes} bytes"
+                    )));
+                }
+                let mut joined = Zeroizing::new(String::with_capacity(total_len));
+                for (i, seg) in segments.iter().enumerate() {
+                    if i > 0 {
+                        joined.push('\n');
+                    }
+                    joined.push_str(seg);
+                }
+                ZeroizingValue(Value::String(std::mem::take(&mut *joined)))
+            }
+            ToolOutput::Files(_) => {
+                return Err(invalid_request(
+                    "private Responses file tool output is unsupported",
+                ));
+            }
         }
-    }?;
-    validate_request_value(&value, config.limits.max_text_bytes, "tool output")?;
-    Ok(value)
+    };
+    Ok(encoded)
 }
 
 #[derive(Clone, Debug)]
