@@ -121,7 +121,7 @@ impl LoopObserver for TracingReporter {
                 mutator,
                 point,
             } => {
-                let turn = turn_id.as_ref().map(|t| t.to_string()).unwrap_or_default();
+                let turn = turn_id.as_ref().map(|t| t.0.as_str()).unwrap_or("");
                 tracing::debug!(
                     target: "agentkit_reporting",
                     session_id = %session_id,
@@ -138,7 +138,7 @@ impl LoopObserver for TracingReporter {
                 dirty,
                 ..
             } => {
-                let turn = turn_id.as_ref().map(|t| t.to_string()).unwrap_or_default();
+                let turn = turn_id.as_ref().map(|t| t.0.as_str()).unwrap_or("");
                 tracing::debug!(
                     target: "agentkit_reporting",
                     session_id = %session_id,

@@ -244,26 +244,43 @@ where
     }
 }
 
+thread_local! {
+    static REPORT_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn with_scratch_buf<R>(f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+    REPORT_SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        let result = f(&mut buf);
+        if buf.capacity() > 64 * 1024 {
+            buf.clear();
+            buf.shrink_to(4 * 1024);
+        }
+        result
+    })
+}
+
 impl<W> LoopObserver for JsonlReporter<W>
 where
     W: Write + Send,
 {
     fn handle_event(&self, event: ObservedEvent) {
-        let result = (|| -> Result<(), ReportError> {
+        let result = with_scratch_buf(|buf| -> Result<(), ReportError> {
             let envelope = EventEnvelope {
                 timestamp: SystemTime::now(),
                 session_id: self.include_session_id.then_some(event.session_id.as_ref()),
                 event: &event.event,
             };
-            let mut buf = serde_json::to_vec(&envelope)?;
+            serde_json::to_writer(&mut *buf, &envelope)?;
             buf.push(b'\n');
             let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-            writer.write_all(&buf)?;
+            writer.write_all(buf)?;
             if self.flush_each_event {
                 writer.flush()?;
             }
             Ok(())
-        })();
+        });
         self.record_result(result);
     }
 }
@@ -445,13 +462,13 @@ impl TranscriptReporter {
 
 impl LoopObserver for TranscriptReporter {
     fn handle_event(&self, event: ObservedEvent) {
-        let event = event.event;
-        let mut transcript = self.transcript.lock().unwrap_or_else(|e| e.into_inner());
-        match event {
+        match event.event {
             AgentEvent::InputAccepted { items, .. } => {
+                let mut transcript = self.transcript.lock().unwrap_or_else(|e| e.into_inner());
                 transcript.items.extend(items);
             }
             AgentEvent::TurnFinished(result) => {
+                let mut transcript = self.transcript.lock().unwrap_or_else(|e| e.into_inner());
                 transcript.items.extend(result.items);
             }
             _ => {}
@@ -524,14 +541,16 @@ where
 {
     fn handle_event(&self, event: ObservedEvent) {
         let event = event.event;
-        let result = (|| -> Result<(), ReportError> {
-            let mut buf: Vec<u8> = Vec::new();
-            write_stdout_event(&mut buf, &event, self.show_usage)?;
+        let result = with_scratch_buf(|buf| -> Result<(), ReportError> {
+            write_stdout_event(buf, &event, self.show_usage)?;
+            if buf.is_empty() {
+                return Ok(());
+            }
             let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-            writer.write_all(&buf)?;
+            writer.write_all(buf)?;
             writer.flush()?;
             Ok(())
-        })();
+        });
         self.record_result(result);
     }
 }
@@ -609,10 +628,7 @@ where
             writeln!(
                 writer,
                 "[mutation] started turn={} mutator={mutator} point={point:?}",
-                turn_id
-                    .as_ref()
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| "none".into()),
+                turn_id.as_ref().map(|t| t.0.as_str()).unwrap_or("none"),
             )?;
         }
         AgentEvent::MutationFinished {
@@ -624,14 +640,13 @@ where
             writeln!(
                 writer,
                 "[mutation] finished turn={} mutator={mutator} dirty={dirty}",
-                turn_id
-                    .as_ref()
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| "none".into()),
+                turn_id.as_ref().map(|t| t.0.as_str()).unwrap_or("none"),
             )?;
         }
         AgentEvent::UsageUpdated(usage) if show_usage => {
-            writeln!(writer, "[usage] {}", format_usage(usage))?;
+            write!(writer, "[usage] ")?;
+            write_usage(writer, usage)?;
+            writeln!(writer)?;
         }
         AgentEvent::UsageUpdated(_) => {}
         AgentEvent::Warning { message } => {
@@ -651,13 +666,14 @@ where
                 write_item_summary(writer, item)?;
             }
             if show_usage && let Some(usage) = &result.usage {
-                writeln!(writer, "[usage] {}", format_usage(usage))?;
+                write!(writer, "[usage] ")?;
+                write_usage(writer, usage)?;
+                writeln!(writer)?;
             }
         }
         _ => {}
     }
 
-    writer.flush()?;
     Ok(())
 }
 
@@ -713,7 +729,7 @@ fn item_kind_name(kind: ItemKind) -> &'static str {
     }
 }
 
-fn format_usage(usage: &Usage) -> String {
+fn write_usage<W: Write>(writer: &mut W, usage: &Usage) -> Result<(), ReportError> {
     match &usage.tokens {
         Some(TokenUsage {
             input_tokens,
@@ -721,16 +737,18 @@ fn format_usage(usage: &Usage) -> String {
             reasoning_tokens,
             cached_input_tokens,
             cache_write_input_tokens,
-        }) => format!(
+        }) => write!(
+            writer,
             "input={} output={} reasoning={} cached_input={} cache_write_input={}",
             input_tokens,
             output_tokens,
             reasoning_tokens.unwrap_or_default(),
             cached_input_tokens.unwrap_or_default(),
             cache_write_input_tokens.unwrap_or_default()
-        ),
-        None => "no token usage".into(),
+        )?,
+        None => write!(writer, "no token usage")?,
     }
+    Ok(())
 }
 
 #[cfg(test)]

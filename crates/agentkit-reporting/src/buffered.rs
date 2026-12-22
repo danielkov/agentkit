@@ -41,10 +41,13 @@ impl<T: LoopObserver> BufferedReporter<T> {
     /// Delivers all buffered events to the inner observer and clears the
     /// buffer.
     pub fn flush(&self) {
-        let drained = std::mem::replace(
-            &mut *self.buffer.lock().unwrap_or_else(|e| e.into_inner()),
-            Vec::with_capacity(self.capacity),
-        );
+        let drained = {
+            let mut buffer = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
+            if buffer.is_empty() {
+                return;
+            }
+            std::mem::replace(&mut *buffer, Vec::with_capacity(self.capacity))
+        };
         for event in drained {
             self.inner.handle_event(event);
         }
@@ -63,19 +66,31 @@ impl<T: LoopObserver> BufferedReporter<T> {
 
 impl<T: LoopObserver> LoopObserver for BufferedReporter<T> {
     fn handle_event(&self, event: ObservedEvent) {
-        let needs_flush = {
+        let drained = {
             let mut buffer = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
             buffer.push(event);
-            self.capacity > 0 && buffer.len() >= self.capacity
+            if self.capacity > 0 && buffer.len() >= self.capacity {
+                Some(std::mem::replace(
+                    &mut *buffer,
+                    Vec::with_capacity(self.capacity),
+                ))
+            } else {
+                None
+            }
         };
-        if needs_flush {
-            self.flush();
+        if let Some(drained) = drained {
+            for event in drained {
+                self.inner.handle_event(event);
+            }
         }
     }
 }
 
 impl<T: LoopObserver> Drop for BufferedReporter<T> {
     fn drop(&mut self) {
-        self.flush();
+        let drained = std::mem::take(&mut *self.buffer.lock().unwrap_or_else(|e| e.into_inner()));
+        for event in drained {
+            self.inner.handle_event(event);
+        }
     }
 }
