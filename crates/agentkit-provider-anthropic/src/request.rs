@@ -1,10 +1,13 @@
 use std::borrow::Cow;
-use std::sync::OnceLock;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock, Weak};
 
 use agentkit_core::{Item, ItemKind, Modality, Part, PartKind};
+#[cfg(test)]
+use agentkit_loop::PromptCacheRequest;
 use agentkit_loop::{
-    LoopError, PromptCacheBreakpoint, PromptCacheMode, PromptCacheRequest, PromptCacheRetention,
-    PromptCacheStrategy, TurnRequest,
+    LoopError, PromptCacheBreakpoint, PromptCacheMode, PromptCacheRetention, PromptCacheStrategy,
+    TurnRequest,
 };
 use agentkit_tools_core::ToolSpec;
 use serde::Serialize;
@@ -399,6 +402,7 @@ impl Serialize for McpServersSlice<'_> {
     }
 }
 
+#[cfg(test)]
 struct AnthropicWireRequest<'a> {
     container: Option<&'a str>,
     max_tokens: u32,
@@ -419,6 +423,7 @@ struct AnthropicWireRequest<'a> {
     top_p: Option<Value>,
 }
 
+#[cfg(test)]
 impl Serialize for AnthropicWireRequest<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
@@ -516,6 +521,7 @@ impl Serialize for AnthropicWireRequest<'_> {
     }
 }
 
+#[cfg(test)]
 fn build_wire_request<'a>(
     config: &'a AnthropicConfig,
     request: &'a TurnRequest,
@@ -616,12 +622,1106 @@ fn build_wire_request<'a>(
 
 /// Encodes the Messages API request body directly to JSON bytes without
 /// materializing an intermediate `serde_json::Value` tree.
+#[cfg(test)]
 pub(crate) fn encode_request_bytes(
     config: &AnthropicConfig,
     request: &TurnRequest,
 ) -> Result<Vec<u8>, BuildError> {
     let wire = build_wire_request(config, request)?;
     Ok(serde_json::to_vec(&wire)?)
+}
+
+const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CACHED_ITEMS: usize = 8_192;
+const ENTRY_OVERHEAD_BYTES: usize = 128;
+
+#[derive(Clone)]
+struct CachedItem {
+    weak: Weak<Item>,
+    /// Comma-joined JSON representations of the `AnthropicBlock`s emitted by
+    /// this `Item` without `cache_control`.
+    bytes: Arc<[u8]>,
+    block_count: usize,
+}
+
+impl CachedItem {
+    fn cost(&self) -> usize {
+        ENTRY_OVERHEAD_BYTES.saturating_add(self.bytes.len())
+    }
+}
+
+#[derive(Clone)]
+enum PositionSlot {
+    Cached(CachedItem),
+    Skipped(Weak<Item>),
+}
+
+impl PositionSlot {
+    fn weak(&self) -> &Weak<Item> {
+        match self {
+            Self::Cached(c) => &c.weak,
+            Self::Skipped(w) => w,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedTool {
+    weak: Weak<ToolSpec>,
+    bytes: Arc<[u8]>,
+}
+
+impl CachedTool {
+    fn cost(&self) -> usize {
+        ENTRY_OVERHEAD_BYTES.saturating_add(self.bytes.len())
+    }
+}
+
+#[derive(Clone)]
+struct CachedToolset {
+    weak: Weak<[Arc<ToolSpec>]>,
+    /// Comma-joined JSON representations of `available_tools` without outer
+    /// brackets and without `cache_control`.
+    bytes: Arc<[u8]>,
+}
+
+impl CachedToolset {
+    fn cost(&self) -> usize {
+        ENTRY_OVERHEAD_BYTES.saturating_add(self.bytes.len())
+    }
+}
+
+/// Session-scoped bounded cache of pre-encoded Anthropic UTF-8 JSON wire
+/// fragments keyed by live `Arc` identity (`Weak` + pointer equality).
+pub(crate) struct WireFragmentCache {
+    max_bytes: usize,
+    max_items: usize,
+    positions: Vec<PositionSlot>,
+    items_by_ptr: HashMap<usize, usize>,
+    items_bytes: usize,
+    tools: HashMap<usize, CachedTool>,
+    tools_bytes: usize,
+    toolset: Option<CachedToolset>,
+    #[cfg(test)]
+    index_rebuilds: usize,
+}
+
+impl Default for WireFragmentCache {
+    fn default() -> Self {
+        Self {
+            max_bytes: MAX_CACHE_BYTES,
+            max_items: MAX_CACHED_ITEMS,
+            positions: Vec::new(),
+            items_by_ptr: HashMap::new(),
+            items_bytes: 0,
+            tools: HashMap::new(),
+            tools_bytes: 0,
+            toolset: None,
+            #[cfg(test)]
+            index_rebuilds: 0,
+        }
+    }
+}
+
+impl WireFragmentCache {
+    #[cfg(test)]
+    fn with_limits(max_bytes: usize, max_items: usize) -> Self {
+        Self {
+            max_bytes,
+            max_items,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    fn cached_item_count(&self) -> usize {
+        self.items_by_ptr.len()
+    }
+
+    #[cfg(test)]
+    fn cached_position_count(&self) -> usize {
+        self.positions.len()
+    }
+}
+
+fn weak_matches<T: ?Sized>(weak: &Weak<T>, arc: &Arc<T>) -> bool {
+    std::ptr::eq(weak.as_ptr(), Arc::as_ptr(arc)) && weak.strong_count() > 0
+}
+
+struct MessageGroup {
+    is_user: bool,
+    items: Vec<(usize, usize)>,
+    total_blocks: usize,
+}
+
+enum RawBytes {
+    Shared(Arc<[u8]>),
+    Owned(Vec<u8>),
+}
+
+impl RawBytes {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Shared(b) => b,
+            Self::Owned(b) => b,
+        }
+    }
+}
+
+/// Counts emitted Anthropic content blocks and validates part roles without
+/// base64-encoding media/file attachments or serializing JSON.
+fn item_block_count(item: &Item) -> Result<usize, BuildError> {
+    match item.kind {
+        ItemKind::System | ItemKind::Developer | ItemKind::Context => {
+            let mut count = 0usize;
+            for part in &item.parts {
+                match part {
+                    Part::Text(_) | Part::Structured(_) => count += 1,
+                    Part::Reasoning(reasoning) => {
+                        if reasoning.summary.is_some() {
+                            count += 1;
+                        }
+                    }
+                    _ => {
+                        return Err(BuildError::UnsupportedPart {
+                            role: item.kind,
+                            part_kind: part_kind(part),
+                        });
+                    }
+                }
+            }
+            Ok(count)
+        }
+        ItemKind::Notification => {
+            for part in &item.parts {
+                match part {
+                    Part::Text(_) | Part::Structured(_) | Part::Reasoning(_) => {}
+                    _ => {
+                        return Err(BuildError::UnsupportedPart {
+                            role: ItemKind::Notification,
+                            part_kind: part_kind(part),
+                        });
+                    }
+                }
+            }
+            Ok(1)
+        }
+        ItemKind::User => {
+            let mut count = 0usize;
+            for part in &item.parts {
+                match part {
+                    Part::Text(_) | Part::Structured(_) | Part::Media(_) | Part::File(_) => {
+                        count += 1;
+                    }
+                    Part::Reasoning(reasoning) => {
+                        if reasoning.summary.is_some() {
+                            count += 1;
+                        }
+                    }
+                    Part::ToolCall(_) | Part::ToolResult(_) | Part::Custom(_) => {
+                        return Err(BuildError::UnsupportedPart {
+                            role: ItemKind::User,
+                            part_kind: part_kind(part),
+                        });
+                    }
+                }
+            }
+            Ok(count)
+        }
+        ItemKind::Tool => {
+            for part in &item.parts {
+                if !matches!(part, Part::ToolResult(_)) {
+                    return Err(BuildError::UnsupportedPart {
+                        role: ItemKind::Tool,
+                        part_kind: part_kind(part),
+                    });
+                }
+            }
+            Ok(item.parts.len())
+        }
+        ItemKind::Assistant => {
+            let mut count = 0usize;
+            for part in &item.parts {
+                match part {
+                    Part::Reasoning(reasoning) => {
+                        if reasoning.redacted || reasoning.summary.is_some() {
+                            count += 1;
+                        }
+                    }
+                    Part::Text(text) => {
+                        if !text.text.is_empty() {
+                            count += 1;
+                        }
+                    }
+                    Part::Structured(_) | Part::ToolCall(_) => count += 1,
+                    Part::Custom(custom) => {
+                        if custom.kind.starts_with("anthropic.") && custom.value.is_some() {
+                            count += 1;
+                        } else {
+                            return Err(BuildError::UnsupportedPart {
+                                role: ItemKind::Assistant,
+                                part_kind: PartKind::Custom,
+                            });
+                        }
+                    }
+                    Part::ToolResult(_) | Part::Media(_) | Part::File(_) => {
+                        return Err(BuildError::UnsupportedPart {
+                            role: ItemKind::Assistant,
+                            part_kind: part_kind(part),
+                        });
+                    }
+                }
+            }
+            Ok(count)
+        }
+    }
+}
+
+/// Encodes the Messages API request body to UTF-8 JSON bytes while reusing
+/// cached per-item block fragments and tool definition fragments across turns
+/// of the same session.
+///
+/// Output is byte-for-byte identical to [`encode_request_bytes`].
+pub(crate) fn encode_request_bytes_cached(
+    config: &AnthropicConfig,
+    request: &TurnRequest,
+    cache: &mut WireFragmentCache,
+) -> Result<Vec<u8>, BuildError> {
+    validate_thinking_budget(config)?;
+
+    // 1. Match unchanged transcript-aligned prefix in O(prefix_len) pointer
+    //    comparisons (preserving append-only matching across Skipped gaps).
+    let mut prefix_len = 0usize;
+    let max_prefix = cache.positions.len().min(request.transcript.len());
+    while prefix_len < max_prefix
+        && weak_matches(
+            cache.positions[prefix_len].weak(),
+            &request.transcript[prefix_len],
+        )
+    {
+        prefix_len += 1;
+    }
+    let append_only = prefix_len == cache.positions.len();
+
+    enum ItemLookup {
+        CachedSlot(usize),
+        Cold,
+    }
+
+    let mut lookups: Vec<ItemLookup> = Vec::with_capacity(request.transcript.len());
+    let mut system_items: Vec<(usize, usize)> = Vec::new();
+    let mut messages: Vec<MessageGroup> = Vec::with_capacity(request.transcript.len());
+
+    for (tx_idx, item) in request.transcript.iter().enumerate() {
+        let block_count = if tx_idx < prefix_len
+            && let PositionSlot::Cached(entry) = &cache.positions[tx_idx]
+        {
+            lookups.push(ItemLookup::CachedSlot(tx_idx));
+            entry.block_count
+        } else {
+            let key = Arc::as_ptr(item) as usize;
+            if let Some(&slot_idx) = cache.items_by_ptr.get(&key)
+                && let PositionSlot::Cached(entry) = &cache.positions[slot_idx]
+                && weak_matches(&entry.weak, item)
+            {
+                lookups.push(ItemLookup::CachedSlot(slot_idx));
+                entry.block_count
+            } else {
+                let count = item_block_count(item)?;
+                lookups.push(ItemLookup::Cold);
+                count
+            }
+        };
+
+        match item.kind {
+            ItemKind::System | ItemKind::Developer | ItemKind::Context => {
+                if block_count > 0 {
+                    system_items.push((tx_idx, block_count));
+                }
+            }
+            ItemKind::User | ItemKind::Tool | ItemKind::Notification => {
+                if let Some(last) = messages.last_mut()
+                    && last.is_user
+                {
+                    last.items.push((tx_idx, block_count));
+                    last.total_blocks += block_count;
+                } else {
+                    messages.push(MessageGroup {
+                        is_user: true,
+                        items: vec![(tx_idx, block_count)],
+                        total_blocks: block_count,
+                    });
+                }
+            }
+            ItemKind::Assistant => {
+                if block_count > 0 {
+                    messages.push(MessageGroup {
+                        is_user: false,
+                        items: vec![(tx_idx, block_count)],
+                        total_blocks: block_count,
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Resolve prompt-cache breakpoints BEFORE encoding cold payloads so
+    //    overridden items are encoded only once (never double-encoding large
+    //    attachments).
+    let mut item_targets: Vec<(usize, usize)> = Vec::new();
+    let mut mark_last_tool = false;
+    let mut cache_ttl: Option<&'static str> = None;
+    let total_tools = request.available_tools.len() + config.server_tools.len();
+
+    if let Some(cache_req) = &request.cache
+        && !matches!(cache_req.mode, PromptCacheMode::Disabled)
+    {
+        let ttl = match cache_req.retention {
+            Some(PromptCacheRetention::Extended) => Some("1h"),
+            _ => None,
+        };
+        cache_ttl = ttl;
+
+        match &cache_req.strategy {
+            PromptCacheStrategy::Automatic => {
+                if let Some(target) = messages
+                    .iter()
+                    .rev()
+                    .find_map(|msg| resolve_last_block_in_items(&msg.items))
+                    .or_else(|| resolve_last_block_in_items(&system_items))
+                {
+                    item_targets.push(target);
+                }
+            }
+            PromptCacheStrategy::Explicit { breakpoints } => {
+                if matches!(cache_req.mode, PromptCacheMode::Required)
+                    && breakpoints.len() > MAX_CACHE_BREAKPOINTS
+                {
+                    return Err(BuildError::CacheViolation(format!(
+                        "Anthropic supports at most {MAX_CACHE_BREAKPOINTS} cache breakpoints"
+                    )));
+                }
+                let mut placed = 0usize;
+                for bp in breakpoints {
+                    if placed >= MAX_CACHE_BREAKPOINTS {
+                        break;
+                    }
+                    let applied = match bp {
+                        PromptCacheBreakpoint::ToolsEnd => {
+                            if total_tools > 0 {
+                                mark_last_tool = true;
+                                true
+                            } else if matches!(cache_req.mode, PromptCacheMode::Required) {
+                                return Err(BuildError::CacheViolation(
+                                    "cannot apply ToolsEnd breakpoint: no tools configured".into(),
+                                ));
+                            } else {
+                                false
+                            }
+                        }
+                        PromptCacheBreakpoint::TranscriptItemEnd { index } => {
+                            if let Some(target) = messages
+                                .get(*index)
+                                .and_then(|msg| resolve_last_block_in_items(&msg.items))
+                                .or_else(|| resolve_last_block_in_items(&system_items))
+                            {
+                                item_targets.push(target);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        PromptCacheBreakpoint::TranscriptPartEnd {
+                            item_index,
+                            part_index,
+                        } => {
+                            if let Some(target) = messages
+                                .get(*item_index)
+                                .and_then(|msg| resolve_block_at_offset(&msg.items, *part_index))
+                            {
+                                item_targets.push(target);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    };
+                    if applied {
+                        placed += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut overridden = vec![false; request.transcript.len()];
+    for &(tx_idx, _) in &item_targets {
+        overridden[tx_idx] = true;
+    }
+
+    // 3. Encode only needed cold plain items (skipping overridden cold items so
+    //    attachments are never encoded twice), then encode the <=4 overrides.
+    let mut cold_encoded: Vec<Option<CachedItem>> = vec![None; request.transcript.len()];
+    let mut cold_by_ptr: HashMap<usize, usize> = HashMap::new();
+    for (tx_idx, item) in request.transcript.iter().enumerate() {
+        if matches!(lookups[tx_idx], ItemLookup::CachedSlot(_)) || overridden[tx_idx] {
+            continue;
+        }
+        let key = Arc::as_ptr(item) as usize;
+        if let Some(&prev_tx) = cold_by_ptr.get(&key) {
+            cold_encoded[tx_idx] = cold_encoded[prev_tx].clone();
+            continue;
+        }
+        let blocks = build_single_item_blocks(item)?;
+        let encoded = encode_blocks_fragment(&blocks)?;
+        cold_encoded[tx_idx] = Some(CachedItem {
+            weak: Arc::downgrade(item),
+            bytes: Arc::from(encoded),
+            block_count: blocks.len(),
+        });
+        cold_by_ptr.insert(key, tx_idx);
+    }
+
+    let mut item_overrides: Vec<(usize, Vec<u8>)> = Vec::with_capacity(item_targets.len());
+    if !item_targets.is_empty() {
+        item_targets.sort_unstable();
+        let mut i = 0;
+        while i < item_targets.len() {
+            let tx_idx = item_targets[i].0;
+            let mut blocks = build_single_item_blocks(&request.transcript[tx_idx])?;
+            while i < item_targets.len() && item_targets[i].0 == tx_idx {
+                let block_idx = item_targets[i].1;
+                if let Some(block) = blocks.get_mut(block_idx) {
+                    block.attach_cache_control(cache_ttl);
+                }
+                i += 1;
+            }
+            item_overrides.push((tx_idx, encode_blocks_fragment(&blocks)?));
+        }
+    }
+
+    // 4. Compute exact deduplicated item admission plan before tool budgeting.
+    let (admitted_upgrades, admitted_positions, admitted_by_ptr, admitted_items_bytes) =
+        if append_only {
+            let mut upgrades: Vec<(usize, Option<usize>, CachedItem)> = Vec::new();
+            let mut extra_slots: Vec<(Option<usize>, PositionSlot)> = Vec::new();
+            let mut bytes = cache.items_bytes;
+            let mut count = cache.positions.len();
+            let mut seen_new: HashSet<usize> = HashSet::new();
+
+            for (tx_idx, item) in request.transcript.iter().enumerate().take(prefix_len) {
+                if !matches!(cache.positions[tx_idx], PositionSlot::Skipped(_)) {
+                    continue;
+                }
+                let Some(entry) = cold_encoded[tx_idx].clone() else {
+                    continue;
+                };
+                let key = Arc::as_ptr(item) as usize;
+                let already_indexed =
+                    cache.items_by_ptr.contains_key(&key) || seen_new.contains(&key);
+                let delta = if already_indexed {
+                    0
+                } else {
+                    entry.cost().saturating_sub(ENTRY_OVERHEAD_BYTES)
+                };
+                if bytes.saturating_add(delta) <= cache.max_bytes {
+                    bytes = bytes.saturating_add(delta);
+                    let insert_key = if !already_indexed {
+                        seen_new.insert(key);
+                        Some(key)
+                    } else {
+                        None
+                    };
+                    upgrades.push((tx_idx, insert_key, entry));
+                }
+            }
+
+            for (tx_idx, item) in request.transcript.iter().enumerate().skip(prefix_len) {
+                if count >= cache.max_items {
+                    break;
+                }
+                let key = Arc::as_ptr(item) as usize;
+                let candidate = if let ItemLookup::CachedSlot(slot_idx) = lookups[tx_idx] {
+                    match &cache.positions[slot_idx] {
+                        PositionSlot::Cached(c) => Some(c.clone()),
+                        PositionSlot::Skipped(_) => None,
+                    }
+                } else {
+                    cold_encoded[tx_idx].clone()
+                };
+
+                let (insert_key, slot) = if let Some(entry) = candidate {
+                    let already_indexed =
+                        cache.items_by_ptr.contains_key(&key) || seen_new.contains(&key);
+                    let cost = if already_indexed {
+                        ENTRY_OVERHEAD_BYTES
+                    } else {
+                        entry.cost()
+                    };
+                    if bytes.saturating_add(cost) <= cache.max_bytes {
+                        bytes = bytes.saturating_add(cost);
+                        if !already_indexed {
+                            seen_new.insert(key);
+                            (Some(key), PositionSlot::Cached(entry))
+                        } else {
+                            (None, PositionSlot::Cached(entry))
+                        }
+                    } else if bytes.saturating_add(ENTRY_OVERHEAD_BYTES) <= cache.max_bytes {
+                        bytes = bytes.saturating_add(ENTRY_OVERHEAD_BYTES);
+                        (None, PositionSlot::Skipped(Arc::downgrade(item)))
+                    } else {
+                        break;
+                    }
+                } else if bytes.saturating_add(ENTRY_OVERHEAD_BYTES) <= cache.max_bytes {
+                    bytes = bytes.saturating_add(ENTRY_OVERHEAD_BYTES);
+                    (None, PositionSlot::Skipped(Arc::downgrade(item)))
+                } else {
+                    break;
+                };
+                count += 1;
+                extra_slots.push((insert_key, slot));
+            }
+            (Some(upgrades), Some(extra_slots), None, bytes)
+        } else {
+            let mut next_positions = Vec::new();
+            let mut next_by_ptr = HashMap::new();
+            let mut bytes = 0usize;
+
+            for (tx_idx, item) in request.transcript.iter().enumerate() {
+                if next_positions.len() >= cache.max_items {
+                    break;
+                }
+                let key = Arc::as_ptr(item) as usize;
+                let candidate = if let ItemLookup::CachedSlot(slot_idx) = lookups[tx_idx] {
+                    match &cache.positions[slot_idx] {
+                        PositionSlot::Cached(c) => Some(c.clone()),
+                        PositionSlot::Skipped(_) => None,
+                    }
+                } else {
+                    cold_encoded[tx_idx].clone()
+                };
+
+                if let Some(entry) = candidate {
+                    let already_indexed = next_by_ptr.contains_key(&key);
+                    let cost = if already_indexed {
+                        ENTRY_OVERHEAD_BYTES
+                    } else {
+                        entry.cost()
+                    };
+                    if bytes.saturating_add(cost) <= cache.max_bytes {
+                        let slot_idx = next_positions.len();
+                        bytes = bytes.saturating_add(cost);
+                        next_positions.push(PositionSlot::Cached(entry));
+                        if !already_indexed {
+                            next_by_ptr.insert(key, slot_idx);
+                        }
+                    } else if bytes.saturating_add(ENTRY_OVERHEAD_BYTES) <= cache.max_bytes {
+                        bytes = bytes.saturating_add(ENTRY_OVERHEAD_BYTES);
+                        next_positions.push(PositionSlot::Skipped(Arc::downgrade(item)));
+                    } else {
+                        break;
+                    }
+                } else if bytes.saturating_add(ENTRY_OVERHEAD_BYTES) <= cache.max_bytes {
+                    bytes = bytes.saturating_add(ENTRY_OVERHEAD_BYTES);
+                    next_positions.push(PositionSlot::Skipped(Arc::downgrade(item)));
+                } else {
+                    break;
+                }
+            }
+            (None, None, Some((next_positions, next_by_ptr)), bytes)
+        };
+
+    // 5. Resolve or encode tools (O(1) whole-toolset hit when unchanged and
+    //    the last function tool is not marked; preserves plain toolset across
+    //    temporary `ToolsEnd` markers).
+    let has_fn_tools = !request.available_tools.is_empty();
+    let has_server_tools = !config.server_tools.is_empty();
+    let mark_last_fn_tool = mark_last_tool && has_fn_tools && !has_server_tools;
+    let mark_last_server_tool = mark_last_tool && has_server_tools;
+    let toolset_matches_cache = has_fn_tools
+        && cache
+            .toolset
+            .as_ref()
+            .is_some_and(|ts| weak_matches(&ts.weak, &request.available_tools));
+
+    let mut toolset_hit = false;
+    let mut next_tools: HashMap<usize, CachedTool> = HashMap::new();
+    let mut next_tools_bytes = 0usize;
+    let mut next_toolset: Option<CachedToolset> = None;
+
+    let fn_tools_bytes: Option<RawBytes> = if !has_fn_tools {
+        None
+    } else if !mark_last_fn_tool && toolset_matches_cache {
+        toolset_hit = true;
+        let ts = cache.toolset.as_ref().expect("matched above");
+        Some(RawBytes::Shared(Arc::clone(&ts.bytes)))
+    } else {
+        let len = request.available_tools.len();
+        let mut encoded_tools: Vec<RawBytes> = Vec::with_capacity(len);
+        let mut total_len = 0usize;
+
+        for (idx, spec) in request.available_tools.iter().enumerate() {
+            let key = Arc::as_ptr(spec) as usize;
+            let cached_plain = cache
+                .tools
+                .get(&key)
+                .filter(|t| weak_matches(&t.weak, spec))
+                .cloned()
+                .or_else(|| {
+                    next_tools
+                        .get(&key)
+                        .filter(|t| weak_matches(&t.weak, spec))
+                        .cloned()
+                });
+
+            if mark_last_fn_tool && idx + 1 == len {
+                let mut tool = build_tool_spec(spec)?;
+                tool.attach_cache_control(cache_ttl);
+                let bytes = serde_json::to_vec(&tool)?;
+                total_len = total_len.saturating_add(bytes.len() + 1);
+                encoded_tools.push(RawBytes::Owned(bytes));
+                if let Some(plain) = cached_plain
+                    && !next_tools.contains_key(&key)
+                    && admitted_items_bytes
+                        .saturating_add(next_tools_bytes)
+                        .saturating_add(plain.cost())
+                        <= cache.max_bytes
+                {
+                    next_tools_bytes = next_tools_bytes.saturating_add(plain.cost());
+                    next_tools.insert(key, plain);
+                }
+                continue;
+            }
+
+            let entry = if let Some(hit) = cached_plain {
+                hit
+            } else {
+                let tool = build_tool_spec(spec)?;
+                let bytes = serde_json::to_vec(&tool)?;
+                CachedTool {
+                    weak: Arc::downgrade(spec),
+                    bytes: Arc::from(bytes),
+                }
+            };
+            if !next_tools.contains_key(&key)
+                && admitted_items_bytes
+                    .saturating_add(next_tools_bytes)
+                    .saturating_add(entry.cost())
+                    <= cache.max_bytes
+            {
+                next_tools_bytes = next_tools_bytes.saturating_add(entry.cost());
+                next_tools.insert(key, entry.clone());
+            }
+            total_len = total_len.saturating_add(entry.bytes.len() + 1);
+            encoded_tools.push(RawBytes::Shared(entry.bytes));
+        }
+
+        let mut joined = Vec::with_capacity(total_len);
+        for (i, tool) in encoded_tools.iter().enumerate() {
+            if i > 0 {
+                joined.push(b',');
+            }
+            joined.extend_from_slice(tool.as_slice());
+        }
+
+        if !mark_last_fn_tool {
+            let ts_cost = ENTRY_OVERHEAD_BYTES.saturating_add(joined.len());
+            if admitted_items_bytes
+                .saturating_add(next_tools_bytes)
+                .saturating_add(ts_cost)
+                <= cache.max_bytes
+            {
+                let shared: Arc<[u8]> = Arc::from(joined);
+                next_toolset = Some(CachedToolset {
+                    weak: Arc::downgrade(&request.available_tools),
+                    bytes: Arc::clone(&shared),
+                });
+                Some(RawBytes::Shared(shared))
+            } else {
+                Some(RawBytes::Owned(joined))
+            }
+        } else {
+            if toolset_matches_cache
+                && let Some(existing) = cache.toolset.as_ref()
+                && admitted_items_bytes
+                    .saturating_add(next_tools_bytes)
+                    .saturating_add(existing.cost())
+                    <= cache.max_bytes
+            {
+                next_toolset = Some(existing.clone());
+            }
+            Some(RawBytes::Owned(joined))
+        }
+    };
+
+    let mut server_tools: Vec<AnthropicTool<'_>> = Vec::with_capacity(config.server_tools.len());
+    for (idx, server_tool) in config.server_tools.iter().enumerate() {
+        let mut tool = AnthropicTool::Server(server_tool.to_tool_json());
+        if mark_last_server_tool && idx + 1 == config.server_tools.len() {
+            tool.attach_cache_control(cache_ttl);
+        }
+        server_tools.push(tool);
+    }
+
+    // 6. Prepare optional scalar/config fields.
+    let output_config = match (&config.output_format, config.output_effort) {
+        (Some(format), effort) => Some(OutputConfigWire {
+            format: Some(format.to_json()),
+            effort: effort.map(|e| e.as_str()),
+        }),
+        (None, Some(effort)) => Some(OutputConfigWire {
+            format: None,
+            effort: Some(effort.as_str()),
+        }),
+        (None, None) => None,
+    };
+    let tool_choice = config
+        .tool_choice
+        .as_ref()
+        .map(|c| c.to_json(config.disable_parallel_tool_use));
+    let temperature = config.temperature.map(|t| json_number(t as f64));
+    let top_p = config.top_p.map(|p| json_number(p as f64));
+    let thinking = config.thinking.as_ref().map(|t| t.to_json());
+    let service_tier = config.service_tier.map(|t| t.as_str());
+    let metadata = config
+        .metadata_user_id
+        .as_deref()
+        .map(|user_id| RequestMetadata { user_id });
+    let container = config.container.as_deref();
+    let mcp_servers =
+        (!config.mcp_servers.is_empty()).then_some(McpServersSlice(&config.mcp_servers));
+    let stop_sequences = config.stop_sequences.as_deref();
+
+    // 7. Assemble the JSON object directly into a pre-sized Vec<u8> preserving
+    //    exact key ordering for both preserve_order and sorted BTreeMap modes.
+    let lookup_item_bytes = |tx_idx: usize| -> &[u8] {
+        if let Some((_, ov)) = item_overrides.iter().find(|(idx, _)| *idx == tx_idx) {
+            return ov.as_slice();
+        }
+        match &lookups[tx_idx] {
+            ItemLookup::CachedSlot(slot_idx) => match &cache.positions[*slot_idx] {
+                PositionSlot::Cached(entry) => &entry.bytes,
+                PositionSlot::Skipped(_) => unreachable!(),
+            },
+            ItemLookup::Cold => cold_encoded[tx_idx]
+                .as_ref()
+                .map_or(&[][..], |entry| &entry.bytes),
+        }
+    };
+
+    let item_bytes_est: usize = (0..request.transcript.len())
+        .map(|tx_idx| lookup_item_bytes(tx_idx).len() + 2)
+        .sum();
+    let tools_est = fn_tools_bytes.as_ref().map_or(0, |b| b.as_slice().len());
+    let mut out = Vec::with_capacity(
+        item_bytes_est
+            .saturating_add(tools_est)
+            .saturating_add(messages.len().saturating_mul(32))
+            .saturating_add(512)
+            .min(MAX_CACHE_BYTES),
+    );
+    let preserve = map_preserves_insertion_order();
+    let has_system = !system_items.is_empty();
+    let has_tools = fn_tools_bytes.is_some() || !server_tools.is_empty();
+
+    let write_system = |out: &mut Vec<u8>, first: &mut bool| {
+        write_json_key(out, first, "system");
+        out.push(b'[');
+        let mut first_block = true;
+        for &(tx_idx, _) in &system_items {
+            let slice = lookup_item_bytes(tx_idx);
+            if !slice.is_empty() {
+                if !first_block {
+                    out.push(b',');
+                }
+                first_block = false;
+                out.extend_from_slice(slice);
+            }
+        }
+        out.push(b']');
+    };
+
+    let write_messages = |out: &mut Vec<u8>, first: &mut bool| {
+        write_json_key(out, first, "messages");
+        out.push(b'[');
+        for (msg_idx, msg) in messages.iter().enumerate() {
+            if msg_idx > 0 {
+                out.push(b',');
+            }
+            let role = if msg.is_user {
+                b"\"user\"".as_slice()
+            } else {
+                b"\"assistant\"".as_slice()
+            };
+            if preserve {
+                out.extend_from_slice(b"{\"role\":");
+                out.extend_from_slice(role);
+                out.extend_from_slice(b",\"content\":[");
+                write_message_blocks(out, &msg.items, &lookup_item_bytes);
+                out.extend_from_slice(b"]}");
+            } else {
+                out.extend_from_slice(b"{\"content\":[");
+                write_message_blocks(out, &msg.items, &lookup_item_bytes);
+                out.extend_from_slice(b"],\"role\":");
+                out.extend_from_slice(role);
+                out.push(b'}');
+            }
+        }
+        out.push(b']');
+    };
+
+    let write_tools = |out: &mut Vec<u8>, first: &mut bool| -> Result<(), BuildError> {
+        write_json_key(out, first, "tools");
+        out.push(b'[');
+        let mut first_tool = true;
+        if let Some(fn_raw) = &fn_tools_bytes {
+            let slice = fn_raw.as_slice();
+            if !slice.is_empty() {
+                out.extend_from_slice(slice);
+                first_tool = false;
+            }
+        }
+        for tool in &server_tools {
+            if !first_tool {
+                out.push(b',');
+            }
+            first_tool = false;
+            serde_json::to_writer(&mut *out, tool)?;
+        }
+        out.push(b']');
+        Ok(())
+    };
+
+    out.push(b'{');
+    let mut first = true;
+    if preserve {
+        write_json_entry(&mut out, &mut first, "model", config.model.as_str())?;
+        write_json_entry(&mut out, &mut first, "max_tokens", &config.max_tokens)?;
+        if has_system {
+            write_system(&mut out, &mut first);
+        }
+        write_messages(&mut out, &mut first);
+        if has_tools {
+            write_tools(&mut out, &mut first)?;
+        }
+        if let Some(tc) = &tool_choice {
+            write_json_entry(&mut out, &mut first, "tool_choice", tc)?;
+        }
+        if let Some(t) = &temperature {
+            write_json_entry(&mut out, &mut first, "temperature", t)?;
+        }
+        if let Some(p) = &top_p {
+            write_json_entry(&mut out, &mut first, "top_p", p)?;
+        }
+        if let Some(k) = config.top_k {
+            write_json_entry(&mut out, &mut first, "top_k", &k)?;
+        }
+        if let Some(stops) = stop_sequences {
+            write_json_entry(&mut out, &mut first, "stop_sequences", stops)?;
+        }
+        if let Some(th) = &thinking {
+            write_json_entry(&mut out, &mut first, "thinking", th)?;
+        }
+        if let Some(st) = service_tier {
+            write_json_entry(&mut out, &mut first, "service_tier", st)?;
+        }
+        if let Some(md) = &metadata {
+            write_json_entry(&mut out, &mut first, "metadata", md)?;
+        }
+        if let Some(c) = container {
+            write_json_entry(&mut out, &mut first, "container", c)?;
+        }
+        if let Some(oc) = &output_config {
+            write_json_entry(&mut out, &mut first, "output_config", oc)?;
+        }
+        if let Some(mcp) = &mcp_servers {
+            write_json_entry(&mut out, &mut first, "mcp_servers", mcp)?;
+        }
+        write_json_entry(&mut out, &mut first, "stream", &config.streaming)?;
+    } else {
+        if let Some(c) = container {
+            write_json_entry(&mut out, &mut first, "container", c)?;
+        }
+        write_json_entry(&mut out, &mut first, "max_tokens", &config.max_tokens)?;
+        if let Some(mcp) = &mcp_servers {
+            write_json_entry(&mut out, &mut first, "mcp_servers", mcp)?;
+        }
+        write_messages(&mut out, &mut first);
+        if let Some(md) = &metadata {
+            write_json_entry(&mut out, &mut first, "metadata", md)?;
+        }
+        write_json_entry(&mut out, &mut first, "model", config.model.as_str())?;
+        if let Some(oc) = &output_config {
+            write_json_entry(&mut out, &mut first, "output_config", oc)?;
+        }
+        if let Some(st) = service_tier {
+            write_json_entry(&mut out, &mut first, "service_tier", st)?;
+        }
+        if let Some(stops) = stop_sequences {
+            write_json_entry(&mut out, &mut first, "stop_sequences", stops)?;
+        }
+        write_json_entry(&mut out, &mut first, "stream", &config.streaming)?;
+        if has_system {
+            write_system(&mut out, &mut first);
+        }
+        if let Some(t) = &temperature {
+            write_json_entry(&mut out, &mut first, "temperature", t)?;
+        }
+        if let Some(th) = &thinking {
+            write_json_entry(&mut out, &mut first, "thinking", th)?;
+        }
+        if let Some(tc) = &tool_choice {
+            write_json_entry(&mut out, &mut first, "tool_choice", tc)?;
+        }
+        if has_tools {
+            write_tools(&mut out, &mut first)?;
+        }
+        if let Some(k) = config.top_k {
+            write_json_entry(&mut out, &mut first, "top_k", &k)?;
+        }
+        if let Some(p) = &top_p {
+            write_json_entry(&mut out, &mut first, "top_p", p)?;
+        }
+    }
+    out.push(b'}');
+
+    // Commit generational cache state only after encoding succeeds.
+    if let Some(upgrades) = admitted_upgrades {
+        for (slot_idx, insert_key, entry) in upgrades {
+            cache.positions[slot_idx] = PositionSlot::Cached(entry);
+            if let Some(key) = insert_key {
+                cache.items_by_ptr.insert(key, slot_idx);
+            }
+        }
+    }
+    if let Some(extra_slots) = admitted_positions {
+        for (insert_key, slot) in extra_slots {
+            let slot_idx = cache.positions.len();
+            cache.positions.push(slot);
+            if let Some(key) = insert_key {
+                cache.items_by_ptr.insert(key, slot_idx);
+            }
+        }
+        cache.items_bytes = admitted_items_bytes;
+    } else if let Some((next_positions, next_by_ptr)) = admitted_by_ptr {
+        cache.positions = next_positions;
+        cache.items_by_ptr = next_by_ptr;
+        cache.items_bytes = admitted_items_bytes;
+        #[cfg(test)]
+        {
+            cache.index_rebuilds += 1;
+        }
+    }
+
+    if !has_fn_tools {
+        cache.tools.clear();
+        cache.tools_bytes = 0;
+        cache.toolset = None;
+    } else if !toolset_hit {
+        cache.tools = next_tools;
+        cache.tools_bytes = next_tools_bytes;
+        cache.toolset = next_toolset;
+    } else {
+        let toolset_cost = cache.toolset.as_ref().map_or(0, CachedToolset::cost);
+        if cache
+            .items_bytes
+            .saturating_add(cache.tools_bytes)
+            .saturating_add(toolset_cost)
+            > cache.max_bytes
+        {
+            cache.tools.clear();
+            cache.tools_bytes = 0;
+            if cache.items_bytes.saturating_add(toolset_cost) > cache.max_bytes {
+                cache.toolset = None;
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+fn write_json_key(out: &mut Vec<u8>, first: &mut bool, key: &str) {
+    if !*first {
+        out.push(b',');
+    }
+    *first = false;
+    out.push(b'"');
+    out.extend_from_slice(key.as_bytes());
+    out.extend_from_slice(b"\":");
+}
+
+fn write_json_entry<V: Serialize + ?Sized>(
+    out: &mut Vec<u8>,
+    first: &mut bool,
+    key: &str,
+    value: &V,
+) -> Result<(), BuildError> {
+    write_json_key(out, first, key);
+    serde_json::to_writer(out, value)?;
+    Ok(())
+}
+
+fn write_message_blocks<'a>(
+    out: &mut Vec<u8>,
+    items: &[(usize, usize)],
+    lookup_item_bytes: &impl Fn(usize) -> &'a [u8],
+) {
+    let mut first_block = true;
+    for &(tx_idx, _) in items {
+        let slice = lookup_item_bytes(tx_idx);
+        if !slice.is_empty() {
+            if !first_block {
+                out.push(b',');
+            }
+            first_block = false;
+            out.extend_from_slice(slice);
+        }
+    }
+}
+
+fn build_single_item_blocks(item: &Item) -> Result<Vec<AnthropicBlock<'_>>, BuildError> {
+    match item.kind {
+        ItemKind::System | ItemKind::Developer | ItemKind::Context => {
+            let mut blocks = Vec::new();
+            extend_system_blocks(&mut blocks, item)?;
+            Ok(blocks)
+        }
+        ItemKind::User => build_user_content(&item.parts),
+        ItemKind::Assistant => build_assistant_content(&item.parts),
+        ItemKind::Tool => build_tool_result_blocks(&item.parts),
+        ItemKind::Notification => Ok(vec![build_notification_block(&item.parts)?]),
+    }
+}
+
+fn encode_blocks_fragment(blocks: &[AnthropicBlock<'_>]) -> Result<Vec<u8>, BuildError> {
+    if blocks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut buf = Vec::new();
+    for (i, block) in blocks.iter().enumerate() {
+        if i > 0 {
+            buf.push(b',');
+        }
+        serde_json::to_writer(&mut buf, block)?;
+    }
+    Ok(buf)
+}
+
+fn resolve_last_block_in_items(items: &[(usize, usize)]) -> Option<(usize, usize)> {
+    items
+        .iter()
+        .rev()
+        .find_map(|&(tx_idx, count)| (count > 0).then(|| (tx_idx, count - 1)))
+}
+
+fn resolve_block_at_offset(items: &[(usize, usize)], mut offset: usize) -> Option<(usize, usize)> {
+    for &(tx_idx, count) in items {
+        if offset < count {
+            return Some((tx_idx, offset));
+        }
+        offset -= count;
+    }
+    None
 }
 
 /// Builds the Messages API request body as a `Value` (used by unit tests).
@@ -922,11 +2022,13 @@ fn validate_tool_name(name: &str) -> Result<(), BuildError> {
 
 // --- Role alternation helpers ---
 
+#[cfg(test)]
 enum Message<'a> {
     User { content: Vec<AnthropicBlock<'a>> },
     Assistant { content: Vec<AnthropicBlock<'a>> },
 }
 
+#[cfg(test)]
 impl Serialize for Message<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
@@ -949,6 +2051,7 @@ impl Serialize for Message<'_> {
 /// Append user content to the last message if it's already a user message,
 /// otherwise start a new user message. Keeps tool_results and fresh user text
 /// in the same message so role alternation holds.
+#[cfg(test)]
 fn append_user_message<'a>(messages: &mut Vec<Message<'a>>, mut content: Vec<AnthropicBlock<'a>>) {
     if let Some(Message::User { content: prev }) = messages.last_mut() {
         prev.append(&mut content);
@@ -959,6 +2062,7 @@ fn append_user_message<'a>(messages: &mut Vec<Message<'a>>, mut content: Vec<Ant
 
 // --- Prompt cache mapping ---
 
+#[cfg(test)]
 fn apply_prompt_cache(
     system_blocks: &mut [AnthropicBlock<'_>],
     messages: &mut [Message<'_>],
@@ -1004,6 +2108,7 @@ fn apply_prompt_cache(
     Ok(())
 }
 
+#[cfg(test)]
 fn place_on_last_block(
     messages: &mut [Message<'_>],
     system_blocks: &mut [AnthropicBlock<'_>],
@@ -1025,6 +2130,7 @@ fn place_on_last_block(
     false
 }
 
+#[cfg(test)]
 fn try_place_breakpoint(
     bp: &PromptCacheBreakpoint,
     system_blocks: &mut [AnthropicBlock<'_>],
@@ -1465,5 +2571,166 @@ mod tests {
                 .unwrap()
                 .contains(&legacy_tool_use.to_string())
         );
+    }
+
+    #[test]
+    fn cached_encoding_matches_uncached_across_growing_sessions_breakpoints_and_compaction() {
+        let tool_a = Arc::new(ToolSpec::new(
+            ToolName::new("read_file"),
+            "Read a file",
+            json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        ));
+        let tool_b = Arc::new(ToolSpec::new(
+            ToolName::new("search"),
+            "Search code",
+            json!({"type": "object", "properties": {"q": {"type": "string"}}}),
+        ));
+        let tools_one: Arc<[Arc<ToolSpec>]> = Arc::from([Arc::clone(&tool_a)]);
+        let tools_two: Arc<[Arc<ToolSpec>]> = Arc::from([Arc::clone(&tool_a), Arc::clone(&tool_b)]);
+
+        let config = cfg();
+        let mut cache = WireFragmentCache::default();
+
+        let shared_user = Arc::new(Item::text(ItemKind::User, "Repeated prompt"));
+        let mut tx: Vec<Arc<Item>> = vec![
+            Arc::new(Item::text(ItemKind::System, "System instructions.")),
+            Arc::clone(&shared_user),
+        ];
+
+        // Turn 1: automatic cache + 1 tool
+        let req1 = TurnRequest {
+            session_id: SessionId::new("s"),
+            turn_id: TurnId::new("t1"),
+            transcript: tx.clone(),
+            available_tools: Arc::clone(&tools_one),
+            cache: Some(PromptCacheRequest::automatic()),
+            metadata: MetadataMap::new(),
+        };
+        assert_eq!(
+            encode_request_bytes_cached(&config, &req1, &mut cache).unwrap(),
+            encode_request_bytes(&config, &req1).unwrap()
+        );
+        // Item 1 was overridden by Automatic caching on cold turn 1, so only
+        // item 0 staged plain bytes while both transcript positions are tracked.
+        assert_eq!(cache.cached_item_count(), 1);
+        assert_eq!(cache.cached_position_count(), 2);
+
+        // Turn 2: append assistant tool call, tool result, notification, and
+        // duplicate Arc<Item> user prompt (coalesced into one user message)
+        // with explicit breakpoints including ToolsEnd and TranscriptPartEnd.
+        tx.push(Arc::new(Item::new(
+            ItemKind::Assistant,
+            vec![
+                Part::Text(TextPart::new("Reading file.")),
+                Part::ToolCall(ToolCallPart::new(
+                    "call-1",
+                    "read_file",
+                    json!({"path": "src/lib.rs"}),
+                )),
+            ],
+        )));
+        tx.push(Arc::new(Item::new(
+            ItemKind::Tool,
+            vec![Part::ToolResult(ToolResultPart::success(
+                "call-1",
+                ToolOutput::text("pub fn ok() {}"),
+            ))],
+        )));
+        tx.push(Arc::new(Item::text(ItemKind::Notification, "updated")));
+        tx.push(Arc::clone(&shared_user));
+
+        let req2 = TurnRequest {
+            session_id: SessionId::new("s"),
+            turn_id: TurnId::new("t2"),
+            transcript: tx.clone(),
+            available_tools: Arc::clone(&tools_two),
+            cache: Some(
+                PromptCacheRequest::explicit(vec![
+                    PromptCacheBreakpoint::ToolsEnd,
+                    PromptCacheBreakpoint::TranscriptItemEnd { index: 1 },
+                    PromptCacheBreakpoint::TranscriptPartEnd {
+                        item_index: 2,
+                        part_index: 2,
+                    },
+                ])
+                .with_retention(PromptCacheRetention::Extended),
+            ),
+            metadata: MetadataMap::new(),
+        };
+        assert_eq!(
+            encode_request_bytes_cached(&config, &req2, &mut cache).unwrap(),
+            encode_request_bytes(&config, &req2).unwrap()
+        );
+        // Appended cleanly with zero index rebuilds; slot 1 upgraded in-place.
+        assert_eq!(cache.cached_position_count(), 6);
+        assert_eq!(cache.index_rebuilds, 0);
+
+        // Turn 3: mutate via Arc::make_mut and compact transcript -> old items pruned
+        Arc::make_mut(&mut tx[0]).parts = vec![Part::Text(TextPart::new("Updated system"))];
+        tx.truncate(3);
+        let req3 = TurnRequest {
+            session_id: SessionId::new("s"),
+            turn_id: TurnId::new("t3"),
+            transcript: tx,
+            available_tools: Arc::clone(&tools_two),
+            cache: Some(PromptCacheRequest::automatic()),
+            metadata: MetadataMap::new(),
+        };
+        assert_eq!(
+            encode_request_bytes_cached(&config, &req3, &mut cache).unwrap(),
+            encode_request_bytes(&config, &req3).unwrap()
+        );
+        assert_eq!(cache.cached_position_count(), 3);
+    }
+
+    #[test]
+    fn cached_encoder_preserves_plain_toolset_across_tools_end_and_bounds_budget() {
+        let tools: Arc<[Arc<ToolSpec>]> = Arc::from([Arc::new(ToolSpec::new(
+            ToolName::new("lookup"),
+            "Lookup",
+            json!({"type": "object"}),
+        ))]);
+        let config = cfg();
+
+        // Temporary ToolsEnd marker preserves an existing valid plain toolset.
+        let mut cache = WireFragmentCache::default();
+        let plain_req = TurnRequest {
+            session_id: SessionId::new("s"),
+            turn_id: TurnId::new("t1"),
+            transcript: vec![Arc::new(Item::text(ItemKind::User, "hello"))],
+            available_tools: Arc::clone(&tools),
+            cache: None,
+            metadata: MetadataMap::new(),
+        };
+        let marked_req = TurnRequest {
+            session_id: SessionId::new("s"),
+            turn_id: TurnId::new("t2"),
+            transcript: plain_req.transcript.clone(),
+            available_tools: Arc::clone(&tools),
+            cache: Some(PromptCacheRequest::explicit(vec![
+                PromptCacheBreakpoint::ToolsEnd,
+            ])),
+            metadata: MetadataMap::new(),
+        };
+        encode_request_bytes_cached(&config, &plain_req, &mut cache).unwrap();
+        assert!(cache.toolset.is_some());
+        encode_request_bytes_cached(&config, &marked_req, &mut cache).unwrap();
+        assert!(cache.toolset.is_some());
+
+        // Tool admission budgets against actually retained items (not rejected oversized ones).
+        let req_budget = TurnRequest {
+            session_id: SessionId::new("s"),
+            turn_id: TurnId::new("t3"),
+            transcript: vec![
+                Arc::new(Item::text(ItemKind::User, "a".repeat(1200))),
+                Arc::new(Item::text(ItemKind::User, "b".repeat(800))),
+            ],
+            available_tools: Arc::clone(&tools),
+            cache: None,
+            metadata: MetadataMap::new(),
+        };
+        let mut budget_cache = WireFragmentCache::with_limits(2100, 32);
+        encode_request_bytes_cached(&config, &req_budget, &mut budget_cache).unwrap();
+        assert!(budget_cache.toolset.is_some());
     }
 }

@@ -130,6 +130,7 @@ pub struct GeminiSession {
     retry_observer: Option<Arc<dyn RetryObserver>>,
     retry_after: Option<Duration>,
     can_supersede: bool,
+    wire_cache: request::WireFragmentCache,
 }
 
 /// A turn in progress against the Gemini API.
@@ -663,6 +664,7 @@ impl ModelAdapter for GeminiAdapter {
             retry_observer: None,
             retry_after: None,
             can_supersede: config.consumer_capabilities.response_attempt_supersession,
+            wire_cache: request::WireFragmentCache::default(),
         })
     }
 
@@ -699,10 +701,11 @@ impl ModelSession for GeminiSession {
         }
 
         let request_future = async {
-            let body = match request::encode_request_bytes(
+            let body = match request::encode_request_bytes_cached(
                 &config,
                 &turn_request,
                 config.limits.max_request_bytes,
+                &mut self.wire_cache,
             ) {
                 Ok(bytes) => Bytes::from(bytes),
                 Err(request::EncodeBytesError::TooLarge) => {

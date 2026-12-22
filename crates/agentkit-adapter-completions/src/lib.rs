@@ -346,6 +346,7 @@ pub struct CompletionsSession<P: CompletionsProvider> {
     authentication: Option<Authentication>,
     resilience: Option<ResilienceConfig>,
     recovery: StreamRecovery,
+    wire_cache: request::WireFragmentCache,
 }
 
 /// A turn from a chat completion response.
@@ -950,6 +951,7 @@ impl<P: CompletionsProvider + 'static> ModelAdapter for CompletionsAdapter<P> {
             } else {
                 StreamRecovery::BeforeOutput
             },
+            wire_cache: request::WireFragmentCache::default(),
         })
     }
 
@@ -974,9 +976,13 @@ impl<P: CompletionsProvider + 'static> ModelSession for CompletionsSession<P> {
             .and_then(ResilienceConfig::logical_deadline);
 
         let request_future = async {
-            let body = request::build_request_bytes(provider.as_ref(), &turn_request)
-                .map(Bytes::from)
-                .map_err(|e| LoopError::Provider(e.to_string()))?;
+            let body = request::build_request_bytes_cached(
+                provider.as_ref(),
+                &turn_request,
+                &mut self.wire_cache,
+            )
+            .map(Bytes::from)
+            .map_err(|e| LoopError::Provider(e.to_string()))?;
             let replay_request = ReplayRequest {
                 client: self.client.clone(),
                 provider: provider.clone(),

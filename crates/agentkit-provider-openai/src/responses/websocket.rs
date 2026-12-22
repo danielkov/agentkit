@@ -435,16 +435,14 @@ impl Connection {
                     // status/annotations and readable reasoning summaries are not
                     // request continuation fields in this adapter.
                     let item = state.output.get(&index)?;
-                    let replay_items = ZeroizingValue(Value::Array(
-                        encode_item(
-                            &context.config,
-                            &context.session_id,
-                            context.auth.binding(),
-                            item,
-                        )
-                        .ok()?,
-                    ));
-                    let replay_slice = replay_items.0.as_array()?;
+                    let replay_items = encode_item(
+                        &context.config,
+                        &context.session_id,
+                        context.auth.binding(),
+                        item,
+                    )
+                    .ok()?;
+                    let replay_slice = &replay_items.0;
                     if replay_slice.is_empty() {
                         return None;
                     }
