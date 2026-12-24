@@ -28,3 +28,8 @@ The adapter normalizes streaming chat-completion chunks into `ModelTurnEvent`s:
 text and reasoning arrive as `Delta::AppendText`, tool-call arguments are
 accumulated until they parse as JSON, and whole image outputs delivered via
 `delta.images[]` are committed as media parts.
+
+The adapter retains up to 16 MiB of decoded UTF-8 refusal metadata per streamed
+response, summed across all fragments and choices. Exceeding this limit fails the
+turn with a protocol error instead of truncating metadata or emitting `Finished`,
+even if another choice already emitted text. Heartbeats do not count toward it.
