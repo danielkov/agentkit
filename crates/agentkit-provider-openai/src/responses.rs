@@ -684,6 +684,13 @@ impl ModelTurn for OpenAIResponsesTurn {
 }
 
 impl OpenAIResponsesTurn {
+    /// Carry the private stream retry allowance across a caller-managed replay.
+    /// Call on the replacement before polling its first event, only when replaying
+    /// the same logical request. Unrelated turns start with a fresh allowance.
+    pub fn inherit_unclassified_retries(&mut self, previous: &Self) {
+        self.unclassified_retries = self.unclassified_retries.max(previous.unclassified_retries);
+    }
+
     async fn open(
         context: ResponsesRequestContext,
         supersession_enabled: bool,
@@ -965,18 +972,18 @@ impl OpenAIResponsesTurn {
                 // existing retry budget, observer and cancellation-safe reopen path.
                 if missing_previous {
                     failure.retryable = true;
-                } else if self.context.config.unbounded()
-                    && let Some(provider) = failure.error.provider_failure()
+                } else if let Some(provider) = failure.error.provider_failure()
                     && provider.reason == ProviderFailureReason::ResponseFailed
                 {
                     unclassified = self.context.config.profile
                         == OpenAIResponsesProfile::ChatGptPrivate
                         && failure.retryable
                         && provider.upstream == ProviderClassification::default();
-                    failure.retryable = unclassified
-                        || (transient_upstream(provider.upstream)
+                    if self.context.config.unbounded() && !unclassified {
+                        failure.retryable = transient_upstream(provider.upstream)
                             && (failure.retryable
-                                || self.context.config.profile == OpenAIResponsesProfile::Public));
+                                || self.context.config.profile == OpenAIResponsesProfile::Public);
+                    }
                 }
                 // Retry transient failures on a fresh socket with the authoritative
                 // full request, even when the error cannot be correlated. Correlation
@@ -4724,7 +4731,7 @@ fn consume_json_into(
             let mut classification = stream_classification(&value, &kind);
             classification.http_status = Some(status.as_u16());
             *failure.error = provider_error(ProviderFailureReason::ResponseFailed, classification);
-            failure.retryable = classification.code != UpstreamErrorKind::ContextLengthExceeded
+            failure.retryable = !terminal_stream_rejection(classification)
                 && retryable_response_status(status, state.profile);
         }
         if let Some(headers) = value.get("headers").and_then(Value::as_object) {
@@ -6153,10 +6160,17 @@ fn protocol_failure(message: &str) -> AttemptFailure {
     nonretryable(LoopError::Provider(message.into()))
 }
 
+// A wrapped transient status must not override a policy or context rejection.
+fn terminal_stream_rejection(classification: ProviderClassification) -> bool {
+    classification.code == UpstreamErrorKind::ContextLengthExceeded
+        || [classification.code, classification.error_type]
+            .contains(&UpstreamErrorKind::ContentPolicyViolation)
+}
+
 fn stream_failure_retryable(profile: OpenAIResponsesProfile, value: &Value, kind: &str) -> bool {
     // A confirmed context rejection cannot succeed by resending the same input,
     // including private code-only envelopes with no HTTP status or error type.
-    if stream_classification(value, kind).code == UpstreamErrorKind::ContextLengthExceeded {
+    if terminal_stream_rejection(stream_classification(value, kind)) {
         return false;
     }
     let error = if kind == "response.failed" {
