@@ -684,6 +684,13 @@ impl ModelTurn for OpenAIResponsesTurn {
 }
 
 impl OpenAIResponsesTurn {
+    /// Carry the private stream retry allowance across a caller-managed replay.
+    /// Call on the replacement before polling its first event, only when replaying
+    /// the same logical request. Unrelated turns start with a fresh allowance.
+    pub fn inherit_unclassified_retries(&mut self, previous: &Self) {
+        self.unclassified_retries = self.unclassified_retries.max(previous.unclassified_retries);
+    }
+
     async fn open(
         context: ResponsesRequestContext,
         supersession_enabled: bool,
@@ -965,18 +972,18 @@ impl OpenAIResponsesTurn {
                 // existing retry budget, observer and cancellation-safe reopen path.
                 if missing_previous {
                     failure.retryable = true;
-                } else if self.context.config.unbounded()
-                    && let Some(provider) = failure.error.provider_failure()
+                } else if let Some(provider) = failure.error.provider_failure()
                     && provider.reason == ProviderFailureReason::ResponseFailed
                 {
                     unclassified = self.context.config.profile
                         == OpenAIResponsesProfile::ChatGptPrivate
                         && failure.retryable
                         && provider.upstream == ProviderClassification::default();
-                    failure.retryable = unclassified
-                        || (transient_upstream(provider.upstream)
+                    if self.context.config.unbounded() && !unclassified {
+                        failure.retryable = transient_upstream(provider.upstream)
                             && (failure.retryable
-                                || self.context.config.profile == OpenAIResponsesProfile::Public));
+                                || self.context.config.profile == OpenAIResponsesProfile::Public);
+                    }
                 }
                 // Retry transient failures on a fresh socket with the authoritative
                 // full request, even when the error cannot be correlated. Correlation
@@ -6211,6 +6218,8 @@ fn stream_failure_retryable(profile: OpenAIResponsesProfile, value: &Value, kind
             "image_file_too_small",
             "image_file_not_image",
             "content_policy",
+            "bio_policy",
+            "misalignment_policy_violation",
             "deactivated",
             "insufficient",
             "invalid",

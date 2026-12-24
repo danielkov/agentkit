@@ -1017,31 +1017,63 @@ async fn unbounded_sse_recovers_empty_partial_and_accepted_disconnects() {
 }
 
 #[tokio::test]
-async fn unbounded_private_stream_limits_unclassified_retries_across_transient_failures() {
-    let unknown = "data: {\"type\":\"error\",\"error\":{\"code\":\"unknown_error\"}}\n\n";
-    let mut responses = vec![wire(StatusCode::OK, unknown); 6];
-    responses.insert(3, wire(StatusCode::OK, OVERLOADED));
+async fn private_stream_limits_unclassified_retries_across_transient_failures() {
+    for retry_budget in [Duration::MAX, Duration::from_secs(300)] {
+        let unknown = "data: {\"type\":\"error\",\"error\":{\"code\":\"unknown_error\"}}\n\n";
+        let mut responses = vec![wire(StatusCode::OK, unknown); 6];
+        responses.insert(3, wire(StatusCode::OK, OVERLOADED));
+        let (mut session, _, client) = observed(
+            OpenAIResponsesConfig::chatgpt_private("gpt-test", "secret").with_resilience(
+                ResilienceConfig {
+                    retry_budget,
+                    initial_backoff: Duration::ZERO,
+                    max_backoff: Duration::ZERO,
+                    ..ResilienceConfig::unbounded()
+                },
+            ),
+            responses,
+        )
+        .await;
+        let mut turn = session.begin_turn(request(), None).await.unwrap();
+        let error = finish(&mut turn).await.unwrap_err();
+        let failure = error.provider_failure().unwrap();
+        assert_eq!(failure.reason, ProviderFailureReason::RetryExhausted);
+        assert_eq!(
+            failure.last_attempt_reason,
+            Some(ProviderFailureReason::ResponseFailed)
+        );
+        assert_eq!(failure.accounting.attempts, 7);
+        assert_eq!(client.requests.lock().unwrap().len(), 7);
+    }
+}
+
+#[tokio::test]
+async fn replacement_inherits_only_the_replayed_requests_allowance() {
+    let unknown = wire(StatusCode::OK, "data: {\"type\":\"error\"}\n\n");
+    let mut responses = vec![unknown.clone(); 5];
+    responses.push(wire(StatusCode::OK, "data: invalid-json\n\n"));
+    responses.extend([unknown.clone(), unknown, wire(StatusCode::OK, SUCCESS)]);
     let (mut session, _, client) = observed(
-        OpenAIResponsesConfig::chatgpt_private("gpt-test", "secret").with_resilience(
-            ResilienceConfig {
-                initial_backoff: Duration::ZERO,
-                max_backoff: Duration::ZERO,
-                ..ResilienceConfig::unbounded()
-            },
-        ),
+        OpenAIResponsesConfig::chatgpt_private("gpt-test", "secret").with_resilience(policy(10)),
         responses,
     )
     .await;
-    let mut turn = session.begin_turn(request(), None).await.unwrap();
-    let error = finish(&mut turn).await.unwrap_err();
-    let failure = error.provider_failure().unwrap();
-    assert_eq!(failure.reason, ProviderFailureReason::RetryExhausted);
+    let mut first = session.begin_turn(request(), None).await.unwrap();
+    let error = finish(&mut first).await.unwrap_err();
     assert_eq!(
-        failure.last_attempt_reason,
-        Some(ProviderFailureReason::ResponseFailed)
+        error.provider_failure().unwrap().reason,
+        ProviderFailureReason::Protocol
     );
-    assert_eq!(failure.accounting.attempts, 7);
+    let mut replay = session.begin_turn(request(), None).await.unwrap();
+    replay.inherit_unclassified_retries(&first);
+    let error = finish(&mut replay).await.unwrap_err();
+    assert_eq!(
+        error.provider_failure().unwrap().reason,
+        ProviderFailureReason::RetryExhausted
+    );
     assert_eq!(client.requests.lock().unwrap().len(), 7);
+    let mut fresh = session.begin_turn(request(), None).await.unwrap();
+    finish(&mut fresh).await.unwrap();
 }
 
 #[tokio::test]
@@ -1106,6 +1138,14 @@ data: {"type":"response.failed","sequence_number":2,"response":{"error":{"code":
 data: {"type":"response.failed","sequence_number":2,"response":{"error":{"code":"data_residency_mismatch"}}}
 
 "#,
+        ),
+        (
+            StatusCode::OK,
+            "data: {\"type\":\"error\",\"error\":{\"code\":\"bio_policy\"}}\n\n",
+        ),
+        (
+            StatusCode::OK,
+            "data: {\"type\":\"error\",\"error\":{\"code\":\"misalignment_policy_violation\"}}\n\n",
         ),
         (StatusCode::NOT_FOUND, ""),
         (
