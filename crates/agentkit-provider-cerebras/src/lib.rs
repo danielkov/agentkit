@@ -42,7 +42,7 @@ mod stream;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use agentkit_core::TurnCancellation;
 use agentkit_http::{
@@ -191,7 +191,6 @@ struct StreamingState {
     integrity: TruncatedStreamDetector,
     replay: Option<StreamReplay>,
     reopening: Option<ReplayFuture>,
-    progress_started: Option<Instant>,
 }
 
 #[cfg(any(feature = "batch", test))]
@@ -321,7 +320,9 @@ impl RequestExecutor {
         let attempt = loop {
             match run_bounded(
                 self.authentication.authenticate(previous),
-                self.attempt_timeout(),
+                self.resilience
+                    .as_ref()
+                    .map(|config| config.attempt_timeout.unwrap_or(Duration::from_secs(30))),
                 self.deadline.as_ref(),
                 "authentication",
             )
@@ -402,7 +403,11 @@ impl RequestExecutor {
         &self,
         request: agentkit_http::HttpRequest,
     ) -> Result<HttpResponse, HttpError> {
-        let timeout = self.attempt_timeout();
+        // Until headers arrive there is no response body for StreamIdleTimer to watch.
+        let timeout = self
+            .resilience
+            .as_ref()
+            .and_then(|config| config.attempt_timeout.or(config.stream_idle_timeout));
         run_bounded(
             self.client.execute(request),
             timeout,
@@ -907,7 +912,6 @@ impl ModelSession for CerebrasSession {
                             has_retry_policy: config.resilience.is_some(),
                             idle_timeout,
                             idle_timer: StreamIdleTimer::new(),
-                            progress_started: None,
                             reopening: None,
                             deadline: inference_request.executor.deadline.clone(),
                             integrity,
@@ -1019,7 +1023,6 @@ impl ModelTurn for CerebrasTurn {
                         break;
                     }
                     if let Some(ev) = state.pending.pop_front() {
-                        state.progress_started = None;
                         state.visible_output = true;
                         out.push_back(ev);
                     }
@@ -1070,7 +1073,6 @@ async fn next_streaming_event(
         integrity,
         replay,
         reopening,
-        progress_started,
     } = state;
     loop {
         // Keep the reservation and pending send across dropped next_event polls.
@@ -1087,7 +1089,6 @@ async fn next_streaming_event(
             };
             *reopening = None;
             let replayed = replayed?;
-            *progress_started = None;
             *body = replayed.0;
             *integrity = replayed.1;
             *decoder = SseDecoder::new();
@@ -1099,7 +1100,6 @@ async fn next_streaming_event(
             }
         }
         if let Some(event) = pending.pop_front() {
-            *progress_started = None;
             *visible_output = true;
             return Ok(Some(event));
         }
@@ -1107,18 +1107,14 @@ async fn next_streaming_event(
             return Ok(None);
         }
 
-        // SSE comments and partial frames do not restart the model progress timer.
-        let remaining = idle_timeout.map(|timeout| {
-            timeout.saturating_sub(progress_started.get_or_insert_with(Instant::now).elapsed())
-        });
-        let chunk = if let (Some(timeout), Some(Duration::ZERO)) = (*idle_timeout, remaining) {
-            Err(HttpError::Timeout {
-                operation: "Cerebras stream progress",
-                timeout,
-            })
-        } else {
-            next_stream_chunk(body, idle_timer, remaining, deadline.as_ref(), cancellation).await?
-        };
+        let chunk = next_stream_chunk(
+            body,
+            idle_timer,
+            *idle_timeout,
+            deadline.as_ref(),
+            cancellation,
+        )
+        .await?;
         let failure = match chunk {
             Ok(Some(bytes)) => {
                 integrity.observe(&bytes);
@@ -1742,17 +1738,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn keepalives_do_not_reset_progress_timeout() {
+    async fn keepalives_reset_stream_idle_timeout() {
         let mut turn = streaming_turn_from(vec![]);
         let TurnInner::Streaming(state) = &mut turn.inner else {
             unreachable!()
         };
-        state.body =
-            Box::pin(stream::repeat_with(|| Ok(Bytes::from_static(b": ping\n\n"))).take(100_000));
-        state.idle_timeout = Some(Duration::from_millis(2));
         state.has_retry_policy = true;
-        let error = turn.next_event(None).await.unwrap_err();
-        assert!(error.to_string().contains("timed out"), "{error}");
+        state.idle_timeout = Some(Duration::from_millis(100));
+        let pings = stream::iter(0..12).then(|_| async {
+            resilience_sleep(Duration::from_millis(10)).await;
+            Ok(Bytes::from_static(b": ping\n\n"))
+        });
+        state.body = Box::pin(pings.chain(stream::once(async {
+            Ok(Bytes::from_static(b"data: [DONE]\n\n"))
+        })));
+        assert!(matches!(
+            turn.next_event(None).await.unwrap(),
+            Some(ModelTurnEvent::Finished(_))
+        ));
     }
 
     #[tokio::test]
@@ -1852,7 +1855,6 @@ mod tests {
                 idle_timeout: None,
                 idle_timer: StreamIdleTimer::new(),
                 reopening: None,
-                progress_started: None,
                 deadline: None,
                 integrity: TruncatedStreamDetector::from_headers(&agentkit_http::HeaderMap::new()),
                 replay: None,
@@ -1905,7 +1907,6 @@ mod tests {
                 idle_timeout: None,
                 idle_timer: StreamIdleTimer::new(),
                 reopening: None,
-                progress_started: None,
                 deadline: None,
                 integrity: TruncatedStreamDetector::from_headers(&agentkit_http::HeaderMap::new()),
                 replay: Some(replay),
@@ -1948,7 +1949,6 @@ mod tests {
                 idle_timeout: None,
                 idle_timer: StreamIdleTimer::new(),
                 reopening: None,
-                progress_started: None,
                 deadline: None,
                 integrity: TruncatedStreamDetector::default(),
                 replay: Some(replay),

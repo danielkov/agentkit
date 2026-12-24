@@ -40,7 +40,7 @@ mod usage;
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use agentkit_core::TurnCancellation;
 use agentkit_http::{
@@ -171,7 +171,6 @@ struct StreamingState {
     has_retry_policy: bool,
     idle_timeout: Option<Duration>,
     idle_timer: StreamIdleTimer,
-    waiting_since: Option<Instant>,
     deadline: Option<LogicalDeadline>,
     integrity: TruncatedStreamDetector,
     replay: Option<StreamReplay>,
@@ -226,7 +225,9 @@ impl ReplayRequest {
         let attempt = loop {
             match run_bounded(
                 authentication.authenticate(previous),
-                self.attempt_timeout(),
+                self.resilience
+                    .as_ref()
+                    .map(|config| config.attempt_timeout.unwrap_or(Duration::from_secs(30))),
                 self.deadline.as_ref(),
                 operation,
             )
@@ -308,7 +309,11 @@ impl ReplayRequest {
         &self,
         request: agentkit_http::HttpRequest,
     ) -> Result<HttpResponse, HttpError> {
-        let timeout = self.attempt_timeout();
+        // Until headers arrive there is no response body for StreamIdleTimer to watch.
+        let timeout = self
+            .resilience
+            .as_ref()
+            .and_then(|config| config.attempt_timeout.or(config.stream_idle_timeout));
         run_bounded(
             self.client.execute(request),
             timeout,
@@ -597,7 +602,6 @@ impl ModelSession for AnthropicSession {
                             has_retry_policy: self.resilience.is_some(),
                             idle_timeout,
                             idle_timer: StreamIdleTimer::new(),
-                            waiting_since: None,
                             deadline: deadline.clone(),
                             integrity,
                             replay,
@@ -679,7 +683,6 @@ impl ModelTurn for AnthropicTurn {
                 if state.replacement.is_none()
                     && let Some(event) = state.pending.pop_front()
                 {
-                    state.waiting_since = None;
                     state.visible_output = true;
                     return Ok(Some(event));
                 }
@@ -722,7 +725,6 @@ impl ModelTurn for AnthropicTurn {
                         break;
                     }
                     if let Some(ev) = state.pending.pop_front() {
-                        state.waiting_since = None;
                         state.visible_output = true;
                         out.push_back(ev);
                     }
@@ -747,7 +749,6 @@ async fn next_streaming_event(
         has_retry_policy,
         idle_timeout,
         idle_timer,
-        waiting_since,
         deadline,
         integrity,
         replay,
@@ -763,13 +764,11 @@ async fn next_streaming_event(
             *translator = EventTranslator::new();
             pending.clear();
             *eof = false;
-            *waiting_since = None;
             if std::mem::take(visible_output) {
                 return Ok(Some(ModelTurnEvent::ResponseAttemptSuperseded));
             }
         }
         if let Some(event) = pending.pop_front() {
-            *waiting_since = None;
             *visible_output = true;
             return Ok(Some(event));
         }
@@ -777,20 +776,9 @@ async fn next_streaming_event(
             return Ok(None);
         }
 
-        // Measure time to model output, even if keepalive chunks are always ready.
-        let elapsed = waiting_since.get_or_insert_with(Instant::now).elapsed();
-        let chunk = match *idle_timeout {
-            Some(limit) if elapsed >= limit => Err(HttpError::Timeout {
-                operation: "Anthropic stream progress",
-                timeout: limit,
-            }),
-            limit => {
-                let remaining = limit.map(|limit| limit.saturating_sub(elapsed));
-                idle_timer
-                    .next_chunk(body, remaining, deadline.as_ref())
-                    .await
-            }
-        };
+        let chunk = idle_timer
+            .next_chunk(body, *idle_timeout, deadline.as_ref())
+            .await;
         let failure = match chunk {
             Ok(Some(bytes)) => {
                 integrity.observe(&bytes);
@@ -799,17 +787,6 @@ async fn next_streaming_event(
                 })?;
                 for sse in records {
                     translator.handle_into(&sse, pending)?;
-                    // Tool input and signatures accumulate without emitting public events.
-                    if matches!(
-                        sse.name.as_str(),
-                        "message_start"
-                            | "message_delta"
-                            | "content_block_start"
-                            | "content_block_delta"
-                            | "content_block_stop"
-                    ) {
-                        *waiting_since = None;
-                    }
                 }
                 None
             }
@@ -1099,25 +1076,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn keepalives_do_not_extend_stream_progress_timeout() {
+    async fn keepalives_reset_stream_idle_timeout() {
+        use futures_util::StreamExt;
         let mut turn = streaming_turn_from(vec![]);
         let TurnInner::Streaming(state) = &mut turn.inner else {
             unreachable!()
         };
         state.has_retry_policy = true;
-        state.idle_timeout = Some(Duration::from_millis(3));
-        state.body = Box::pin(stream::iter(
-            (0..100_000).map(|_| Ok(Bytes::from_static(b": keepalive\n\n"))),
+        state.idle_timeout = Some(Duration::from_millis(100));
+        let pings = stream::iter(0..12).then(|_| async {
+            resilience_sleep(Duration::from_millis(10)).await;
+            Ok(Bytes::from_static(b"event: ping\ndata: {}\n\n"))
+        });
+        state.body = Box::pin(pings.chain(stream::once(async {
+            Ok(Bytes::from_static(b"event: message_stop\ndata: {}\n\n"))
+        })));
+        assert!(matches!(
+            turn.next_event(None).await.unwrap(),
+            Some(ModelTurnEvent::Finished(_))
         ));
-        state.replay = Some(Box::new(|| {
-            Box::pin(async { Err(LoopError::Provider("replaced".into())) })
-        }));
-        let error = turn.next_event(None).await.unwrap_err();
-        assert!(error.to_string().contains("replaced"));
-        let TurnInner::Streaming(state) = &turn.inner else {
-            unreachable!()
-        };
-        assert!(!state.eof);
     }
 
     #[tokio::test]
@@ -1667,7 +1644,6 @@ mod tests {
                 has_retry_policy: false,
                 idle_timeout: None,
                 idle_timer: StreamIdleTimer::new(),
-                waiting_since: None,
                 deadline: None,
                 integrity: TruncatedStreamDetector::from_headers(&agentkit_http::HeaderMap::new()),
                 replacement: None,
@@ -1725,7 +1701,6 @@ mod tests {
                 has_retry_policy: true,
                 idle_timeout: None,
                 idle_timer: StreamIdleTimer::new(),
-                waiting_since: None,
                 deadline: None,
                 integrity: TruncatedStreamDetector::from_headers(&agentkit_http::HeaderMap::new()),
                 replacement: None,
@@ -1768,7 +1743,6 @@ mod tests {
                 has_retry_policy: true,
                 idle_timeout: None,
                 idle_timer: StreamIdleTimer::new(),
-                waiting_since: None,
                 deadline: None,
                 integrity: TruncatedStreamDetector::default(),
                 replacement: None,

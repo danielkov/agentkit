@@ -836,25 +836,21 @@ fn authentication_and_refresh_timeouts_share_retry_budget() {
 }
 
 #[test]
-fn comments_do_not_reset_the_progress_timeout() {
+fn comments_keep_stream_alive() {
+    use futures_util::StreamExt;
     block_on(async {
-        let started = Instant::now();
-        let comments = stream::repeat_with(move || {
-            assert!(started.elapsed() < Duration::from_secs(2), "keepalive loop");
+        let comments = stream::iter(0..10).then(|_| async {
+            resilience_sleep(Duration::from_millis(5)).await;
             Ok(Bytes::from_static(b": ping\n\n"))
         });
-        let mut turn = fault_turn(vec![
-            Ok(Box::pin(comments)),
-            Err(HttpError::Other("replacement".into())),
-        ])
-        .await;
-        assert!(
-            turn.next_event(None)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("replacement")
-        );
+        let body = comments.chain(stream::once(async {
+            Ok(Bytes::from_static(b"data: [DONE]\n\n"))
+        }));
+        let mut turn = fault_turn(vec![Ok(Box::pin(body))]).await;
+        assert!(matches!(
+            turn.next_event(None).await.unwrap(),
+            Some(ModelTurnEvent::Finished(_))
+        ));
     });
 }
 

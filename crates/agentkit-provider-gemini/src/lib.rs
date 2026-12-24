@@ -38,7 +38,7 @@ mod usage;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use agentkit_core::TurnCancellation;
 use agentkit_http::{
@@ -160,7 +160,6 @@ struct StreamingState {
     integrity: TruncatedStreamDetector,
     replay: Option<ReplayRequest>,
     pending_replay: Option<PendingReplay>,
-    waiting_since: Option<Instant>,
     attempt_bytes: usize,
     wire_bytes: Arc<AtomicUsize>,
     limits: GeminiLimits,
@@ -209,7 +208,9 @@ impl ReplayRequest {
         loop {
             let result = run_bounded(
                 self.authentication.authenticate(previous),
-                self.attempt_timeout(),
+                self.resilience
+                    .as_ref()
+                    .map(|config| config.attempt_timeout.unwrap_or(Duration::from_secs(30))),
                 self.deadline.as_ref(),
                 "authentication",
             )
@@ -308,7 +309,11 @@ impl ReplayRequest {
         if let Ok(mut tracker) = self.tracker.lock() {
             tracker.accounting.attempts += 1;
         }
-        let timeout = self.attempt_timeout();
+        // Until headers arrive there is no response body for StreamIdleTimer to watch.
+        let timeout = self
+            .resilience
+            .as_ref()
+            .and_then(|config| config.attempt_timeout.or(config.stream_idle_timeout));
         run_bounded(
             self.client.execute(request),
             timeout,
@@ -762,7 +767,6 @@ impl ModelSession for GeminiSession {
                             integrity,
                             replay: self.resilience.as_ref().map(|_| replay_request),
                             pending_replay: None,
-                            waiting_since: None,
                             attempt_bytes: 0,
                             wire_bytes: wire_bytes.clone(),
                             limits: config.limits,
@@ -929,7 +933,6 @@ impl ModelTurn for GeminiTurn {
                         break;
                     }
                     if let Some(ev) = state.pending.pop_front() {
-                        state.waiting_since = None;
                         state.visible_output = true;
                         out.push_back(ev);
                     }
@@ -981,7 +984,6 @@ async fn next_streaming_event(
             };
             state.pending_replay = None;
             let replayed = result?;
-            state.waiting_since = None;
             state.body = replayed.0;
             state.integrity = replayed.1;
             state.decoder = SseDecoder::new();
@@ -995,7 +997,6 @@ async fn next_streaming_event(
             }
         }
         if let Some(event) = state.pending.pop_front() {
-            state.waiting_since = None;
             state.visible_output = true;
             return Ok(Some(event));
         }
@@ -1003,31 +1004,14 @@ async fn next_streaming_event(
             return Ok(None);
         }
 
-        // Keepalives and incomplete frames do not constitute model progress.
-        let remaining = state.idle_timeout.map(|timeout| {
-            timeout.saturating_sub(
-                state
-                    .waiting_since
-                    .get_or_insert_with(Instant::now)
-                    .elapsed(),
-            )
-        });
-        let chunk = if let (Some(Duration::ZERO), Some(timeout)) = (remaining, state.idle_timeout) {
-            Err(HttpError::Timeout {
-                operation: "response stream idle",
-                timeout,
-            })
-        } else {
-            next_stream_chunk(
-                &mut state.body,
-                &mut state.idle_timer,
-                remaining,
-                state.deadline.as_ref(),
-                cancellation,
-            )
-            .await?
-        };
-
+        let chunk = next_stream_chunk(
+            &mut state.body,
+            &mut state.idle_timer,
+            state.idle_timeout,
+            state.deadline.as_ref(),
+            cancellation,
+        )
+        .await?;
         let failure = match chunk {
             Ok(Some(bytes)) => {
                 state.attempt_bytes = state.attempt_bytes.saturating_add(bytes.len());
@@ -1658,29 +1642,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn comments_do_not_reset_progress_timeout() {
+    async fn comments_keep_stream_alive() {
         use futures_util::StreamExt;
         let comments = stream::iter(0..10).then(|_| async {
             resilience_sleep(Duration::from_millis(5)).await;
             Ok(Bytes::from_static(b": ping\n\n"))
         });
         let body = comments.chain(stream::once(async { Ok(Bytes::from_static(COMPLETE)) }));
-        let client = Arc::new(SequenceClient::new(vec![
-            Ok(HttpResponse::new(
-                StatusCode::OK,
-                HeaderMap::new(),
-                "https://example.test".into(),
-                Box::pin(body),
-            )),
-            ok_response(COMPLETE),
-        ]));
+        let client = Arc::new(SequenceClient::new(vec![Ok(HttpResponse::new(
+            StatusCode::OK,
+            HeaderMap::new(),
+            "https://example.test".into(),
+            Box::pin(body),
+        ))]));
         let mut session = resilient_session(client.clone(), true).await;
         let mut turn = session
             .begin_turn(sample_turn_request(), None)
             .await
             .unwrap();
         assert!(turn.next_event(None).await.unwrap().is_some());
-        assert_eq!(client.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(client.calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

@@ -19,7 +19,9 @@ use crate::{BodyStream, HttpError};
 pub struct ResilienceConfig {
     pub max_retries: usize,
     pub retry_budget: Duration,
+    /// Optional hard cap on an attempt, including an active response stream.
     pub attempt_timeout: Option<Duration>,
+    /// Maximum silence between reads, independent of model output progress.
     pub stream_idle_timeout: Option<Duration>,
     pub initial_backoff: Duration,
     pub max_backoff: Duration,
@@ -30,8 +32,8 @@ impl Default for ResilienceConfig {
         Self {
             max_retries: usize::MAX,
             retry_budget: Duration::from_secs(60),
-            attempt_timeout: Some(Duration::from_secs(30)),
-            stream_idle_timeout: Some(Duration::from_secs(30)),
+            attempt_timeout: None,
+            stream_idle_timeout: Some(Duration::from_secs(300)),
             initial_backoff: Duration::from_millis(200),
             max_backoff: Duration::from_secs(10),
         }
@@ -39,8 +41,8 @@ impl Default for ResilienceConfig {
 }
 
 impl ResilienceConfig {
-    /// Retry transient failures until cancellation, retaining per-attempt and idle
-    /// timeouts. Set a finite max_retries independently to limit send count.
+    /// Retry transient failures until cancellation. Only stream inactivity limits
+    /// established streams by default. Set max_retries to limit send count.
     pub fn unbounded() -> Self {
         Self {
             retry_budget: Duration::MAX,
@@ -801,6 +803,14 @@ mod tests {
         assert_eq!(delay, Duration::MAX);
         assert!(futures_util::FutureExt::now_or_never(sleep(delay)).is_none());
         assert!(ResilienceConfig::default().logical_deadline().is_some());
+    }
+
+    #[test]
+    fn unbounded_inference_limits_silence_not_stream_lifetime() {
+        let policy = ResilienceConfig::unbounded();
+        assert!(policy.logical_deadline().is_none());
+        assert_eq!(policy.attempt_timeout, None);
+        assert_eq!(policy.stream_idle_timeout, Some(Duration::from_secs(300)));
     }
 
     #[tokio::test(flavor = "current_thread")]

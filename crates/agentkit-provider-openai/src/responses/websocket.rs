@@ -485,57 +485,50 @@ impl Connection {
         self.completed_ids.is_empty()
     }
 
-    pub(super) async fn recv(&mut self) -> Result<Option<agentkit_http::Bytes>, HttpError> {
-        // Bound control traffic as well as data, including peers that only ping.
-        for _ in 0..128 {
-            match self.stream.next().await {
-                Some(Ok(Message::Text(text))) => {
-                    if !self.completed_ids.is_empty()
-                        && check_stale_frame(&text, &self.completed_ids)?
-                    {
-                        return Err(HttpError::Other(
-                            "stale Responses WebSocket response".into(),
-                        ));
-                    }
-                    return Ok(Some(agentkit_http::Bytes::from(text)));
-                }
-                Some(Ok(Message::Ping(_))) => self
-                    .stream
-                    .flush()
-                    .await
-                    .map_err(|_| HttpError::Body("WebSocket pong failed".into()))?,
-                Some(Ok(Message::Pong(_))) => {}
-                Some(Ok(Message::Close(Some(frame))))
-                    if !matches!(
-                        frame.code,
-                        CloseCode::Normal
-                            | CloseCode::Away
-                            | CloseCode::Error
-                            | CloseCode::Restart
-                            | CloseCode::Again
-                    ) =>
+    pub(super) async fn recv(&mut self) -> Result<Option<LiveChunk>, HttpError> {
+        // Return one frame per read. Include the two-byte control header in the
+        // aggregate wire budget so even empty heartbeats consume space.
+        match self.stream.next().await {
+            Some(Ok(Message::Text(text))) => {
+                if !self.completed_ids.is_empty() && check_stale_frame(&text, &self.completed_ids)?
                 {
-                    return Err(HttpError::Other("WebSocket request rejected".into()));
-                }
-                Some(Ok(Message::Close(_))) | None => return Ok(None),
-                Some(Err(
-                    WsError::Io(_)
-                    | WsError::ConnectionClosed
-                    | WsError::AlreadyClosed
-                    | WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake),
-                )) => {
-                    return Err(HttpError::Body("WebSocket disconnected".into()));
-                }
-                _ => {
                     return Err(HttpError::Other(
-                        "invalid or failed Responses WebSocket message".into(),
+                        "stale Responses WebSocket response".into(),
                     ));
                 }
+                Ok(Some(LiveChunk::Data(agentkit_http::Bytes::from(text))))
             }
+            Some(Ok(Message::Ping(payload))) => {
+                self.stream
+                    .flush()
+                    .await
+                    .map_err(|_| HttpError::Body("WebSocket pong failed".into()))?;
+                Ok(Some(LiveChunk::Heartbeat(payload.len() + 2)))
+            }
+            Some(Ok(Message::Pong(payload))) => Ok(Some(LiveChunk::Heartbeat(payload.len() + 2))),
+            Some(Ok(Message::Close(Some(frame))))
+                if !matches!(
+                    frame.code,
+                    CloseCode::Normal
+                        | CloseCode::Away
+                        | CloseCode::Error
+                        | CloseCode::Restart
+                        | CloseCode::Again
+                ) =>
+            {
+                Err(HttpError::Other("WebSocket request rejected".into()))
+            }
+            Some(Ok(Message::Close(_))) | None => Ok(None),
+            Some(Err(
+                WsError::Io(_)
+                | WsError::ConnectionClosed
+                | WsError::AlreadyClosed
+                | WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake),
+            )) => Err(HttpError::Body("WebSocket disconnected".into())),
+            _ => Err(HttpError::Other(
+                "invalid or failed Responses WebSocket message".into(),
+            )),
         }
-        Err(HttpError::Other(
-            "excessive WebSocket control frames".into(),
-        ))
     }
 }
 

@@ -49,7 +49,7 @@ non-secret credential identity or generation with
 `AuthenticationAttempt::with_binding`. If a reactive refresh changes that
 binding, the adapter fails rather than sending the already encoded, binding-bound
 body. Resilience is stored as `Option<ResilienceConfig>` and defaults to
-`None`. Calling `.with_resilience(...)` opts into retries and timeouts; leaving
+`None`. Calling `.with_resilience(...)` configures retries and timeouts; leaving
 it as `None` preserves the existing single-attempt behavior for transient
 transport/status/stream failures (the one permitted 401 refresh remains part
 of authentication).
@@ -65,7 +65,7 @@ failed attempt's events and before replacement output; the loop forwards it as
 call, usage update, and reconstruction state from that preceding attempt.
 
 `ResilienceConfig::unbounded()` removes the logical Responses deadline while
-retaining cancellation, per-attempt and idle timeouts, and any configured retry
+retaining cancellation, idle timeouts, and any configured attempt timeout or retry
 count limit. It retries disconnects (including EOF before `response.created`)
 and recognized transient failures. Unknown statusless errors, permanent quota
 rejections, and HTTP 404 stop the request under this policy.
@@ -150,19 +150,18 @@ WebSocket retries are intentionally more conservative than HTTP retries:
 
 Request, per-attempt, aggregate wire, field, and item bounds remain in force.
 Frame/message sizes are bounded before JSON decoding; binary messages are
-rejected and consecutive control frames are bounded. Upgrade and send operations
-have a 30-second ceiling; configured attempt, idle, logical retry-budget, and
-cancellation bounds also apply. As with HTTP, configure `with_resilience` to set
-stream idle and whole-turn deadlines.
+rejected and heartbeats count toward the aggregate wire limit. WebSocket upgrade
+and send operations have a 30-second ceiling; configured attempt, idle, logical
+retry-budget and cancellation bounds also apply. As with HTTP, configure
+`with_resilience` to set stream idle and whole-turn deadlines.
 
-Both transports also bound each attempt by response progress
-(`with_progress_timeouts`, default 120s to the first progress event and 300s
-between progress events). Only `response.*` events other than `response.queued`,
-`response.in_progress` and `response.metadata` count as progress. Keepalives,
-`codex.*` rate-limit/metadata events, SSE comments and ping/pong keep the idle
-timer alive but cannot keep a stalled response open. A stall is a retryable
-failure. The 300s gap matches the Codex CLI's stream idle timeout, leaving room
-for reasoning that runs silently between events.
+Neither transport requires model output on a schedule. Authentication and stream
+setup default to a 120-second timeout. Once open, the idle timer (300 seconds by
+default) resets on incoming data, including SSE comments, keepalives and WebSocket ping
+or pong frames. To additionally bound the time to the first progress event or
+between events, opt into `with_progress_timeouts`. Only `response.*` events other
+than `response.queued`, `response.in_progress` and `response.metadata` count as
+progress for those optional bounds.
 
 The optional [live continuation suite](../../docs/live-responses-websocket.md)
 verifies incremental wire requests and server acceptance using environment credentials.

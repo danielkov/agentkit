@@ -31,7 +31,7 @@ mod resilience_tests;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use agentkit_core::{MetadataMap, TurnCancellation, Usage};
 use agentkit_http::{
@@ -383,7 +383,6 @@ struct StreamingState {
     integrity: TruncatedStreamDetector,
     replay: Option<StreamReplay>,
     replacement: Option<Replacement>,
-    progress_started: Option<Instant>,
     postprocess: PostprocessResponse,
 }
 
@@ -418,7 +417,6 @@ impl CompletionsTurn {
                 integrity,
                 replay,
                 replacement: None,
-                progress_started: None,
                 postprocess,
             })),
         }
@@ -610,7 +608,9 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
         loop {
             match run_bounded(
                 authentication.authenticate(previous),
-                self.attempt_timeout(),
+                self.resilience
+                    .as_ref()
+                    .map(|config| config.attempt_timeout.unwrap_or(Duration::from_secs(30))),
                 self.deadline.as_ref(),
                 operation,
             )
@@ -690,7 +690,11 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
         &self,
         request: agentkit_http::HttpRequest,
     ) -> Result<HttpResponse, HttpError> {
-        let timeout = self.attempt_timeout();
+        // Until headers arrive there is no response body for StreamIdleTimer to watch.
+        let timeout = self
+            .resilience
+            .as_ref()
+            .and_then(|config| config.attempt_timeout.or(config.stream_idle_timeout));
         run_bounded(
             self.client.execute(request),
             timeout,
@@ -1091,7 +1095,6 @@ impl ModelTurn for CompletionsTurn {
                 if state.replacement.is_none()
                     && let Some(event) = state.pending.pop_front()
                 {
-                    state.progress_started = None;
                     state.visible_output = true;
                     return Ok(Some(event));
                 }
@@ -1124,7 +1127,6 @@ impl ModelTurn for CompletionsTurn {
                         break;
                     }
                     if let Some(ev) = state.pending.pop_front() {
-                        state.progress_started = None;
                         state.visible_output = true;
                         out.push_back(ev);
                     }
@@ -1168,7 +1170,6 @@ async fn next_streaming_event(
         integrity,
         replay,
         replacement,
-        progress_started,
         postprocess,
     } = state;
     loop {
@@ -1181,14 +1182,12 @@ async fn next_streaming_event(
             (*body, *integrity) = result?;
             *decoder = SseDecoder::new();
             *translator = EventTranslator::new();
-            *progress_started = None;
             *eof = false;
             if std::mem::take(visible_output) {
                 return Ok(Some(ModelTurnEvent::ResponseAttemptSuperseded));
             }
         }
         if let Some(event) = pending.pop_front() {
-            *progress_started = None;
             *visible_output = true;
             return Ok(Some(event));
         }
@@ -1196,22 +1195,9 @@ async fn next_streaming_event(
             return Ok(None);
         }
 
-        // SSE comments and empty deltas do not count as model progress. Check
-        // elapsed time explicitly even when the body is continuously ready.
-        let remaining = idle_timeout.map(|timeout| {
-            timeout.saturating_sub(progress_started.get_or_insert_with(Instant::now).elapsed())
-        });
-        let chunk = if remaining == Some(Duration::ZERO) {
-            Err(HttpError::Timeout {
-                operation: "completions stream progress",
-                timeout: idle_timeout.unwrap(),
-            })
-        } else {
-            idle_timer
-                .next_chunk(body, remaining, deadline.as_ref())
-                .await
-        };
-
+        let chunk = idle_timer
+            .next_chunk(body, *idle_timeout, deadline.as_ref())
+            .await;
         let failure = match chunk {
             Ok(Some(bytes)) => {
                 integrity.observe(&bytes);

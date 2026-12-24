@@ -49,8 +49,7 @@ const GENERATED_IMAGE_METADATA: &str = "openai.responses.generated_image.v1";
 const X_CODEX_TURN_STATE: &str = "x-codex-turn-state";
 const X_CODEX_ROUTING_HINT: &str = "x-codex-routing-hint";
 const MAX_CACHE_KEY_BYTES: usize = 256;
-const DEFAULT_FIRST_PROGRESS_TIMEOUT: Duration = Duration::from_secs(120);
-const DEFAULT_PROGRESS_GAP_TIMEOUT: Duration = Duration::from_secs(300);
+const DEFAULT_SETUP_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Selects the public Responses API or ChatGPT's private Codex-shaped profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,8 +207,8 @@ impl OpenAIResponsesConfig {
             originator: None,
             transport: OpenAIResponsesTransport::Http,
             websocket_no_proxy: false,
-            first_progress_timeout: Some(DEFAULT_FIRST_PROGRESS_TIMEOUT),
-            progress_gap_timeout: Some(DEFAULT_PROGRESS_GAP_TIMEOUT),
+            first_progress_timeout: None,
+            progress_gap_timeout: None,
         }
     }
 
@@ -237,8 +236,8 @@ impl OpenAIResponsesConfig {
             originator: None,
             transport: OpenAIResponsesTransport::Http,
             websocket_no_proxy: false,
-            first_progress_timeout: Some(DEFAULT_FIRST_PROGRESS_TIMEOUT),
-            progress_gap_timeout: Some(DEFAULT_PROGRESS_GAP_TIMEOUT),
+            first_progress_timeout: None,
+            progress_gap_timeout: None,
         }
     }
 
@@ -260,6 +259,13 @@ impl OpenAIResponsesConfig {
         self
     }
 
+    fn setup_timeout(&self) -> Duration {
+        self.resilience
+            .as_ref()
+            .and_then(|config| config.attempt_timeout)
+            .unwrap_or(DEFAULT_SETUP_TIMEOUT)
+    }
+
     /// Bounds an attempt by response progress rather than by raw traffic.
     ///
     /// `first` limits the wait from opening an attempt to its first progress event
@@ -270,9 +276,8 @@ impl OpenAIResponsesConfig {
     /// advancing, so they do not reset these timers. A stalled attempt is a
     /// retryable failure. `None` disables a bound.
     ///
-    /// Defaults are 120s and 300s. Reasoning can run silently between progress
-    /// events, so the gap matches the Codex CLI's 300s stream idle timeout: no stream
-    /// it would keep open is cut short by this bound.
+    /// Both bounds are disabled by default. Authentication and opening the stream
+    /// remain bounded independently of inference progress.
     pub fn with_progress_timeouts(
         mut self,
         first: Option<Duration>,
@@ -496,15 +501,10 @@ impl ModelSession for OpenAIResponsesSession {
                     budget: config.retry_budget,
                 });
             deadline_remaining(deadline.as_ref()).map_err(http_loop_error)?;
-            let auth_timeout = self
-                .config
-                .resilience
-                .as_ref()
-                .and_then(|config| config.attempt_timeout);
             let auth = cancellable(
                 run_bounded_http(
                     self.config.authentication.authenticate(None),
-                    auth_timeout,
+                    Some(self.config.setup_timeout()),
                     deadline.as_ref(),
                     "OpenAI authentication",
                 ),
@@ -798,12 +798,10 @@ impl OpenAIResponsesTurn {
             } else {
                 let remaining =
                     deadline_remaining(self.context.deadline.as_ref()).map_err(http_loop_error)?;
-                let idle_timeout = self
-                    .context
-                    .config
-                    .resilience
-                    .as_ref()
-                    .and_then(|config| config.stream_idle_timeout);
+                let idle_timeout = self.context.config.resilience.as_ref().map_or_else(
+                    || ResilienceConfig::default().stream_idle_timeout,
+                    |config| config.stream_idle_timeout,
+                );
                 let attempt_remaining = self
                     .attempt
                     .as_ref()
@@ -875,7 +873,14 @@ impl OpenAIResponsesTurn {
                             }
                         }
                     }
-                    Ok(Ok(Some(chunk))) => charge_wire_bytes(
+                    // Receiving a control frame starts a new idle window, but does not
+                    // advance the decoder or reset an explicitly configured progress gap.
+                    Ok(Ok(Some(LiveChunk::Heartbeat(bytes)))) => charge_wire_bytes(
+                        &mut self.context.wire_bytes,
+                        bytes,
+                        self.context.config.limits.max_wire_bytes,
+                    ),
+                    Ok(Ok(Some(LiveChunk::Data(chunk)))) => charge_wire_bytes(
                         &mut self.context.wire_bytes,
                         chunk.len(),
                         self.context.config.limits.max_wire_bytes,
@@ -3541,6 +3546,11 @@ impl ResponsesRequestContext {
     }
 }
 
+enum LiveChunk {
+    Data(agentkit_http::Bytes),
+    Heartbeat(usize),
+}
+
 enum LiveBody {
     Http(agentkit_http::BodyStream),
     WebSocket(Box<websocket::Connection>),
@@ -3551,9 +3561,12 @@ impl LiveBody {
         &mut self,
         timeout: Option<Duration>,
         idle_timer: &mut StreamIdleTimer,
-    ) -> Result<Option<agentkit_http::Bytes>, HttpError> {
+    ) -> Result<Option<LiveChunk>, HttpError> {
         match self {
-            Self::Http(body) => idle_timer.next_chunk(body, timeout, None).await,
+            Self::Http(body) => Ok(idle_timer
+                .next_chunk(body, timeout, None)
+                .await?
+                .map(LiveChunk::Data)),
             Self::WebSocket(connection) => {
                 idle_timer
                     .run_bounded_timer_first(
@@ -3646,11 +3659,7 @@ async fn refresh_authentication(
                 .config
                 .authentication
                 .authenticate(Some(&context.auth)),
-            context
-                .config
-                .resilience
-                .as_ref()
-                .and_then(|config| config.attempt_timeout),
+            Some(context.config.setup_timeout()),
             context.deadline.as_ref(),
             "OpenAI reauthentication",
         ),
@@ -3688,10 +3697,13 @@ async fn open_live_attempt(
         // The first-progress bound covers opening the attempt too (connecting,
         // sending, and waiting for response headers), not only the stream after it.
         let opened_at = Instant::now();
-        let open_timeout = [attempt_timeout, context.config.first_progress_timeout]
-            .into_iter()
-            .flatten()
-            .min();
+        let setup = context.config.setup_timeout();
+        let open_timeout = Some(
+            context
+                .config
+                .first_progress_timeout
+                .map_or(setup, |first| first.min(setup)),
+        );
         let opened = attempt_with_timeout(
             send_live_attempt(context, cancellation),
             open_timeout,
