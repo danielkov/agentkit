@@ -4731,7 +4731,7 @@ fn consume_json_into(
             let mut classification = stream_classification(&value, &kind);
             classification.http_status = Some(status.as_u16());
             *failure.error = provider_error(ProviderFailureReason::ResponseFailed, classification);
-            failure.retryable = classification.code != UpstreamErrorKind::ContextLengthExceeded
+            failure.retryable = !terminal_stream_rejection(classification)
                 && retryable_response_status(status, state.profile);
         }
         if let Some(headers) = value.get("headers").and_then(Value::as_object) {
@@ -6160,10 +6160,17 @@ fn protocol_failure(message: &str) -> AttemptFailure {
     nonretryable(LoopError::Provider(message.into()))
 }
 
+// A wrapped transient status must not override a policy or context rejection.
+fn terminal_stream_rejection(classification: ProviderClassification) -> bool {
+    classification.code == UpstreamErrorKind::ContextLengthExceeded
+        || [classification.code, classification.error_type]
+            .contains(&UpstreamErrorKind::ContentPolicyViolation)
+}
+
 fn stream_failure_retryable(profile: OpenAIResponsesProfile, value: &Value, kind: &str) -> bool {
     // A confirmed context rejection cannot succeed by resending the same input,
     // including private code-only envelopes with no HTTP status or error type.
-    if stream_classification(value, kind).code == UpstreamErrorKind::ContextLengthExceeded {
+    if terminal_stream_rejection(stream_classification(value, kind)) {
         return false;
     }
     let error = if kind == "response.failed" {
@@ -6218,8 +6225,6 @@ fn stream_failure_retryable(profile: OpenAIResponsesProfile, value: &Value, kind
             "image_file_too_small",
             "image_file_not_image",
             "content_policy",
-            "bio_policy",
-            "misalignment_policy_violation",
             "deactivated",
             "insufficient",
             "invalid",

@@ -1117,6 +1117,32 @@ data: {"type":"response.failed","sequence_number":5,"response":{"error":{}}}
 }
 
 #[tokio::test]
+async fn wrapped_policy_codes_override_retryable_status() {
+    for body in [
+        "data: {\"type\":\"error\",\"status\":429,\"error\":{\"code\":\"bio_policy\"}}\n\n",
+        "data: {\"type\":\"error\",\"status\":429,\"error\":{\"code\":\"misalignment_policy_violation\"}}\n\n",
+    ] {
+        for resilience in [policy(1), ResilienceConfig::unbounded()] {
+            let (mut session, _, client) = observed(
+                OpenAIResponsesConfig::chatgpt_private("gpt-test", "secret")
+                    .with_resilience(resilience),
+                vec![wire(StatusCode::OK, body), wire(StatusCode::OK, SUCCESS)],
+            )
+            .await;
+            let mut turn = session.begin_turn(request(), None).await.unwrap();
+            let error = finish(&mut turn).await.unwrap_err();
+            let failure = error.provider_failure().unwrap();
+            assert_eq!(failure.reason, ProviderFailureReason::ResponseFailed);
+            assert_eq!(
+                failure.upstream.code,
+                UpstreamErrorKind::ContentPolicyViolation
+            );
+            assert_eq!(client.requests.lock().unwrap().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
 async fn unbounded_policy_stops_on_permanent_rejections() {
     for (status, body) in [
         (

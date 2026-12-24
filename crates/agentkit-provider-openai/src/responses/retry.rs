@@ -280,7 +280,9 @@ pub(super) fn upstream_kind(value: Option<&Value>) -> UpstreamErrorKind {
         Some("invalid_request_error") => UpstreamErrorKind::InvalidRequestError,
         Some("permission_denied") => UpstreamErrorKind::PermissionDenied,
         Some("insufficient_quota") => UpstreamErrorKind::InsufficientQuota,
-        Some("content_policy_violation") => UpstreamErrorKind::ContentPolicyViolation,
+        Some("content_policy_violation" | "bio_policy" | "misalignment_policy_violation") => {
+            UpstreamErrorKind::ContentPolicyViolation
+        }
         _ => UpstreamErrorKind::Unknown,
     }
 }
