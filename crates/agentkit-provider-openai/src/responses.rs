@@ -870,7 +870,7 @@ impl OpenAIResponsesTurn {
                                         .stall_remaining(&self.context.config)
                                         .is_some_and(|left| left.is_zero())
                                 {
-                                    return Err(*transport_failure(error).error);
+                                    return Err(local_error(ProviderFailureReason::ReplayUnsafe));
                                 }
                                 // A terminal response may already have been billed. Never
                                 // replay it just because the proxy kept the connection open.
@@ -935,6 +935,15 @@ impl OpenAIResponsesTurn {
                 }
             };
             if let Err(mut failure) = result {
+                // Recovery at either layer must not repeat a completed POST,
+                // including on truncation or an explicit attempt deadline.
+                if failure.retryable
+                    && self.attempt.as_ref().is_some_and(|attempt| {
+                        attempt.decoder.state.terminal && matches!(attempt.body, LiveBody::Http(_))
+                    })
+                {
+                    return Err(local_error(ProviderFailureReason::ReplayUnsafe));
+                }
                 self.context.note_failure(&failure)?;
                 let websocket = self
                     .attempt
@@ -8006,6 +8015,45 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
             Some(ProviderFailureReason::AttemptTimeout)
         );
         assert_eq!(client.requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn reset_after_http_completion_is_not_replayable() {
+        struct ResetAfterCompletion;
+        #[async_trait]
+        impl HttpClient for ResetAfterCompletion {
+            async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+                Ok(HttpResponse::new(
+                    StatusCode::OK,
+                    sse_headers(),
+                    request.url,
+                    Box::pin(stream::iter([
+                        Ok(agentkit_http::Bytes::from_static(SUCCESS.as_bytes())),
+                        Err(HttpError::Body("connection reset".into())),
+                    ])),
+                ))
+            }
+        }
+        let adapter = OpenAIResponsesAdapter::with_client(
+            OpenAIResponsesConfig::new("secret", "gpt-test"),
+            Http::new(ResetAfterCompletion),
+        );
+        let mut session = adapter
+            .start_session(SessionConfig::new("session").with_response_attempt_supersession())
+            .await
+            .unwrap();
+        let mut turn = session.begin_turn(request(), None).await.unwrap();
+        let error = loop {
+            match turn.next_event(None).await {
+                Ok(Some(_)) => (),
+                Ok(None) => panic!("accepted a reset"),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(
+            error.provider_failure().unwrap().reason,
+            ProviderFailureReason::ReplayUnsafe
+        );
     }
 
     #[test]
