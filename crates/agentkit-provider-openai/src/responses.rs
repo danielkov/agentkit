@@ -862,13 +862,24 @@ impl OpenAIResponsesTurn {
                                 .map(|deadline| deadline.budget)
                             {
                                 Err(attempt_timeout_failure(timeout))
+                            } else if attempt.decoder.state.terminal
+                                && matches!(attempt.body, LiveBody::Http(_))
+                            {
+                                if !matches!(error, HttpError::Timeout { .. })
+                                    || !attempt
+                                        .stall_remaining(&self.context.config)
+                                        .is_some_and(|left| left.is_zero())
+                                {
+                                    return Err(local_error(ProviderFailureReason::ReplayUnsafe));
+                                }
+                                // A terminal response may already have been billed. Never
+                                // replay it just because the proxy kept the connection open.
+                                attempt.finish_http_drain()?;
+                                Ok(())
                             } else if attempt
                                 .stall_remaining(&self.context.config)
                                 .is_some_and(|remaining| remaining.is_zero())
                             {
-                                if attempt.decoder.state.terminal {
-                                    return Err(local_error(ProviderFailureReason::Protocol));
-                                }
                                 Err(AttemptFailure {
                                     error: Box::new(local_error(
                                         ProviderFailureReason::IdleTimeout,
@@ -924,6 +935,15 @@ impl OpenAIResponsesTurn {
                 }
             };
             if let Err(mut failure) = result {
+                // Recovery at either layer must not repeat a completed POST,
+                // including on truncation or an explicit attempt deadline.
+                if failure.retryable
+                    && self.attempt.as_ref().is_some_and(|attempt| {
+                        attempt.decoder.state.terminal && matches!(attempt.body, LiveBody::Http(_))
+                    })
+                {
+                    return Err(local_error(ProviderFailureReason::ReplayUnsafe));
+                }
                 self.context.note_failure(&failure)?;
                 let websocket = self
                     .attempt
@@ -3622,6 +3642,14 @@ impl LiveAttempt {
             progress: 0,
             progress_at: Instant::now(),
         }
+    }
+
+    fn finish_http_drain(&mut self) -> Result<(), LoopError> {
+        if self.truncated.finish().is_err() || self.decoder.finish_live().is_err() {
+            return Err(local_error(ProviderFailureReason::Protocol));
+        }
+        self.closed = true;
+        Ok(())
     }
 
     fn stall_remaining(&mut self, config: &OpenAIResponsesConfig) -> Option<Duration> {
@@ -7990,6 +8018,71 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
     }
 
     #[tokio::test]
+    async fn reset_after_http_completion_is_not_replayable() {
+        struct ResetAfterCompletion;
+        #[async_trait]
+        impl HttpClient for ResetAfterCompletion {
+            async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+                Ok(HttpResponse::new(
+                    StatusCode::OK,
+                    sse_headers(),
+                    request.url,
+                    Box::pin(stream::iter([
+                        Ok(agentkit_http::Bytes::from_static(SUCCESS.as_bytes())),
+                        Err(HttpError::Body("connection reset".into())),
+                    ])),
+                ))
+            }
+        }
+        let adapter = OpenAIResponsesAdapter::with_client(
+            OpenAIResponsesConfig::new("secret", "gpt-test"),
+            Http::new(ResetAfterCompletion),
+        );
+        let mut session = adapter
+            .start_session(SessionConfig::new("session").with_response_attempt_supersession())
+            .await
+            .unwrap();
+        let mut turn = session.begin_turn(request(), None).await.unwrap();
+        let error = loop {
+            match turn.next_event(None).await {
+                Ok(Some(_)) => (),
+                Ok(None) => panic!("accepted a reset"),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(
+            error.provider_failure().unwrap().reason,
+            ProviderFailureReason::ReplayUnsafe
+        );
+    }
+
+    #[test]
+    fn terminal_timeout_rejects_unfinished_frames_and_truncated_bodies() {
+        for partial in [true, false] {
+            let mut decoder = ResponsesSseDecoder::new("gpt-test", "session");
+            decoder.push(SUCCESS.as_bytes()).unwrap();
+            decoder.process_all_pending().unwrap();
+            let mut headers = sse_headers();
+            if partial {
+                decoder.push(b"data: \xff\n").unwrap();
+            } else {
+                headers.insert("content-length", "999999".parse().unwrap());
+            }
+            let mut attempt = LiveAttempt::new(
+                LiveBody::Http(Box::pin(stream::pending())),
+                TruncatedStreamDetector::from_headers(&headers),
+                decoder,
+            );
+            let error = attempt.finish_http_drain().unwrap_err();
+            assert_eq!(
+                error.provider_failure().unwrap().reason,
+                ProviderFailureReason::Protocol
+            );
+            assert!(!attempt.closed);
+        }
+    }
+
+    #[tokio::test]
     async fn comments_after_completion_cannot_postpone_eof_validation_forever() {
         let client = Arc::new(ActiveStreamClient {
             prelude: Some(SUCCESS),
@@ -7997,6 +8090,8 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
         });
         let config =
             OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(ResilienceConfig {
+                max_retries: 1,
+                max_backoff: Duration::ZERO,
                 stream_idle_timeout: Some(Duration::from_millis(100)),
                 ..ResilienceConfig::unbounded()
             });
@@ -8006,23 +8101,19 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
             .await
             .unwrap();
         let mut turn = session.begin_turn(request(), None).await.unwrap();
-        let error = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                match turn.next_event(None).await {
-                    Ok(Some(ModelTurnEvent::Finished(_))) | Ok(None) => {
-                        panic!("accepted missing EOF")
+                match turn.next_event(None).await.unwrap() {
+                    Some(ModelTurnEvent::Finished(_)) => break,
+                    Some(ModelTurnEvent::ResponseAttemptSuperseded) | None => {
+                        panic!("lost completed response")
                     }
-                    Ok(Some(_)) => (),
-                    Err(error) => break error,
+                    Some(_) => (),
                 }
             }
         })
         .await
         .expect("comments extended the terminal drain");
-        assert_eq!(
-            error.provider_failure().unwrap().reason,
-            ProviderFailureReason::Protocol
-        );
         assert_eq!(client.requests.load(Ordering::SeqCst), 1);
     }
 

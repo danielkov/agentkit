@@ -540,7 +540,27 @@ impl ToolCallAccum {
     }
 }
 
+// Refusal fragments are retained for final metadata, not streamed to the
+// caller. Account for them across records and choices, excluding keepalives.
+const MAX_REFUSAL_BYTES: usize = 16 * 1024 * 1024;
+
+fn append_refusal(
+    buffer: &mut String,
+    bytes: &mut usize,
+    fragment: &str,
+) -> Result<(), CompletionsError> {
+    if fragment.len() > MAX_REFUSAL_BYTES - *bytes {
+        return Err(CompletionsError::Protocol(
+            "streamed refusal exceeds 16 MiB".into(),
+        ));
+    }
+    *bytes += fragment.len();
+    buffer.push_str(fragment);
+    Ok(())
+}
+
 pub(crate) struct EventTranslator {
+    refusal_bytes: usize,
     choices: BTreeMap<u32, ChoiceState>,
     terminal_usage: Option<Usage>,
     terminal_usage_raw: Option<Value>,
@@ -554,6 +574,7 @@ impl EventTranslator {
     pub(crate) fn new() -> Self {
         Self {
             choices: BTreeMap::new(),
+            refusal_bytes: 0,
             terminal_usage: None,
             terminal_usage_raw: None,
             message_id: None,
@@ -681,7 +702,11 @@ impl EventTranslator {
                 }
 
                 if let Some(refusal) = delta.refusal {
-                    state.refusal_buffer.push_str(refusal.as_str());
+                    append_refusal(
+                        &mut state.refusal_buffer,
+                        &mut self.refusal_bytes,
+                        refusal.as_str(),
+                    )?;
                 }
 
                 if let Some(images) = delta.images {
@@ -838,7 +863,7 @@ impl EventTranslator {
             }
 
             if let Some(refusal) = delta.get("refusal").and_then(Value::as_str) {
-                state.refusal_buffer.push_str(refusal);
+                append_refusal(&mut state.refusal_buffer, &mut self.refusal_bytes, refusal)?;
             }
 
             if let Some(images) = delta.get("images").and_then(Value::as_array) {
@@ -1142,6 +1167,28 @@ fn parse_error_value(error: &Value, status_code: Option<&Value>) -> CompletionsE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refusal_fragments_share_storage_across_choices_and_decoding_paths() {
+        let mut translator = EventTranslator::new();
+        let fragment = "x".repeat(MAX_REFUSAL_BYTES / 4);
+        let event = SseEvent {
+            name: None,
+            data: json!({"choices":[{"index":0,"delta":{"refusal":fragment}}]}).to_string(),
+        };
+        for _ in 0..4 {
+            translator.handle(&event, &postprocess_noop()).unwrap();
+        }
+        let extra = json!({"choices":[{"index":1,"delta":{"refusal":"x"}}]});
+        assert!(matches!(
+            translator.handle_value(extra, &mut VecDeque::new()),
+            Err(CompletionsError::Protocol(_))
+        ));
+        assert!(matches!(
+            translator.handle(&event, &postprocess_noop()),
+            Err(CompletionsError::Protocol(_))
+        ));
+    }
 
     fn postprocess_noop() -> PostprocessResponse {
         Arc::new(|_, _, _| {})
