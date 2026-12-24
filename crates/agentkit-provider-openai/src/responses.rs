@@ -606,6 +606,7 @@ pub struct OpenAIResponsesTurn {
     attempt: Option<LiveAttempt>,
     supersession_enabled: bool,
     attempt_output_emitted: bool,
+    unclassified_retries: usize,
     pending_reopen: bool,
     pending_delay: Duration,
     interrupted_operation: Option<ProviderFailureReason>,
@@ -693,6 +694,7 @@ impl OpenAIResponsesTurn {
             attempt: None,
             supersession_enabled,
             attempt_output_emitted: false,
+            unclassified_retries: 0,
             pending_reopen: true,
             pending_delay: Duration::ZERO,
             interrupted_operation: None,
@@ -956,6 +958,7 @@ impl OpenAIResponsesTurn {
                     matches!(&attempt.body, LiveBody::WebSocket(connection)
                         if connection.missing_previous(&attempt.decoder))
                 });
+                let mut unclassified = false;
                 // A precise missing-continuation rejection is recoverable by dropping
                 // this socket and using the authoritative full request. The new socket
                 // has no checkpoint, so this exception cannot repeat. It shares the
@@ -966,11 +969,14 @@ impl OpenAIResponsesTurn {
                     && let Some(provider) = failure.error.provider_failure()
                     && provider.reason == ProviderFailureReason::ResponseFailed
                 {
-                    // Private routes tolerate unknown errors within a budget, but
-                    // only a known transient signal can justify indefinite replay.
-                    failure.retryable = transient_upstream(provider.upstream)
-                        && (failure.retryable
-                            || self.context.config.profile == OpenAIResponsesProfile::Public);
+                    unclassified = self.context.config.profile
+                        == OpenAIResponsesProfile::ChatGptPrivate
+                        && failure.retryable
+                        && provider.upstream == ProviderClassification::default();
+                    failure.retryable = unclassified
+                        || (transient_upstream(provider.upstream)
+                            && (failure.retryable
+                                || self.context.config.profile == OpenAIResponsesProfile::Public));
                 }
                 // Retry transient failures on a fresh socket with the authoritative
                 // full request, even when the error cannot be correlated. Correlation
@@ -1028,6 +1034,15 @@ impl OpenAIResponsesTurn {
                 }
                 if self.attempt_output_emitted && !self.supersession_enabled {
                     return Err(local_error(ProviderFailureReason::ReplayUnsafe));
+                }
+                // Only charge replayable failures. Known transient errors neither
+                // consume nor reset the private stream's finite allowance.
+                if unclassified {
+                    const MAX_UNCLASSIFIED_RETRIES: usize = 5;
+                    if self.unclassified_retries >= MAX_UNCLASSIFIED_RETRIES {
+                        return Err(local_error(ProviderFailureReason::RetryExhausted));
+                    }
+                    self.unclassified_retries += 1;
                 }
                 let delay = self
                     .context
@@ -6187,6 +6202,14 @@ fn stream_failure_retryable(profile: OpenAIResponsesProfile, value: &Value, kind
     }) || [code, error_type].iter().any(|value| {
         [
             "billing",
+            "data_residency_mismatch",
+            "image_too_large",
+            "image_too_small",
+            "image_parse_error",
+            "empty_image_file",
+            "image_file_too_large",
+            "image_file_too_small",
+            "image_file_not_image",
             "content_policy",
             "deactivated",
             "insufficient",

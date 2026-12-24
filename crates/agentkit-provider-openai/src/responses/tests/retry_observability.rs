@@ -1017,16 +1017,100 @@ async fn unbounded_sse_recovers_empty_partial_and_accepted_disconnects() {
 }
 
 #[tokio::test]
-async fn unbounded_policy_stops_on_permanent_or_unclassified_rejections() {
+async fn unbounded_private_stream_limits_unclassified_retries_across_transient_failures() {
+    let unknown = "data: {\"type\":\"error\",\"error\":{\"code\":\"unknown_error\"}}\n\n";
+    let mut responses = vec![wire(StatusCode::OK, unknown); 6];
+    responses.insert(3, wire(StatusCode::OK, OVERLOADED));
+    let (mut session, _, client) = observed(
+        OpenAIResponsesConfig::chatgpt_private("gpt-test", "secret").with_resilience(
+            ResilienceConfig {
+                initial_backoff: Duration::ZERO,
+                max_backoff: Duration::ZERO,
+                ..ResilienceConfig::unbounded()
+            },
+        ),
+        responses,
+    )
+    .await;
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    let error = finish(&mut turn).await.unwrap_err();
+    let failure = error.provider_failure().unwrap();
+    assert_eq!(failure.reason, ProviderFailureReason::RetryExhausted);
+    assert_eq!(
+        failure.last_attempt_reason,
+        Some(ProviderFailureReason::ResponseFailed)
+    );
+    assert_eq!(failure.accounting.attempts, 7);
+    assert_eq!(client.requests.lock().unwrap().len(), 7);
+}
+
+#[tokio::test]
+async fn visible_output_precedes_unclassified_retry_exhaustion() {
+    let visible_failure = r#"event: response.created
+data: {"type":"response.created","sequence_number":1,"response":{"id":"resp-1","model":"gpt-test"}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"id":"msg-1","type":"message"}}
+
+event: response.content_part.added
+data: {"type":"response.content_part.added","sequence_number":3,"item_id":"msg-1","output_index":0,"content_index":0,"part":{"type":"output_text"}}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":4,"item_id":"msg-1","output_index":0,"content_index":0,"delta":"hello"}
+
+event: response.failed
+data: {"type":"response.failed","sequence_number":5,"response":{"error":{}}}
+
+"#;
+    let mut responses = vec![wire(StatusCode::OK, "data: {\"type\":\"error\"}\n\n"); 5];
+    responses.push(wire(StatusCode::OK, visible_failure));
+    let (mut session, _, client) = observed(
+        OpenAIResponsesConfig::chatgpt_private("gpt-test", "secret").with_resilience(
+            ResilienceConfig {
+                initial_backoff: Duration::ZERO,
+                max_backoff: Duration::ZERO,
+                ..ResilienceConfig::unbounded()
+            },
+        ),
+        responses,
+    )
+    .await;
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    let error = finish(&mut turn).await.unwrap_err();
+    assert_eq!(
+        error.provider_failure().unwrap().reason,
+        ProviderFailureReason::ReplayUnsafe
+    );
+    assert_eq!(client.requests.lock().unwrap().len(), 6);
+}
+
+#[tokio::test]
+async fn unbounded_policy_stops_on_permanent_rejections() {
     for (status, body) in [
         (
             StatusCode::TOO_MANY_REQUESTS,
             r#"{"error":{"code":"insufficient_quota"}}"#,
         ),
+        (
+            StatusCode::OK,
+            r#"data: {"type":"response.created","sequence_number":1,"response":{"id":"resp-1","model":"gpt-test"}}
+
+data: {"type":"response.failed","sequence_number":2,"response":{"error":{"code":"image_too_large"}}}
+
+"#,
+        ),
+        (
+            StatusCode::OK,
+            r#"data: {"type":"response.created","sequence_number":1,"response":{"id":"resp-1","model":"gpt-test"}}
+
+data: {"type":"response.failed","sequence_number":2,"response":{"error":{"code":"data_residency_mismatch"}}}
+
+"#,
+        ),
         (StatusCode::NOT_FOUND, ""),
         (
             StatusCode::OK,
-            "data: {\"type\":\"error\",\"error\":{\"code\":\"unknown_error\"}}\n\n",
+            "data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_custom_input\"}}\n\n",
         ),
         (
             StatusCode::OK,
