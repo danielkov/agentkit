@@ -49,8 +49,8 @@ const GENERATED_IMAGE_METADATA: &str = "openai.responses.generated_image.v1";
 const X_CODEX_TURN_STATE: &str = "x-codex-turn-state";
 const X_CODEX_ROUTING_HINT: &str = "x-codex-routing-hint";
 const MAX_CACHE_KEY_BYTES: usize = 256;
-const DEFAULT_FIRST_PROGRESS_TIMEOUT: Duration = Duration::from_secs(120);
-const DEFAULT_PROGRESS_GAP_TIMEOUT: Duration = Duration::from_secs(300);
+const DEFAULT_SETUP_TIMEOUT: Duration = Duration::from_secs(120);
+const HTTP_TERMINAL_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Selects the public Responses API or ChatGPT's private Codex-shaped profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,8 +208,8 @@ impl OpenAIResponsesConfig {
             originator: None,
             transport: OpenAIResponsesTransport::Http,
             websocket_no_proxy: false,
-            first_progress_timeout: Some(DEFAULT_FIRST_PROGRESS_TIMEOUT),
-            progress_gap_timeout: Some(DEFAULT_PROGRESS_GAP_TIMEOUT),
+            first_progress_timeout: None,
+            progress_gap_timeout: None,
         }
     }
 
@@ -237,8 +237,8 @@ impl OpenAIResponsesConfig {
             originator: None,
             transport: OpenAIResponsesTransport::Http,
             websocket_no_proxy: false,
-            first_progress_timeout: Some(DEFAULT_FIRST_PROGRESS_TIMEOUT),
-            progress_gap_timeout: Some(DEFAULT_PROGRESS_GAP_TIMEOUT),
+            first_progress_timeout: None,
+            progress_gap_timeout: None,
         }
     }
 
@@ -260,6 +260,20 @@ impl OpenAIResponsesConfig {
         self
     }
 
+    fn idle_timeout(&self) -> Option<Duration> {
+        self.resilience.as_ref().map_or_else(
+            || ResilienceConfig::default().stream_idle_timeout,
+            |config| config.stream_idle_timeout,
+        )
+    }
+
+    fn setup_timeout(&self) -> Duration {
+        self.resilience
+            .as_ref()
+            .and_then(|config| config.attempt_timeout)
+            .unwrap_or(DEFAULT_SETUP_TIMEOUT)
+    }
+
     /// Bounds an attempt by response progress rather than by raw traffic.
     ///
     /// `first` limits the wait from opening an attempt to its first progress event
@@ -270,9 +284,8 @@ impl OpenAIResponsesConfig {
     /// advancing, so they do not reset these timers. A stalled attempt is a
     /// retryable failure. `None` disables a bound.
     ///
-    /// Defaults are 120s and 300s. Reasoning can run silently between progress
-    /// events, so the gap matches the Codex CLI's 300s stream idle timeout: no stream
-    /// it would keep open is cut short by this bound.
+    /// Both bounds are disabled by default. Authentication and opening the stream
+    /// remain bounded independently of inference progress.
     pub fn with_progress_timeouts(
         mut self,
         first: Option<Duration>,
@@ -496,15 +509,10 @@ impl ModelSession for OpenAIResponsesSession {
                     budget: config.retry_budget,
                 });
             deadline_remaining(deadline.as_ref()).map_err(http_loop_error)?;
-            let auth_timeout = self
-                .config
-                .resilience
-                .as_ref()
-                .and_then(|config| config.attempt_timeout);
             let auth = cancellable(
                 run_bounded_http(
                     self.config.authentication.authenticate(None),
-                    auth_timeout,
+                    Some(self.config.setup_timeout()),
                     deadline.as_ref(),
                     "OpenAI authentication",
                 ),
@@ -798,12 +806,7 @@ impl OpenAIResponsesTurn {
             } else {
                 let remaining =
                     deadline_remaining(self.context.deadline.as_ref()).map_err(http_loop_error)?;
-                let idle_timeout = self
-                    .context
-                    .config
-                    .resilience
-                    .as_ref()
-                    .and_then(|config| config.stream_idle_timeout);
+                let idle_timeout = self.context.config.idle_timeout();
                 let attempt_remaining = self
                     .attempt
                     .as_ref()
@@ -863,6 +866,9 @@ impl OpenAIResponsesTurn {
                                 .stall_remaining(&self.context.config)
                                 .is_some_and(|remaining| remaining.is_zero())
                             {
+                                if attempt.decoder.state.terminal {
+                                    return Err(local_error(ProviderFailureReason::Protocol));
+                                }
                                 Err(AttemptFailure {
                                     error: Box::new(local_error(
                                         ProviderFailureReason::IdleTimeout,
@@ -875,7 +881,18 @@ impl OpenAIResponsesTurn {
                             }
                         }
                     }
-                    Ok(Ok(Some(chunk))) => charge_wire_bytes(
+                    // Receiving a control frame starts a new idle window, but does not
+                    // advance the decoder or reset an explicitly configured progress gap.
+                    Ok(Ok(Some(LiveChunk::Heartbeat(bytes)))) => charge_wire_bytes(
+                        &mut self.context.wire_bytes,
+                        bytes,
+                        self.context.config.limits.max_wire_bytes,
+                    )
+                    .and_then(|()| {
+                        let attempt = self.attempt.as_mut().expect("live attempt is open");
+                        attempt.decoder.charge_websocket_bytes(bytes)
+                    }),
+                    Ok(Ok(Some(LiveChunk::Data(chunk)))) => charge_wire_bytes(
                         &mut self.context.wire_bytes,
                         chunk.len(),
                         self.context.config.limits.max_wire_bytes,
@@ -3541,6 +3558,11 @@ impl ResponsesRequestContext {
     }
 }
 
+enum LiveChunk {
+    Data(agentkit_http::Bytes),
+    Heartbeat(usize),
+}
+
 enum LiveBody {
     Http(agentkit_http::BodyStream),
     WebSocket(Box<websocket::Connection>),
@@ -3551,9 +3573,12 @@ impl LiveBody {
         &mut self,
         timeout: Option<Duration>,
         idle_timer: &mut StreamIdleTimer,
-    ) -> Result<Option<agentkit_http::Bytes>, HttpError> {
+    ) -> Result<Option<LiveChunk>, HttpError> {
         match self {
-            Self::Http(body) => idle_timer.next_chunk(body, timeout, None).await,
+            Self::Http(body) => Ok(idle_timer
+                .next_chunk(body, timeout, None)
+                .await?
+                .map(LiveChunk::Data)),
             Self::WebSocket(connection) => {
                 idle_timer
                     .run_bounded_timer_first(
@@ -3604,7 +3629,18 @@ impl LiveAttempt {
             self.progress = self.decoder.state.progress;
             self.progress_at = Instant::now();
         }
-        let budget = if self.progress == 0 {
+        let budget = if self.decoder.state.terminal && matches!(self.body, LiveBody::Http(_)) {
+            // Finished stays buffered until EOF validates the tail. This final
+            // progress timestamp cannot be advanced by trailing SSE comments.
+            [
+                Some(HTTP_TERMINAL_DRAIN_TIMEOUT),
+                config.idle_timeout(),
+                config.progress_gap_timeout,
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+        } else if self.progress == 0 {
             config.first_progress_timeout
         } else {
             config.progress_gap_timeout
@@ -3646,11 +3682,7 @@ async fn refresh_authentication(
                 .config
                 .authentication
                 .authenticate(Some(&context.auth)),
-            context
-                .config
-                .resilience
-                .as_ref()
-                .and_then(|config| config.attempt_timeout),
+            Some(context.config.setup_timeout()),
             context.deadline.as_ref(),
             "OpenAI reauthentication",
         ),
@@ -3688,10 +3720,13 @@ async fn open_live_attempt(
         // The first-progress bound covers opening the attempt too (connecting,
         // sending, and waiting for response headers), not only the stream after it.
         let opened_at = Instant::now();
-        let open_timeout = [attempt_timeout, context.config.first_progress_timeout]
-            .into_iter()
-            .flatten()
-            .min();
+        let setup = context.config.setup_timeout();
+        let open_timeout = Some(
+            context
+                .config
+                .first_progress_timeout
+                .map_or(setup, |first| first.min(setup)),
+        );
         let opened = attempt_with_timeout(
             send_live_attempt(context, cancellation),
             open_timeout,
@@ -4219,7 +4254,7 @@ impl ResponsesSseDecoder {
     }
 
     fn process_pending(&mut self) -> Result<(), AttemptFailure> {
-        while self.state.events.is_empty() && self.consume_next_frame()? {}
+        while (self.state.events.is_empty() || self.state.terminal) && self.consume_next_frame()? {}
         Ok(())
     }
 
@@ -4270,17 +4305,22 @@ impl ResponsesSseDecoder {
         self.push_json_with_observer(bytes, |_, _, _| {})
     }
 
-    fn push_json_with_observer(
-        &mut self,
-        bytes: &[u8],
-        observer: impl FnOnce(&str, &Value, &ResponsesState),
-    ) -> Result<(), AttemptFailure> {
-        self.received = self.received.saturating_add(bytes.len());
+    fn charge_websocket_bytes(&mut self, bytes: usize) -> Result<(), AttemptFailure> {
+        self.received = self.received.saturating_add(bytes);
         if self.received > self.max_attempt_bytes {
             return Err(protocol_failure(
                 "Responses WebSocket attempt exceeds byte limit",
             ));
         }
+        Ok(())
+    }
+
+    fn push_json_with_observer(
+        &mut self,
+        bytes: &[u8],
+        observer: impl FnOnce(&str, &Value, &ResponsesState),
+    ) -> Result<(), AttemptFailure> {
+        self.charge_websocket_bytes(bytes.len())?;
         consume_json_into(
             bytes,
             None,
@@ -6234,6 +6274,7 @@ mod tests {
     }
 
     struct ActiveStreamClient {
+        prelude: Option<&'static str>,
         requests: AtomicUsize,
     }
 
@@ -6241,11 +6282,14 @@ mod tests {
     impl HttpClient for ActiveStreamClient {
         async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
             self.requests.fetch_add(1, Ordering::SeqCst);
-            let body = stream::unfold((), |_| async {
+            let body = stream::unfold(self.prelude, |prelude| async move {
+                if let Some(text) = prelude {
+                    return Some((Ok(agentkit_http::Bytes::from_static(text.as_bytes())), None));
+                }
                 sleep(Duration::from_millis(1)).await;
                 Some((
                     Ok(agentkit_http::Bytes::from_static(b": keepalive\n\n")),
-                    (),
+                    None,
                 ))
             });
             Ok(HttpResponse::new(
@@ -6666,7 +6710,9 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
         let mut decoder = ResponsesSseDecoder::new("gpt-test", "session");
         decoder.push(SUCCESS.as_bytes()).unwrap();
         decoder.process_all_pending().unwrap();
-        while decoder.pop_event().is_some() {}
+        // Even with Finished buffered, consume a trailing comment and reject data.
+        decoder.push(b": trailing comment\n\n").unwrap();
+        decoder.finish_live().unwrap();
         let trailing = b"event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"sequence_number\":19,\"response\":{\"id\":\"resp-1\",\"model\":\"gpt-test\"}}\n\n";
         assert!(decoder.push(trailing).is_err());
     }
@@ -7917,6 +7963,7 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
     #[tokio::test]
     async fn attempt_deadline_bounds_continuously_active_stream() {
         let client = Arc::new(ActiveStreamClient {
+            prelude: None,
             requests: AtomicUsize::new(0),
         });
         let config =
@@ -7943,8 +7990,46 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
     }
 
     #[tokio::test]
+    async fn comments_after_completion_cannot_postpone_eof_validation_forever() {
+        let client = Arc::new(ActiveStreamClient {
+            prelude: Some(SUCCESS),
+            requests: AtomicUsize::new(0),
+        });
+        let config =
+            OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(ResilienceConfig {
+                stream_idle_timeout: Some(Duration::from_millis(100)),
+                ..ResilienceConfig::unbounded()
+            });
+        let adapter = OpenAIResponsesAdapter::with_client(config, Http::from_arc(client.clone()));
+        let mut session = adapter
+            .start_session(SessionConfig::new("session").with_response_attempt_supersession())
+            .await
+            .unwrap();
+        let mut turn = session.begin_turn(request(), None).await.unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match turn.next_event(None).await {
+                    Ok(Some(ModelTurnEvent::Finished(_))) | Ok(None) => {
+                        panic!("accepted missing EOF")
+                    }
+                    Ok(Some(_)) => (),
+                    Err(error) => break error,
+                }
+            }
+        })
+        .await
+        .expect("comments extended the terminal drain");
+        assert_eq!(
+            error.provider_failure().unwrap().reason,
+            ProviderFailureReason::Protocol
+        );
+        assert_eq!(client.requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn keepalive_only_sse_stream_stalls_and_retries() {
         let client = Arc::new(ActiveStreamClient {
+            prelude: None,
             requests: AtomicUsize::new(0),
         });
         let config = OpenAIResponsesConfig::new("secret", "gpt-test")

@@ -106,6 +106,7 @@ impl Drop for Lease {
 
 pub(super) struct Connection {
     stream: WebSocketStream<reqwest::Upgraded>,
+    pong_pending: bool,
     auth_headers: HeaderMap,
     binding: Option<String>,
     completed_ids: BTreeSet<String>,
@@ -485,57 +486,56 @@ impl Connection {
         self.completed_ids.is_empty()
     }
 
-    pub(super) async fn recv(&mut self) -> Result<Option<agentkit_http::Bytes>, HttpError> {
-        // Bound control traffic as well as data, including peers that only ping.
-        for _ in 0..128 {
-            match self.stream.next().await {
-                Some(Ok(Message::Text(text))) => {
-                    if !self.completed_ids.is_empty()
-                        && check_stale_frame(&text, &self.completed_ids)?
-                    {
-                        return Err(HttpError::Other(
-                            "stale Responses WebSocket response".into(),
-                        ));
-                    }
-                    return Ok(Some(agentkit_http::Bytes::from(text)));
-                }
-                Some(Ok(Message::Ping(_))) => self
-                    .stream
-                    .flush()
-                    .await
-                    .map_err(|_| HttpError::Body("WebSocket pong failed".into()))?,
-                Some(Ok(Message::Pong(_))) => {}
-                Some(Ok(Message::Close(Some(frame))))
-                    if !matches!(
-                        frame.code,
-                        CloseCode::Normal
-                            | CloseCode::Away
-                            | CloseCode::Error
-                            | CloseCode::Restart
-                            | CloseCode::Again
-                    ) =>
+    pub(super) async fn recv(&mut self) -> Result<Option<LiveChunk>, HttpError> {
+        // Deliver the Ping first. Flush tungstenite's queued Pong under the next
+        // read's fresh idle window, still subject to cancellation and deadlines.
+        if self.pong_pending {
+            self.stream
+                .flush()
+                .await
+                .map_err(|_| HttpError::Body("WebSocket pong failed".into()))?;
+            self.pong_pending = false;
+        }
+        // Return one frame per read. Include the two-byte control header in the
+        // aggregate wire budget so even empty heartbeats consume space.
+        match self.stream.next().await {
+            Some(Ok(Message::Text(text))) => {
+                if !self.completed_ids.is_empty() && check_stale_frame(&text, &self.completed_ids)?
                 {
-                    return Err(HttpError::Other("WebSocket request rejected".into()));
-                }
-                Some(Ok(Message::Close(_))) | None => return Ok(None),
-                Some(Err(
-                    WsError::Io(_)
-                    | WsError::ConnectionClosed
-                    | WsError::AlreadyClosed
-                    | WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake),
-                )) => {
-                    return Err(HttpError::Body("WebSocket disconnected".into()));
-                }
-                _ => {
                     return Err(HttpError::Other(
-                        "invalid or failed Responses WebSocket message".into(),
+                        "stale Responses WebSocket response".into(),
                     ));
                 }
+                Ok(Some(LiveChunk::Data(agentkit_http::Bytes::from(text))))
             }
+            Some(Ok(Message::Ping(payload))) => {
+                self.pong_pending = true;
+                Ok(Some(LiveChunk::Heartbeat(payload.len() + 2)))
+            }
+            Some(Ok(Message::Pong(payload))) => Ok(Some(LiveChunk::Heartbeat(payload.len() + 2))),
+            Some(Ok(Message::Close(Some(frame))))
+                if !matches!(
+                    frame.code,
+                    CloseCode::Normal
+                        | CloseCode::Away
+                        | CloseCode::Error
+                        | CloseCode::Restart
+                        | CloseCode::Again
+                ) =>
+            {
+                Err(HttpError::Other("WebSocket request rejected".into()))
+            }
+            Some(Ok(Message::Close(_))) | None => Ok(None),
+            Some(Err(
+                WsError::Io(_)
+                | WsError::ConnectionClosed
+                | WsError::AlreadyClosed
+                | WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake),
+            )) => Err(HttpError::Body("WebSocket disconnected".into())),
+            _ => Err(HttpError::Other(
+                "invalid or failed Responses WebSocket message".into(),
+            )),
         }
-        Err(HttpError::Other(
-            "excessive WebSocket control frames".into(),
-        ))
     }
 }
 
@@ -858,6 +858,7 @@ async fn connect(
         .write_buffer_size(0);
     Ok(Some(Box::new(Connection {
         stream: WebSocketStream::from_raw_socket(socket, Role::Client, Some(config)).await,
+        pong_pending: false,
         auth_headers: context.auth.headers().clone(),
         binding: context.auth.binding().map(str::to_owned),
         completed_ids: BTreeSet::new(),

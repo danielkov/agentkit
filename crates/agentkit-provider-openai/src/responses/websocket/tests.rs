@@ -2419,6 +2419,101 @@ async fn lost_socket_after_visible_output_supersedes_and_resends_when_opted_in()
     }
 }
 
+#[test]
+fn both_responses_profiles_leave_progress_deadlines_opt_in() {
+    for cfg in [
+        OpenAIResponsesConfig::new("loopback-test", "gpt-test"),
+        OpenAIResponsesConfig::chatgpt_private("gpt-test", Authentication::bearer("loopback-test")),
+    ] {
+        assert_eq!(cfg.first_progress_timeout, None);
+        assert_eq!(cfg.progress_gap_timeout, None);
+    }
+}
+
+#[tokio::test]
+async fn control_and_data_frames_share_the_attempt_wire_budget() {
+    let data_bytes: usize = SUCCESS
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(str::len)
+        .sum();
+    // Two empty control frames occupy four bytes. Allow the exact boundary,
+    // then reject the same exchange one byte below it with ample turn budget.
+    for allowance in [4, 3] {
+        let (endpoint, peer) = server(|listener| {
+            let mut ws = socket(&listener);
+            receive(&mut ws);
+            ws.send(Message::Ping(Default::default())).unwrap();
+            assert!(matches!(ws.read().unwrap(), Message::Pong(_)));
+            ws.send(Message::Pong(Default::default())).unwrap();
+            success(&mut ws);
+        });
+        let mut cfg = private_config(&endpoint);
+        cfg.limits.max_attempt_bytes = data_bytes + allowance;
+        cfg.limits.max_text_bytes = data_bytes;
+        let mut session = OpenAIResponsesAdapter::new(cfg)
+            .unwrap()
+            .start_session(SessionConfig::new("session"))
+            .await
+            .unwrap();
+        let mut turn = session.begin_turn(request(), None).await.unwrap();
+        let result = drain(&mut turn).await;
+        if allowance == 4 {
+            finished(&result.unwrap());
+        } else {
+            assert_eq!(
+                result.unwrap_err().provider_failure().unwrap().reason,
+                ProviderFailureReason::Protocol
+            );
+        }
+        peer.join().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn server_heartbeats_keep_an_attempt_alive_without_model_output() {
+    let (endpoint, peer) = server(|listener| {
+        let mut ws = socket(&listener);
+        receive(&mut ws);
+        let mut events = SUCCESS
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "));
+        ws.send(Message::Text(events.next().unwrap().into()))
+            .unwrap();
+        // Each kind alone must sustain the same stream past its idle timeout.
+        for heartbeat in [
+            Message::Ping(Default::default()),
+            Message::Pong(Default::default()),
+            Message::Text(r#"{"type":"keepalive"}"#.into()),
+        ] {
+            for _ in 0..6 {
+                thread::sleep(STALL / 4);
+                ws.send(heartbeat.clone()).unwrap();
+                if matches!(heartbeat, Message::Ping(_)) {
+                    assert!(matches!(ws.read().unwrap(), Message::Pong(_)));
+                }
+            }
+        }
+        for line in events {
+            ws.send(Message::Text(line.into())).unwrap();
+        }
+    });
+    let cfg = private_config(&endpoint).with_resilience(ResilienceConfig {
+        max_retries: 0,
+        stream_idle_timeout: Some(STALL),
+        attempt_timeout: None,
+        ..ResilienceConfig::unbounded()
+    });
+    let mut session = OpenAIResponsesAdapter::new(cfg)
+        .unwrap()
+        .start_session(SessionConfig::new("session"))
+        .await
+        .unwrap();
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    finished(&drain(&mut turn).await.unwrap());
+    peer.join().unwrap();
+}
+
 #[tokio::test]
 async fn slow_progressing_stream_outlives_progress_gap() {
     let (endpoint, peer) = server(|listener| {
@@ -2514,6 +2609,9 @@ async fn unbounded_websocket_recovers_disconnects_and_idle_on_fresh_sockets() {
         {
             stalled.send(Message::Text(line.into())).unwrap();
         }
+        // A final heartbeat resets the idle timer but must not disable it.
+        stalled.send(Message::Ping(Default::default())).unwrap();
+        assert!(matches!(stalled.read().unwrap(), Message::Pong(_)));
         let mut replacement = socket(&listener);
         assert_eq!(receive(&mut replacement), original);
         success(&mut replacement);

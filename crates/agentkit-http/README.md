@@ -69,8 +69,10 @@ control of replay safety; configuring resilience on `Http` alone does not replay
 requests.
 
 Use `ResilienceConfig::unbounded()` for unattended inference. It removes the total
-wall-clock limit while retaining attempt and idle timeouts. Supply cancellation to
-stop persistent failures. Set `max_retries` to impose an independent retry count.
+wall-clock limit. By default, streams can run for as long as data arrives within
+each five-minute idle window. Set `attempt_timeout` to cap individual attempts,
+including active streams, or `max_retries` to limit retries. Supply cancellation
+to stop persistent failures.
 
 ## Bring your own client
 

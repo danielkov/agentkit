@@ -383,7 +383,6 @@ struct StreamingState {
     integrity: TruncatedStreamDetector,
     replay: Option<StreamReplay>,
     replacement: Option<Replacement>,
-    progress_started: Option<Instant>,
     postprocess: PostprocessResponse,
 }
 
@@ -418,7 +417,6 @@ impl CompletionsTurn {
                 integrity,
                 replay,
                 replacement: None,
-                progress_started: None,
                 postprocess,
             })),
         }
@@ -610,7 +608,9 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
         loop {
             match run_bounded(
                 authentication.authenticate(previous),
-                self.attempt_timeout(),
+                self.resilience
+                    .as_ref()
+                    .map(|config| config.attempt_timeout.unwrap_or(Duration::from_secs(30))),
                 self.deadline.as_ref(),
                 operation,
             )
@@ -690,14 +690,26 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
         &self,
         request: agentkit_http::HttpRequest,
     ) -> Result<HttpResponse, HttpError> {
-        let timeout = self.attempt_timeout();
-        run_bounded(
+        // Header setup is independent of the idle window between SSE chunks.
+        let setup = self
+            .resilience
+            .as_ref()
+            .map(|config| config.attempt_timeout.unwrap_or(Duration::from_secs(300)));
+        let started = Instant::now();
+        let response = run_bounded(
             self.client.execute(request),
-            timeout,
+            setup,
             self.deadline.as_ref(),
             "HTTP request attempt",
         )
-        .await
+        .await?;
+        if response.status().is_success()
+            && self.provider.streaming()
+            && let Some(timeout) = self.attempt_timeout()
+        {
+            return Ok(response.with_attempt_timeout(started, timeout));
+        }
+        Ok(response)
     }
 
     async fn read_response_text(&self, response: HttpResponse) -> Result<String, HttpError> {
@@ -1091,7 +1103,6 @@ impl ModelTurn for CompletionsTurn {
                 if state.replacement.is_none()
                     && let Some(event) = state.pending.pop_front()
                 {
-                    state.progress_started = None;
                     state.visible_output = true;
                     return Ok(Some(event));
                 }
@@ -1124,7 +1135,6 @@ impl ModelTurn for CompletionsTurn {
                         break;
                     }
                     if let Some(ev) = state.pending.pop_front() {
-                        state.progress_started = None;
                         state.visible_output = true;
                         out.push_back(ev);
                     }
@@ -1168,7 +1178,6 @@ async fn next_streaming_event(
         integrity,
         replay,
         replacement,
-        progress_started,
         postprocess,
     } = state;
     loop {
@@ -1181,14 +1190,12 @@ async fn next_streaming_event(
             (*body, *integrity) = result?;
             *decoder = SseDecoder::new();
             *translator = EventTranslator::new();
-            *progress_started = None;
             *eof = false;
             if std::mem::take(visible_output) {
                 return Ok(Some(ModelTurnEvent::ResponseAttemptSuperseded));
             }
         }
         if let Some(event) = pending.pop_front() {
-            *progress_started = None;
             *visible_output = true;
             return Ok(Some(event));
         }
@@ -1196,28 +1203,16 @@ async fn next_streaming_event(
             return Ok(None);
         }
 
-        // SSE comments and empty deltas do not count as model progress. Check
-        // elapsed time explicitly even when the body is continuously ready.
-        let remaining = idle_timeout.map(|timeout| {
-            timeout.saturating_sub(progress_started.get_or_insert_with(Instant::now).elapsed())
-        });
-        let chunk = if remaining == Some(Duration::ZERO) {
-            Err(HttpError::Timeout {
-                operation: "completions stream progress",
-                timeout: idle_timeout.unwrap(),
-            })
-        } else {
-            idle_timer
-                .next_chunk(body, remaining, deadline.as_ref())
-                .await
-        };
-
+        let chunk = idle_timer
+            .next_chunk(body, *idle_timeout, deadline.as_ref())
+            .await;
         let failure = match chunk {
             Ok(Some(bytes)) => {
                 integrity.observe(&bytes);
                 let events = decoder.feed_bytes(&bytes).map_err(|e| {
                     LoopError::Provider(format!("invalid UTF-8 in completions stream: {e}"))
                 })?;
+                decoder.check_pending_record()?;
                 for sse in events {
                     translator
                         .handle_into(&sse, postprocess, pending)

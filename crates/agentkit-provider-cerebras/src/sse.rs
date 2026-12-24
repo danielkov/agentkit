@@ -28,6 +28,18 @@ pub(crate) struct SseDecoder {
 }
 
 impl SseDecoder {
+    // Heartbeats may continue indefinitely. Only the undelimited tail can
+    // accumulate across reads; completed records don't consume this allowance.
+    pub(crate) fn check_pending_record(&self) -> Result<(), agentkit_loop::LoopError> {
+        const MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
+        if self.buffer.len() - self.read_pos > MAX_PENDING_BYTES {
+            return Err(agentkit_loop::LoopError::Provider(
+                "unfinished SSE record exceeds 16 MiB".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn new() -> Self {
         Self::default()
     }
@@ -249,6 +261,21 @@ fn parse_record(record: &str) -> Option<SseEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_unfinished_records_accumulate_across_reads() {
+        let mut decoder = SseDecoder::new();
+        let chunk = vec![b'x'; 1024 * 1024];
+        for _ in 0..17 {
+            decoder.feed_bytes(&chunk).unwrap();
+            decoder.feed_bytes(b"\n\n").unwrap();
+            decoder.check_pending_record().unwrap();
+        }
+        for _ in 0..17 {
+            decoder.feed_bytes(&chunk).unwrap();
+        }
+        assert!(decoder.check_pending_record().is_err());
+    }
 
     #[test]
     fn preserves_terminal_record_before_invalid_utf8() {
