@@ -165,7 +165,8 @@ progress for those optional bounds.
 
 After an HTTP terminal event, the adapter validates trailing frames and waits for
 EOF for at most 30 seconds, subject to any shorter configured deadlines. Comments
-cannot extend this drain. Missing EOF at the deadline is a protocol error.
+cannot extend this drain. If EOF does not arrive, normal timeout recovery and replay
+safety checks apply. Invalid trailing data is still a protocol error.
 
 The optional [live continuation suite](../../docs/live-responses-websocket.md)
 verifies incremental wire requests and server acceptance using environment credentials.

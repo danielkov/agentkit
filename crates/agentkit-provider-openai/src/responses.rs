@@ -866,9 +866,6 @@ impl OpenAIResponsesTurn {
                                 .stall_remaining(&self.context.config)
                                 .is_some_and(|remaining| remaining.is_zero())
                             {
-                                if attempt.decoder.state.terminal {
-                                    return Err(local_error(ProviderFailureReason::Protocol));
-                                }
                                 Err(AttemptFailure {
                                     error: Box::new(local_error(
                                         ProviderFailureReason::IdleTimeout,
@@ -7997,6 +7994,8 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
         });
         let config =
             OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(ResilienceConfig {
+                max_retries: 1,
+                max_backoff: Duration::ZERO,
                 stream_idle_timeout: Some(Duration::from_millis(100)),
                 ..ResilienceConfig::unbounded()
             });
@@ -8020,10 +8019,10 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
         .await
         .expect("comments extended the terminal drain");
         assert_eq!(
-            error.provider_failure().unwrap().reason,
-            ProviderFailureReason::Protocol
+            error.provider_failure().unwrap().last_attempt_reason,
+            Some(ProviderFailureReason::IdleTimeout)
         );
-        assert_eq!(client.requests.load(Ordering::SeqCst), 1);
+        assert_eq!(client.requests.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
