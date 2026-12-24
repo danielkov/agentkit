@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use bytes::{Bytes, BytesMut};
 use futures_util::{FutureExt, StreamExt, stream::BoxStream};
 use http::{HeaderMap, StatusCode};
@@ -38,6 +40,31 @@ impl HttpResponse {
             final_url,
             body,
         }
+    }
+
+    /// Apply a caller-supplied attempt deadline to the remaining body. Start
+    /// timing at the send, so receiving headers or dropping a read future
+    /// cannot grant the same attempt a second window.
+    pub fn with_attempt_timeout(mut self, started: Instant, timeout: Duration) -> Self {
+        let mut body = self.body;
+        let mut expiry = Box::pin(async move {
+            crate::sleep(timeout.saturating_sub(started.elapsed())).await;
+        });
+        let mut expired = false;
+        self.body = Box::pin(futures_util::stream::poll_fn(move |cx| {
+            if expired {
+                return std::task::Poll::Ready(None);
+            }
+            if started.elapsed() >= timeout || expiry.as_mut().poll(cx).is_ready() {
+                expired = true;
+                return std::task::Poll::Ready(Some(Err(HttpError::Timeout {
+                    operation: "HTTP request attempt",
+                    timeout,
+                })));
+            }
+            body.as_mut().poll_next(cx)
+        }));
+        self
     }
 
     pub fn status(&self) -> StatusCode {
@@ -198,6 +225,25 @@ impl HttpResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn expired_attempt_stops_even_a_ready_body() {
+        let mut body = HttpResponse::new(
+            StatusCode::OK,
+            HeaderMap::new(),
+            String::new(),
+            Box::pin(futures_util::stream::repeat_with(|| {
+                Ok(Bytes::from_static(b": ping"))
+            })),
+        )
+        .with_attempt_timeout(Instant::now(), Duration::ZERO)
+        .bytes_stream();
+        assert!(matches!(
+            body.next().await,
+            Some(Err(HttpError::Timeout { .. }))
+        ));
+        assert!(body.next().await.is_none());
+    }
 
     #[tokio::test]
     async fn response_bytes_and_text_handle_empty_single_and_multi_chunk_bodies() {

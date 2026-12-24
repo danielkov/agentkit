@@ -38,7 +38,7 @@ mod usage;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agentkit_core::TurnCancellation;
 use agentkit_http::{
@@ -309,18 +309,26 @@ impl ReplayRequest {
         if let Ok(mut tracker) = self.tracker.lock() {
             tracker.accounting.attempts += 1;
         }
-        // Until headers arrive there is no response body for StreamIdleTimer to watch.
-        let timeout = self
+        // Header setup is independent of the idle window between SSE chunks.
+        let setup = self
             .resilience
             .as_ref()
-            .and_then(|config| config.attempt_timeout.or(config.stream_idle_timeout));
-        run_bounded(
+            .map(|config| config.attempt_timeout.unwrap_or(Duration::from_secs(300)));
+        let started = Instant::now();
+        let response = run_bounded(
             self.client.execute(request),
-            timeout,
+            setup,
             self.deadline.as_ref(),
             "HTTP request attempt",
         )
-        .await
+        .await?;
+        if response.status().is_success()
+            && self.config.streaming
+            && let Some(timeout) = self.attempt_timeout()
+        {
+            return Ok(response.with_attempt_timeout(started, timeout));
+        }
+        Ok(response)
     }
 
     async fn inspect_rejection(
@@ -1639,6 +1647,42 @@ mod tests {
             Some(ModelTurnEvent::ResponseAttemptSuperseded)
         ));
         assert_eq!(client.calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn comments_do_not_extend_explicit_attempt_budget() {
+        let comments = stream::iter(0..10).then(|_| async {
+            resilience_sleep(Duration::from_millis(5)).await;
+            Ok(Bytes::from_static(b": ping\n\n"))
+        });
+        let client = Arc::new(SequenceClient::new(vec![Ok(HttpResponse::new(
+            StatusCode::OK,
+            HeaderMap::new(),
+            "https://example.test".into(),
+            Box::pin(comments),
+        ))]));
+        let config = GeminiConfig::new("k", "gemini-2.5-flash")
+            .unwrap()
+            .with_resilience(ResilienceConfig {
+                max_retries: 0,
+                attempt_timeout: Some(Duration::from_millis(20)),
+                ..ResilienceConfig::unbounded()
+            });
+        let mut session = GeminiAdapter::with_client(config, Http::from_arc(client))
+            .start_session(SessionConfig::new("session"))
+            .await
+            .unwrap();
+        let mut turn = session
+            .begin_turn(sample_turn_request(), None)
+            .await
+            .unwrap();
+        let err = turn.next_event(None).await.unwrap_err();
+        let failure = err.provider_failure().unwrap();
+        assert_eq!(failure.reason, ProviderFailureReason::RetryExhausted);
+        assert_eq!(
+            failure.last_attempt_reason,
+            Some(ProviderFailureReason::AttemptTimeout)
+        );
     }
 
     #[tokio::test]

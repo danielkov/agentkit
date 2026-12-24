@@ -150,7 +150,7 @@ WebSocket retries are intentionally more conservative than HTTP retries:
 
 Request, per-attempt, aggregate wire, field, and item bounds remain in force.
 Frame/message sizes are bounded before JSON decoding; binary messages are
-rejected and heartbeats count toward the aggregate wire limit. WebSocket upgrade
+rejected and heartbeats count toward both attempt and turn limits. WebSocket upgrade
 and send operations have a 30-second ceiling; configured attempt, idle, logical
 retry-budget and cancellation bounds also apply. As with HTTP, configure
 `with_resilience` to set stream idle and whole-turn deadlines.
@@ -162,6 +162,10 @@ or pong frames. To additionally bound the time to the first progress event or
 between events, opt into `with_progress_timeouts`. Only `response.*` events other
 than `response.queued`, `response.in_progress` and `response.metadata` count as
 progress for those optional bounds.
+
+After an HTTP terminal event, the adapter validates trailing frames and waits for
+EOF for at most 30 seconds, subject to any shorter configured deadlines. Comments
+cannot extend this drain. Missing EOF at the deadline is a protocol error.
 
 The optional [live continuation suite](../../docs/live-responses-websocket.md)
 verifies incremental wire requests and server acceptance using environment credentials.

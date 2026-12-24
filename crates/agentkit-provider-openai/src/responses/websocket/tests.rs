@@ -2431,6 +2431,46 @@ fn both_responses_profiles_leave_progress_deadlines_opt_in() {
 }
 
 #[tokio::test]
+async fn control_and_data_frames_share_the_attempt_wire_budget() {
+    let data_bytes: usize = SUCCESS
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(str::len)
+        .sum();
+    // Two empty control frames occupy four bytes. Allow the exact boundary,
+    // then reject the same exchange one byte below it with ample turn budget.
+    for allowance in [4, 3] {
+        let (endpoint, peer) = server(|listener| {
+            let mut ws = socket(&listener);
+            receive(&mut ws);
+            ws.send(Message::Ping(Default::default())).unwrap();
+            assert!(matches!(ws.read().unwrap(), Message::Pong(_)));
+            ws.send(Message::Pong(Default::default())).unwrap();
+            success(&mut ws);
+        });
+        let mut cfg = private_config(&endpoint);
+        cfg.limits.max_attempt_bytes = data_bytes + allowance;
+        cfg.limits.max_text_bytes = data_bytes;
+        let mut session = OpenAIResponsesAdapter::new(cfg)
+            .unwrap()
+            .start_session(SessionConfig::new("session"))
+            .await
+            .unwrap();
+        let mut turn = session.begin_turn(request(), None).await.unwrap();
+        let result = drain(&mut turn).await;
+        if allowance == 4 {
+            finished(&result.unwrap());
+        } else {
+            assert_eq!(
+                result.unwrap_err().provider_failure().unwrap().reason,
+                ProviderFailureReason::Protocol
+            );
+        }
+        peer.join().unwrap();
+    }
+}
+
+#[tokio::test]
 async fn server_heartbeats_keep_an_attempt_alive_without_model_output() {
     let (endpoint, peer) = server(|listener| {
         let mut ws = socket(&listener);

@@ -392,6 +392,7 @@ impl IdlePollState {
 /// caller tightens the timeout.
 #[derive(Default)]
 pub struct StreamIdleTimer {
+    ready_reads: u8,
     delay: Option<(Instant, Delay)>,
     waker: Option<(std::sync::Arc<ForwardWaker>, std::task::Waker)>,
     pending_chunk: Option<(ChunkPollKey, IdlePollState)>,
@@ -416,11 +417,7 @@ impl std::fmt::Debug for StreamIdleTimer {
 impl StreamIdleTimer {
     /// Creates an unarmed idle timer ready for reuse across stream chunks.
     pub fn new() -> Self {
-        Self {
-            delay: None,
-            waker: None,
-            pending_chunk: None,
-        }
+        Self::default()
     }
 
     /// Reads the next chunk from `body`, enforcing `idle_timeout` and
@@ -453,6 +450,17 @@ impl StreamIdleTimer {
         }
     }
 
+    // Always-ready streams (including comment-only SSE) must return control
+    // to the executor so cancellation can run even without a timer firing.
+    fn yield_to_executor(&mut self, cx: &mut std::task::Context<'_>) -> bool {
+        if self.ready_reads == 64 {
+            self.ready_reads = 0;
+            cx.waker().wake_by_ref();
+            return true;
+        }
+        false
+    }
+
     /// Polls the next chunk from `body` in place, enforcing `idle_timeout` and
     /// `deadline` while reusing the underlying timer registration across polls.
     pub fn poll_next_chunk(
@@ -462,6 +470,9 @@ impl StreamIdleTimer {
         idle_timeout: Option<Duration>,
         deadline: Option<&LogicalDeadline>,
     ) -> std::task::Poll<Result<Option<Bytes>, HttpError>> {
+        if self.yield_to_executor(cx) {
+            return std::task::Poll::Pending;
+        }
         let key = ChunkPollKey::new(body, idle_timeout, deadline);
         if self
             .pending_chunk
@@ -480,8 +491,10 @@ impl StreamIdleTimer {
         };
         if let std::task::Poll::Ready(item) = Stream::poll_next(std::pin::Pin::new(body), cx) {
             self.reset_pending();
+            self.ready_reads += 1;
             return std::task::Poll::Ready(item.transpose());
         }
+        self.ready_reads = 0;
         let mut state = match self.pending_chunk.take() {
             Some((_, state)) => state,
             None => match prepared {
@@ -626,7 +639,10 @@ impl StreamIdleTimer {
         futures_util::pin_mut!(operation);
         let mut detach_guard = DetachWakerOnDrop(None);
 
-        futures_util::future::poll_fn(|cx| {
+        let result = futures_util::future::poll_fn(|cx| {
+            if self.yield_to_executor(cx) {
+                return std::task::Poll::Pending;
+            }
             if !timer_first && let std::task::Poll::Ready(result) = operation.as_mut().poll(cx) {
                 return std::task::Poll::Ready(result);
             }
@@ -653,7 +669,9 @@ impl StreamIdleTimer {
 
             std::task::Poll::Pending
         })
-        .await
+        .await;
+        self.ready_reads += 1;
+        result
     }
 }
 
@@ -765,6 +783,33 @@ impl TruncatedStreamDetector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ready_heartbeats_yield_to_cancellation() {
+        for websocket in [false, true] {
+            let mut timer = StreamIdleTimer::new();
+            let mut body: BodyStream = Box::pin(futures_util::stream::repeat_with(|| {
+                Ok(Bytes::from_static(b": ping\n\n"))
+            }));
+            let consume = async {
+                for _ in 0..4096 {
+                    if websocket {
+                        timer
+                            .run_bounded_timer_first(async { Ok(()) }, None, None, "heartbeat")
+                            .await
+                            .unwrap();
+                    } else {
+                        timer.next_chunk(&mut body, None, None).await.unwrap();
+                    }
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = consume => panic!("always-ready stream monopolized the executor"),
+                _ = tokio::task::yield_now() => {}
+            }
+        }
+    }
 
     #[tokio::test]
     async fn unbounded_budget_preserves_attempt_limits_without_a_deadline_timer() {

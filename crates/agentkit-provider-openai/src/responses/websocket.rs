@@ -106,6 +106,7 @@ impl Drop for Lease {
 
 pub(super) struct Connection {
     stream: WebSocketStream<reqwest::Upgraded>,
+    pong_pending: bool,
     auth_headers: HeaderMap,
     binding: Option<String>,
     completed_ids: BTreeSet<String>,
@@ -486,6 +487,15 @@ impl Connection {
     }
 
     pub(super) async fn recv(&mut self) -> Result<Option<LiveChunk>, HttpError> {
+        // Deliver the Ping first. Flush tungstenite's queued Pong under the next
+        // read's fresh idle window, still subject to cancellation and deadlines.
+        if self.pong_pending {
+            self.stream
+                .flush()
+                .await
+                .map_err(|_| HttpError::Body("WebSocket pong failed".into()))?;
+            self.pong_pending = false;
+        }
         // Return one frame per read. Include the two-byte control header in the
         // aggregate wire budget so even empty heartbeats consume space.
         match self.stream.next().await {
@@ -499,10 +509,7 @@ impl Connection {
                 Ok(Some(LiveChunk::Data(agentkit_http::Bytes::from(text))))
             }
             Some(Ok(Message::Ping(payload))) => {
-                self.stream
-                    .flush()
-                    .await
-                    .map_err(|_| HttpError::Body("WebSocket pong failed".into()))?;
+                self.pong_pending = true;
                 Ok(Some(LiveChunk::Heartbeat(payload.len() + 2)))
             }
             Some(Ok(Message::Pong(payload))) => Ok(Some(LiveChunk::Heartbeat(payload.len() + 2))),
@@ -851,6 +858,7 @@ async fn connect(
         .write_buffer_size(0);
     Ok(Some(Box::new(Connection {
         stream: WebSocketStream::from_raw_socket(socket, Role::Client, Some(config)).await,
+        pong_pending: false,
         auth_headers: context.auth.headers().clone(),
         binding: context.auth.binding().map(str::to_owned),
         completed_ids: BTreeSet::new(),

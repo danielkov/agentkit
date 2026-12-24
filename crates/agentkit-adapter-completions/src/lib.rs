@@ -31,7 +31,7 @@ mod resilience_tests;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agentkit_core::{MetadataMap, TurnCancellation, Usage};
 use agentkit_http::{
@@ -690,18 +690,26 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
         &self,
         request: agentkit_http::HttpRequest,
     ) -> Result<HttpResponse, HttpError> {
-        // Until headers arrive there is no response body for StreamIdleTimer to watch.
-        let timeout = self
+        // Header setup is independent of the idle window between SSE chunks.
+        let setup = self
             .resilience
             .as_ref()
-            .and_then(|config| config.attempt_timeout.or(config.stream_idle_timeout));
-        run_bounded(
+            .map(|config| config.attempt_timeout.unwrap_or(Duration::from_secs(300)));
+        let started = Instant::now();
+        let response = run_bounded(
             self.client.execute(request),
-            timeout,
+            setup,
             self.deadline.as_ref(),
             "HTTP request attempt",
         )
-        .await
+        .await?;
+        if response.status().is_success()
+            && self.provider.streaming()
+            && let Some(timeout) = self.attempt_timeout()
+        {
+            return Ok(response.with_attempt_timeout(started, timeout));
+        }
+        Ok(response)
     }
 
     async fn read_response_text(&self, response: HttpResponse) -> Result<String, HttpError> {
@@ -1204,6 +1212,7 @@ async fn next_streaming_event(
                 let events = decoder.feed_bytes(&bytes).map_err(|e| {
                     LoopError::Provider(format!("invalid UTF-8 in completions stream: {e}"))
                 })?;
+                decoder.check_pending_record()?;
                 for sse in events {
                     translator
                         .handle_into(&sse, postprocess, pending)

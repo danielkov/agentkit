@@ -42,7 +42,7 @@ mod stream;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agentkit_core::TurnCancellation;
 use agentkit_http::{
@@ -267,6 +267,7 @@ pub(crate) struct RequestExecutor {
     authentication_attempt: Arc<Mutex<Option<AuthenticationAttempt>>>,
     reauthenticated: Arc<AtomicBool>,
     inference: bool,
+    streaming: bool,
     resilience: Option<ResilienceConfig>,
     deadline: Option<LogicalDeadline>,
     retries_used: Arc<AtomicUsize>,
@@ -287,13 +288,15 @@ impl RequestExecutor {
             authentication_attempt: Arc::new(Mutex::new(None)),
             reauthenticated: Arc::new(AtomicBool::new(false)),
             inference: false,
+            streaming: false,
             resilience,
             deadline,
             retries_used: Arc::new(AtomicUsize::new(0)),
         }
     }
 
-    fn for_inference(mut self) -> Self {
+    fn for_inference(mut self, streaming: bool) -> Self {
+        self.streaming = streaming;
         self.inference = true;
         self
     }
@@ -403,18 +406,26 @@ impl RequestExecutor {
         &self,
         request: agentkit_http::HttpRequest,
     ) -> Result<HttpResponse, HttpError> {
-        // Until headers arrive there is no response body for StreamIdleTimer to watch.
-        let timeout = self
+        // Header setup is independent of the idle window between SSE chunks.
+        let setup = self
             .resilience
             .as_ref()
-            .and_then(|config| config.attempt_timeout.or(config.stream_idle_timeout));
-        run_bounded(
+            .map(|config| config.attempt_timeout.unwrap_or(Duration::from_secs(300)));
+        let started = Instant::now();
+        let response = run_bounded(
             self.client.execute(request),
-            timeout,
+            setup,
             self.deadline.as_ref(),
             "HTTP request attempt",
         )
-        .await
+        .await?;
+        if response.status().is_success()
+            && self.streaming
+            && let Some(timeout) = self.attempt_timeout()
+        {
+            return Ok(response.with_attempt_timeout(started, timeout));
+        }
+        Ok(response)
     }
 
     async fn read_response_vec(&self, response: HttpResponse) -> Result<Vec<u8>, HttpError> {
@@ -865,7 +876,7 @@ impl ModelSession for CerebrasSession {
                     config.authentication.clone(),
                     config.resilience.clone(),
                 )
-                .for_inference(),
+                .for_inference(config.streaming),
                 config: config.clone(),
                 body,
                 content_type,
@@ -1121,6 +1132,7 @@ async fn next_streaming_event(
                 let records = decoder.feed_bytes(&bytes).map_err(|e| {
                     LoopError::Provider(format!("invalid UTF-8 in Cerebras stream: {e}"))
                 })?;
+                decoder.check_pending_record()?;
                 for sse in records {
                     translator
                         .handle_into(&sse, pending)
@@ -1349,7 +1361,7 @@ mod tests {
                 ..ResilienceConfig::unbounded()
             }),
         )
-        .for_inference();
+        .for_inference(false);
         let response = executor
             .execute(|| http.post("https://example.test/chat/completions"))
             .await
@@ -1495,17 +1507,38 @@ mod tests {
     }
 
     async fn fault_turn(idle: Option<Duration>) -> CerebrasTurn {
+        fault_turn_with_policy(ResilienceConfig {
+            stream_idle_timeout: idle,
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+            ..ResilienceConfig::unbounded()
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn attempt_deadline_runs_before_first_body_poll() {
+        let mut turn = fault_turn_with_policy(ResilienceConfig {
+            max_retries: 0,
+            attempt_timeout: Some(Duration::from_millis(20)),
+            ..ResilienceConfig::unbounded()
+        })
+        .await;
+        resilience_sleep(Duration::from_millis(30)).await;
+        let error = turn.next_event(None).await.unwrap_err();
+        assert!(
+            error.to_string().contains("HTTP request attempt timed out"),
+            "{error}"
+        );
+    }
+
+    async fn fault_turn_with_policy(policy: ResilienceConfig) -> CerebrasTurn {
         let adapter = CerebrasAdapter::with_client(
             CerebrasConfig::new("key", "model").unwrap(),
             Http::from_arc(Arc::new(StreamFaults(AtomicUsize::new(0)))),
         )
         .unwrap()
-        .with_resilience(ResilienceConfig {
-            stream_idle_timeout: idle,
-            initial_backoff: Duration::ZERO,
-            max_backoff: Duration::ZERO,
-            ..ResilienceConfig::unbounded()
-        });
+        .with_resilience(policy);
         let mut session = adapter
             .start_session(SessionConfig::new("session").with_response_attempt_supersession())
             .await

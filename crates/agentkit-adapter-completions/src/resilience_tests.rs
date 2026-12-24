@@ -836,6 +836,68 @@ fn authentication_and_refresh_timeouts_share_retry_budget() {
 }
 
 #[test]
+fn replacement_after_heartbeat_timeout_gets_a_fresh_attempt_budget() {
+    use futures_util::StreamExt;
+    block_on(async {
+        let comments = stream::iter(0..10).then(|_| async {
+            resilience_sleep(Duration::from_millis(5)).await;
+            Ok(Bytes::from_static(b": ping\n\n"))
+        });
+        let done = || stream::once(async { Ok(Bytes::from_static(b"data: [DONE]\n\n")) });
+        let client = Arc::new(FaultClient(std::sync::Mutex::new(VecDeque::from([
+            Ok(Box::pin(comments.chain(done())) as BodyStream),
+            Ok(Box::pin(done()) as BodyStream),
+        ]))));
+        let adapter = CompletionsAdapter::with_client(STREAMING, Http::from_arc(client.clone()))
+            .with_resilience(ResilienceConfig {
+                max_retries: 1,
+                initial_backoff: Duration::ZERO,
+                attempt_timeout: Some(Duration::from_millis(20)),
+                ..ResilienceConfig::unbounded()
+            });
+        let mut session = adapter
+            .start_session(SessionConfig::new("session"))
+            .await
+            .unwrap();
+        let mut turn = session.begin_turn(turn_request(), None).await.unwrap();
+        assert!(matches!(
+            turn.next_event(None).await.unwrap(),
+            Some(ModelTurnEvent::Finished(_))
+        ));
+        assert!(client.0.lock().unwrap().is_empty());
+    });
+}
+
+#[test]
+fn stream_idle_timeout_does_not_limit_response_headers() {
+    struct DelayedHeaders;
+    #[async_trait]
+    impl HttpClient for DelayedHeaders {
+        async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+            resilience_sleep(Duration::from_millis(20)).await;
+            Ok(HttpResponse::new(
+                StatusCode::OK,
+                HeaderMap::new(),
+                request.url,
+                Box::pin(stream::empty()),
+            ))
+        }
+    }
+    block_on(async {
+        let request = replay_request(
+            Arc::new(DelayedHeaders),
+            None,
+            Some(ResilienceConfig {
+                max_retries: 0,
+                stream_idle_timeout: Some(Duration::from_millis(5)),
+                ..ResilienceConfig::unbounded()
+            }),
+        );
+        assert!(request.open_response().await.unwrap().status().is_success());
+    });
+}
+
+#[test]
 fn comments_keep_stream_alive() {
     use futures_util::StreamExt;
     block_on(async {
