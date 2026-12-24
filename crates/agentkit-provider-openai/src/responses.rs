@@ -606,6 +606,7 @@ pub struct OpenAIResponsesTurn {
     attempt: Option<LiveAttempt>,
     supersession_enabled: bool,
     attempt_output_emitted: bool,
+    unclassified_retries: usize,
     pending_reopen: bool,
     pending_delay: Duration,
     interrupted_operation: Option<ProviderFailureReason>,
@@ -693,6 +694,7 @@ impl OpenAIResponsesTurn {
             attempt: None,
             supersession_enabled,
             attempt_output_emitted: false,
+            unclassified_retries: 0,
             pending_reopen: true,
             pending_delay: Duration::ZERO,
             interrupted_operation: None,
@@ -946,11 +948,22 @@ impl OpenAIResponsesTurn {
                     && let Some(provider) = failure.error.provider_failure()
                     && provider.reason == ProviderFailureReason::ResponseFailed
                 {
-                    // Private routes tolerate unknown errors within a budget, but
-                    // only a known transient signal can justify indefinite replay.
-                    failure.retryable = transient_upstream(provider.upstream)
-                        && (failure.retryable
-                            || self.context.config.profile == OpenAIResponsesProfile::Public);
+                    // Give otherwise retryable private stream errors a finite allowance.
+                    // Known transient failures neither consume nor reset it.
+                    const MAX_UNCLASSIFIED_RETRIES: usize = 5;
+                    if self.context.config.profile == OpenAIResponsesProfile::ChatGptPrivate
+                        && failure.retryable
+                        && provider.upstream == ProviderClassification::default()
+                    {
+                        if self.unclassified_retries >= MAX_UNCLASSIFIED_RETRIES {
+                            return Err(local_error(ProviderFailureReason::RetryExhausted));
+                        }
+                        self.unclassified_retries += 1;
+                    } else {
+                        failure.retryable = transient_upstream(provider.upstream)
+                            && (failure.retryable
+                                || self.context.config.profile == OpenAIResponsesProfile::Public);
+                    }
                 }
                 // Retry transient failures on a fresh socket with the authoritative
                 // full request, even when the error cannot be correlated. Correlation

@@ -1017,7 +1017,35 @@ async fn unbounded_sse_recovers_empty_partial_and_accepted_disconnects() {
 }
 
 #[tokio::test]
-async fn unbounded_policy_stops_on_permanent_or_unclassified_rejections() {
+async fn unbounded_private_stream_limits_unclassified_retries_across_transient_failures() {
+    let unknown = "data: {\"type\":\"error\",\"error\":{\"code\":\"unknown_error\"}}\n\n";
+    let mut responses = vec![wire(StatusCode::OK, unknown); 6];
+    responses.insert(3, wire(StatusCode::OK, OVERLOADED));
+    let (mut session, _, client) = observed(
+        OpenAIResponsesConfig::chatgpt_private("gpt-test", "secret").with_resilience(
+            ResilienceConfig {
+                initial_backoff: Duration::ZERO,
+                max_backoff: Duration::ZERO,
+                ..ResilienceConfig::unbounded()
+            },
+        ),
+        responses,
+    )
+    .await;
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    let error = finish(&mut turn).await.unwrap_err();
+    let failure = error.provider_failure().unwrap();
+    assert_eq!(failure.reason, ProviderFailureReason::RetryExhausted);
+    assert_eq!(
+        failure.last_attempt_reason,
+        Some(ProviderFailureReason::ResponseFailed)
+    );
+    assert_eq!(failure.accounting.attempts, 7);
+    assert_eq!(client.requests.lock().unwrap().len(), 7);
+}
+
+#[tokio::test]
+async fn unbounded_policy_stops_on_permanent_rejections() {
     for (status, body) in [
         (
             StatusCode::TOO_MANY_REQUESTS,
@@ -1026,7 +1054,7 @@ async fn unbounded_policy_stops_on_permanent_or_unclassified_rejections() {
         (StatusCode::NOT_FOUND, ""),
         (
             StatusCode::OK,
-            "data: {\"type\":\"error\",\"error\":{\"code\":\"unknown_error\"}}\n\n",
+            "data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_custom_input\"}}\n\n",
         ),
         (
             StatusCode::OK,

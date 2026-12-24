@@ -2591,6 +2591,44 @@ async fn websocket_context_length_rejection_is_typed_and_payload_free() {
 }
 
 #[tokio::test]
+async fn unbounded_private_websocket_recovers_unclassified_response_failure() {
+    let (endpoint, peer) = server(|listener| {
+        let mut first = socket(&listener);
+        let original = receive(&mut first);
+        created(&mut first);
+        first
+            .send(Message::Text(
+                json!({
+                    "type":"response.failed", "sequence_number":2,
+                    "response":{"id":"stalled", "error":{"code":"unknown_error"}}
+                })
+                .to_string()
+                .into(),
+            ))
+            .unwrap();
+        let mut replacement = socket(&listener);
+        assert_eq!(receive(&mut replacement), original);
+        success(&mut replacement);
+    });
+    let cfg = private_config(&endpoint)
+        .with_websocket_no_proxy(true)
+        .with_resilience(ResilienceConfig {
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+            ..ResilienceConfig::unbounded()
+        });
+    let mut session = OpenAIResponsesAdapter::new(cfg)
+        .unwrap()
+        .start_session(SessionConfig::new("session"))
+        .await
+        .unwrap();
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    finished(&drain(&mut turn).await.unwrap());
+    assert_eq!(turn.context.tracker.snapshot().attempts, 2);
+    peer.join().unwrap();
+}
+
+#[tokio::test]
 async fn unbounded_websocket_recovers_disconnects_and_idle_on_fresh_sockets() {
     let (endpoint, peer) = server(move |listener| {
         let mut first = socket(&listener);
