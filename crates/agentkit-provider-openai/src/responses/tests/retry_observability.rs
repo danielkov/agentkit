@@ -103,6 +103,65 @@ async fn initial_retries_are_live_before_begin_turn_returns_and_cancelled_wait_i
     assert!(!serde_json::to_string(&*events).unwrap().contains("SECRET"));
 }
 
+fn capture_http(
+    session: &mut OpenAIResponsesSession,
+) -> Arc<Mutex<Vec<agentkit_http::RetryObservation>>> {
+    let observations = Arc::new(Mutex::new(Vec::new()));
+    let captured = observations.clone();
+    session.client = session.client.clone().with_retry_observer(move |event| {
+        captured.lock().unwrap().push(event);
+    });
+    observations
+}
+
+#[tokio::test]
+async fn http_replays_distinguish_clean_eof_from_explicit_provider_failure() {
+    let (mut session, _, _) = observed(
+        OpenAIResponsesConfig::chatgpt_private("private-model", "SECRET")
+            .with_resilience(policy(2)),
+        vec![
+            wire(StatusCode::OK, ""),
+            wire(StatusCode::OK, OVERLOADED),
+            wire(StatusCode::OK, OVERLOADED),
+        ],
+    )
+    .await;
+    let observations = capture_http(&mut session);
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    finish(&mut turn).await.unwrap_err();
+    let observations = observations.lock().unwrap();
+    assert_eq!(observations.len(), 2);
+    assert_eq!(observations[0].cause, RetryCause::TruncatedStream);
+    assert_eq!(observations[1].cause, RetryCause::ProviderFailure);
+}
+
+#[tokio::test]
+async fn failed_immediate_refresh_reports_only_the_terminal_http_rejection() {
+    let config = OpenAIResponsesConfig::new("secret", "gpt-test").with_authentication_provider(
+        BindingChangingAuth {
+            calls: Arc::new(AtomicUsize::new(0)),
+        },
+    );
+    let mut response = wire(StatusCode::UNAUTHORIZED, "");
+    response
+        .headers
+        .insert("x-request-id", HeaderValue::from_static("req_immediate"));
+    let (mut session, _, client) = observed(config, vec![response]).await;
+    let observations = capture_http(&mut session);
+    assert!(session.begin_turn(request(), None).await.is_err());
+    assert_eq!(client.requests.lock().unwrap().len(), 1);
+    let observations = observations.lock().unwrap();
+    assert_eq!(observations.len(), 1);
+    assert_eq!(observations[0].retry_number, None);
+    let RetryCause::HttpRejection(rejection) = &observations[0].cause else {
+        panic!("expected rejection")
+    };
+    assert_eq!(
+        rejection.provider_request_id.as_deref(),
+        Some("req_immediate")
+    );
+}
+
 #[tokio::test]
 async fn stream_exhaustion_preserves_two_classification_layers_and_is_finalized_once() {
     let (mut session, events, client) = observed(
@@ -1467,12 +1526,16 @@ async fn later_unauthorized_reopens_refresh_the_rejected_grant_within_retry_cap(
         let config = OpenAIResponsesConfig::new("secret", "gpt-test")
             .with_authentication_provider(Grants { change_binding })
             .with_resilience(policy(retries));
+        let mut later = wire(StatusCode::UNAUTHORIZED, "");
+        later
+            .headers
+            .insert("x-request-id", HeaderValue::from_static("req_later"));
         let (mut session, _, client) = observed(
             config,
             vec![
                 wire(StatusCode::UNAUTHORIZED, ""),
                 wire(StatusCode::OK, ""),
-                wire(StatusCode::UNAUTHORIZED, ""),
+                later,
                 wire(StatusCode::OK, SUCCESS),
             ],
         )
@@ -1480,8 +1543,20 @@ async fn later_unauthorized_reopens_refresh_the_rejected_grant_within_retry_cap(
         session.client = session
             .client
             .with_retry_policy(agentkit_http::HttpRetryPolicy::AllRejections);
+        let observations = capture_http(&mut session);
         let mut turn = session.begin_turn(request(), None).await.unwrap();
         let result = finish(&mut turn).await;
+        let observations = observations.lock().unwrap();
+        if change_binding {
+            assert_eq!(observations.len(), 4);
+            assert_eq!(observations[2].retry_number, Some(1));
+            assert_eq!(observations[3].retry_number, None);
+            assert_eq!(observations[2].cause, observations[3].cause);
+            let RetryCause::HttpRejection(rejection) = &observations[3].cause else {
+                panic!("expected rejection")
+            };
+            assert_eq!(rejection.provider_request_id.as_deref(), Some("req_later"));
+        }
         let requests = client.requests.lock().unwrap();
         if let Some(reason) = expected {
             let error = result.unwrap_err();

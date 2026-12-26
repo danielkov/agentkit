@@ -640,7 +640,7 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
                     if matches!(error, HttpError::Timeout { operation: timed_out, .. } if timed_out == operation)
                         && let Some(retry) = self.reserve_retry()
                     {
-                        self.wait_before_retry(retry, None, RetryCause::Transport)
+                        self.wait_for_retry_delay(self.retry_delay(retry, None))
                             .await?;
                         continue;
                     }
@@ -802,7 +802,7 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
         &self,
         response: HttpResponse,
         config: &ResilienceConfig,
-    ) -> Result<(), LoopError> {
+    ) -> Result<HttpRejection, LoopError> {
         let status = response.status();
         let mut rejection = HttpRejection::from_response(&response);
         let headers = response.headers().clone();
@@ -829,8 +829,13 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
                 accounting: RetryAccounting::default(),
             })));
         };
-        self.wait_before_retry(retry, Some(&headers), RetryCause::HttpRejection(rejection))
-            .await
+        self.wait_before_retry(
+            retry,
+            Some(&headers),
+            RetryCause::HttpRejection(rejection.clone()),
+        )
+        .await?;
+        Ok(rejection)
     }
 
     async fn open_response(&self) -> Result<HttpResponse, LoopError> {
@@ -845,9 +850,9 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
             .filter(|_| self.client.retries_all_rejections());
         let mut refreshed = None;
         loop {
-            let authentication = match refreshed.take() {
-                Some(attempt) => Some(attempt),
-                None => self.authentication_attempt().await?,
+            let (authentication, refresh_rejection) = match refreshed.take() {
+                Some((attempt, rejection)) => (Some(attempt), Some(rejection)),
+                None => (self.authentication_attempt().await?, None),
             };
             // Preserve the original identity across retries and stream reopens.
             // None is also a binding: it cannot silently become a named account.
@@ -858,11 +863,26 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
                     .initial_binding
                     .get_or_init(|| attempt.binding().map(str::to_owned));
                 if binding.as_deref() != attempt.binding() {
+                    if let Some(rejection) = refresh_rejection {
+                        self.client.observe_rejection(self.started, rejection);
+                    }
                     return Err(provider_failure(
                         ProviderFailureReason::Authentication,
                         ProviderClassification::default(),
                     ));
                 }
+            }
+            // A reactive refresh uses no backoff reservation. Report it only once
+            // the refreshed credentials have passed the identity check.
+            if all_rejections.is_none()
+                && let Some(rejection) = refresh_rejection
+            {
+                self.client.observe_retry(
+                    self.started,
+                    self.retries_used.load(Ordering::SeqCst),
+                    Duration::ZERO,
+                    RetryCause::HttpRejection(rejection),
+                );
             }
             let mut builder = self
                 .client
@@ -890,17 +910,12 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
                             && ((proactive && all_rejections.is_some())
                                 || !self.reauthenticated.swap(true, Ordering::SeqCst))
                     });
-                    if let Some(config) = all_rejections {
-                        self.retry_rejection(response, config).await?;
+                    let rejection = if let Some(config) = all_rejections {
+                        self.retry_rejection(response, config).await?
                     } else if refresh.is_some() {
-                        // Reactive refresh does not consume a backoff reservation.
-                        self.client.observe_retry(
-                            self.started,
-                            self.retries_used.load(Ordering::SeqCst),
-                            Duration::ZERO,
-                            RetryCause::HttpRejection(HttpRejection::from_response(&response)),
-                        );
+                        let rejection = HttpRejection::from_response(&response);
                         drop(response);
+                        rejection
                     } else if is_retryable_status(response.status())
                         && let Some(retry_number) = self.reserve_retry()
                     {
@@ -931,15 +946,19 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
                             RetryCause::HttpRejection(rejection),
                         );
                         self.wait_for_retry_delay(delay).await?;
+                        continue;
                     } else {
-                        self.client.observe_rejection(
-                            self.started,
-                            HttpRejection::from_response(&response),
-                        );
+                        // The caller may still classify this rejection from its body.
                         return Ok(response);
-                    }
+                    };
                     if let Some(previous) = refresh {
-                        refreshed = Some(self.reauthenticate(previous).await?);
+                        match self.reauthenticate(previous).await {
+                            Ok(attempt) => refreshed = Some((attempt, rejection)),
+                            Err(error) => {
+                                self.client.observe_rejection(self.started, rejection);
+                                return Err(error);
+                            }
+                        }
                     }
                 }
                 Err(error) if error.is_retryable_transport() => {
@@ -974,6 +993,8 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
         self.wait_before_retry(retry_number, None, cause).await?;
         let response = self.open_response().await?;
         if !response.status().is_success() {
+            self.client
+                .observe_rejection(self.started, HttpRejection::from_response(&response));
             return Err(LoopError::Provider(format!(
                 "{} stream replay failed with status {}",
                 self.provider.provider_name(),
@@ -1096,6 +1117,8 @@ impl<P: CompletionsProvider + 'static> ModelSession for CompletionsSession<P> {
                     ));
                 }
 
+                let rejection =
+                    (!status.is_success()).then(|| HttpRejection::from_response(&response));
                 let body_result = replay_request.read_response_text(response).await;
                 let body = match body_result {
                     Ok(body) => body,
@@ -1118,13 +1141,29 @@ impl<P: CompletionsProvider + 'static> ModelSession for CompletionsSession<P> {
                         )));
                     }
                     Err(error) => {
+                        if let Some(rejection) = rejection {
+                            self.client.observe_rejection(started, rejection);
+                        }
                         return Err(LoopError::Provider(format!(
                             "failed to read {provider_name} response body: {error}"
                         )));
                     }
                 };
 
-                provider.preprocess_response(status, &body)?;
+                let inspected = provider.preprocess_response(status, &body);
+                if let Some(mut rejection) = rejection {
+                    if let Err(error) = &inspected {
+                        if let Some(failure) = error.provider_failure() {
+                            rejection.error_type = failure.upstream.error_type.diagnostic_label();
+                            rejection.classification = failure.upstream.code.diagnostic_label();
+                        }
+                        if error.is_context_length_exceeded() {
+                            rejection.classification = Some("context_length_exceeded");
+                        }
+                    }
+                    self.client.observe_rejection(started, rejection);
+                }
+                inspected?;
                 if !status.is_success() {
                     return Err(LoopError::Provider(format!(
                         "{provider_name} request failed with status {status}: {body}"

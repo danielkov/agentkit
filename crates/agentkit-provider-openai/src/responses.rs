@@ -1061,14 +1061,12 @@ impl OpenAIResponsesTurn {
                 if let Some(attempt) = &self.attempt
                     && matches!(attempt.body, LiveBody::Http(_))
                 {
-                    let cause = if attempt.eof && attempt.truncated.finish().is_err() {
-                        RetryCause::TruncatedStream
-                    } else if failure.error.provider_failure().is_some_and(|provider| {
-                        provider.reason == ProviderFailureReason::IdleTimeout
-                    }) {
-                        RetryCause::StreamIdle
-                    } else {
-                        RetryCause::StreamInterrupted
+                    let cause = match failure.error.provider_failure().map(|p| p.reason) {
+                        Some(ProviderFailureReason::ResponseFailed) => RetryCause::ProviderFailure,
+                        Some(ProviderFailureReason::IdleTimeout) => RetryCause::StreamIdle,
+                        // EOF can be premature even without a Content-Length mismatch.
+                        _ if attempt.eof => RetryCause::TruncatedStream,
+                        _ => RetryCause::StreamInterrupted,
                     };
                     self.context.observe_retry(delay, cause);
                 }
@@ -3867,6 +3865,14 @@ async fn open_live_attempt(
                     .as_ref()
                     .expect("retry requires resilience")
                     .retry_delay(context.retries, failure.headers.as_ref());
+                let refresh_rejection = match &http_cause {
+                    Some(RetryCause::HttpRejection(rejection))
+                        if rejection.status == StatusCode::UNAUTHORIZED =>
+                    {
+                        Some(rejection.clone())
+                    }
+                    _ => None,
+                };
                 if let Some(cause) = http_cause {
                     context.observe_retry(delay, cause);
                 }
@@ -3891,7 +3897,15 @@ async fn open_live_attempt(
                 // consume normal retry slots. Renew the rejected grant only
                 // after backoff so the next send starts with fresh credentials.
                 if is_unauthorized(&failure.error) {
-                    refresh_authentication(context, cancellation).await?;
+                    refresh_authentication(context, cancellation)
+                        .await
+                        .inspect_err(|_| {
+                            if let Some(rejection) = refresh_rejection {
+                                context
+                                    .client
+                                    .observe_rejection(context.tracker.started_at, rejection);
+                            }
+                        })?;
                 }
             }
             Err(failure) => {

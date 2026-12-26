@@ -339,7 +339,8 @@ impl RequestExecutor {
                 }) if self.inference
                     && let Some(retry) = self.reserve_retry() =>
                 {
-                    self.wait_before_retry(retry, RetryCause::Transport).await?;
+                    self.wait_for_retry_delay(self.retry_delay(retry, None))
+                        .await?;
                 }
                 result => break result?,
             }
@@ -518,16 +519,25 @@ impl RequestExecutor {
                     if response.status() == StatusCode::UNAUTHORIZED
                         && !self.reauthenticated.swap(true, Ordering::SeqCst)
                     {
-                        if self.inference {
-                            self.client.observe_retry(
-                                self.started,
-                                self.retries_used.load(Ordering::SeqCst),
-                                Duration::ZERO,
-                                RetryCause::HttpRejection(HttpRejection::from_response(&response)),
-                            );
-                        }
+                        let rejection = self
+                            .inference
+                            .then(|| HttpRejection::from_response(&response));
+                        let retry_number = self.retries_used.load(Ordering::SeqCst);
                         drop(response);
-                        self.authenticate(Some(&authentication)).await?;
+                        let result = self.authenticate(Some(&authentication)).await;
+                        if let Some(rejection) = rejection {
+                            if result.is_ok() {
+                                self.client.observe_retry(
+                                    self.started,
+                                    retry_number,
+                                    Duration::ZERO,
+                                    RetryCause::HttpRejection(rejection),
+                                );
+                            } else {
+                                self.client.observe_rejection(self.started, rejection);
+                            }
+                        }
+                        result?;
                         continue;
                     }
                     let refresh = response.status() == StatusCode::UNAUTHORIZED
@@ -538,20 +548,29 @@ impl RequestExecutor {
                         && let Some(retry_number) = self.reserve_retry()
                     {
                         let delay = self.retry_delay(retry_number, Some(response.headers()));
-                        if self.inference {
+                        let refresh_rejection = if self.inference {
+                            let rejection = HttpRejection::from_response(&response);
+                            let retained = refresh.then(|| rejection.clone());
                             self.client.observe_retry(
                                 self.started,
                                 retry_number,
                                 delay,
-                                RetryCause::HttpRejection(HttpRejection::from_response(&response)),
+                                RetryCause::HttpRejection(rejection),
                             );
-                        }
+                            retained
+                        } else {
+                            None
+                        };
                         drop(response);
                         self.wait_for_retry_delay(delay).await?;
                         // The first 401 gets the original one-shot refresh. Later 401s
                         // must spend a retry slot before replacing the rejected grant.
-                        if refresh {
-                            self.authenticate(Some(&authentication)).await?;
+                        if let Some(rejection) = refresh_rejection {
+                            self.authenticate(Some(&authentication))
+                                .await
+                                .inspect_err(|_| {
+                                    self.client.observe_rejection(self.started, rejection);
+                                })?;
                         }
                         continue;
                     }
@@ -1264,8 +1283,12 @@ mod tests {
     #[async_trait]
     impl HttpClient for FixedStatus {
         async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
+            let index = self.calls.fetch_add(1, Ordering::SeqCst);
             let mut headers = HeaderMap::new();
+            headers.insert(
+                "x-request-id",
+                HeaderValue::from_str(&format!("req_{index}")).unwrap(),
+            );
             if self.status == StatusCode::TOO_MANY_REQUESTS {
                 headers.insert(header::RETRY_AFTER, HeaderValue::from_static("45"));
             }
@@ -1372,6 +1395,75 @@ mod tests {
         );
     }
 
+    struct RevokedAuthentication {
+        fail_at: usize,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl AuthenticationProvider for RevokedAuthentication {
+        async fn authenticate(
+            &self,
+            _: Option<&AuthenticationAttempt>,
+        ) -> Result<AuthenticationAttempt, HttpError> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == self.fail_at {
+                return Err(HttpError::Other("revoked".into()));
+            }
+            Ok(AuthenticationAttempt::new(HeaderMap::new(), ()))
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_immediate_and_budgeted_refresh_preserve_terminal_401() {
+        for fail_at in [1, 2] {
+            let client = Arc::new(FixedStatus {
+                calls: AtomicUsize::new(0),
+                status: StatusCode::UNAUTHORIZED,
+            });
+            let observations = Arc::new(Mutex::new(Vec::new()));
+            let sink = observations.clone();
+            let http = Http::from_arc(client.clone())
+                .with_retry_policy(agentkit_http::HttpRetryPolicy::AllRejections)
+                .with_retry_observer(move |event| sink.lock().unwrap().push(event));
+            let executor = RequestExecutor::new(
+                &http,
+                Authentication::new(RevokedAuthentication {
+                    fail_at,
+                    calls: AtomicUsize::new(0),
+                }),
+                Some(ResilienceConfig {
+                    initial_backoff: Duration::ZERO,
+                    max_retries: 1,
+                    ..ResilienceConfig::unbounded()
+                }),
+            )
+            .for_inference(false);
+            let error = executor
+                .execute(|| http.post("https://example.test/chat/completions"))
+                .await
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains("revoked"));
+            assert_eq!(client.calls.load(Ordering::SeqCst), fail_at);
+            let events = observations.lock().unwrap();
+            let expected = if fail_at == 1 {
+                vec![("req_0", None)]
+            } else {
+                vec![("req_0", Some(0)), ("req_1", Some(0)), ("req_1", None)]
+            };
+            assert_eq!(events.len(), expected.len());
+            for (event, (id, number)) in events.iter().zip(expected) {
+                let RetryCause::HttpRejection(rejection) = &event.cause else {
+                    panic!("expected rejection")
+                };
+                assert_eq!(rejection.status, StatusCode::UNAUTHORIZED);
+                assert_eq!(rejection.provider_request_id.as_deref(), Some(id));
+                assert_eq!(event.retry_number, number);
+                assert_eq!(event.delay, number.map(|_| Duration::ZERO));
+            }
+        }
+    }
+
     struct SlowAuthentication(AtomicUsize);
 
     #[async_trait]
@@ -1396,7 +1488,10 @@ mod tests {
             calls: AtomicUsize::new(0),
             status: StatusCode::UNAUTHORIZED,
         });
-        let http = Http::from_arc(client.clone());
+        let observations = Arc::new(Mutex::new(Vec::new()));
+        let sink = observations.clone();
+        let http = Http::from_arc(client.clone())
+            .with_retry_observer(move |event| sink.lock().unwrap().push(event));
         let executor = RequestExecutor::new(
             &http,
             Authentication::new(SlowAuthentication(AtomicUsize::new(0))),
@@ -1415,6 +1510,10 @@ mod tests {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(client.calls.load(Ordering::SeqCst), 2);
         assert_eq!(executor.retries_used.load(Ordering::SeqCst), 2);
+        let events = observations.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0].cause, RetryCause::HttpRejection(_)));
+        assert_eq!(events[0].retry_number, Some(1));
     }
 
     #[tokio::test]

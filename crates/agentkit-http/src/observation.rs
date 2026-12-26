@@ -9,6 +9,8 @@ pub struct HttpRejection {
     pub status: StatusCode,
     /// Opaque correlation ID from request-id or x-request-id, when well formed.
     pub provider_request_id: Option<String>,
+    /// AWS correlation ID, separate from the provider support ID.
+    pub aws_request_id: Option<String>,
     /// Known provider error type, when the adapter inspected the body.
     pub error_type: Option<&'static str>,
     /// Known reason, when the adapter could classify the rejection.
@@ -17,18 +19,23 @@ pub struct HttpRejection {
 
 impl HttpRejection {
     pub fn from_response(response: &HttpResponse) -> Self {
-        let provider_request_id = ["request-id", "x-request-id"].into_iter().find_map(|name| {
-            let id = response.headers().get(name)?.to_str().ok()?;
+        let request_id = |name: &str| {
+            let value = response.headers().get(name)?;
+            if value.is_sensitive() {
+                return None;
+            }
+            let id = value.to_str().ok()?;
             (id.len() <= 128
                 && !id.is_empty()
                 && id
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
             .then(|| id.to_owned())
-        });
+        };
         Self {
             status: response.status(),
-            provider_request_id,
+            provider_request_id: request_id("request-id").or_else(|| request_id("x-request-id")),
+            aws_request_id: request_id("x-amzn-requestid"),
             error_type: None,
             classification: None,
         }
@@ -40,6 +47,8 @@ impl HttpRejection {
 #[non_exhaustive]
 pub enum RetryCause {
     HttpRejection(HttpRejection),
+    /// An explicit provider failure delivered inside a successful HTTP stream.
+    ProviderFailure,
     Transport,
     StreamIdle,
     StreamInterrupted,
@@ -86,8 +95,16 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("authorization", "SECRET".parse().unwrap());
         headers.insert("x-request-id", "req_123-45.6".parse().unwrap());
-        for invalid in [String::new(), "not an id".into(), "a".repeat(129)] {
-            headers.insert("request-id", invalid.parse().unwrap());
+        headers.insert("x-amzn-requestid", "aws_123".parse().unwrap());
+        for invalid in [
+            "SECRET".to_owned(),
+            String::new(),
+            "not an id".into(),
+            "a".repeat(129),
+        ] {
+            let mut id = invalid.parse::<crate::HeaderValue>().unwrap();
+            id.set_sensitive(invalid == "SECRET");
+            headers.insert("request-id", id);
             let response = HttpResponse::new(
                 StatusCode::BAD_REQUEST,
                 headers.clone(),
@@ -99,6 +116,7 @@ mod tests {
                 rejection.provider_request_id.as_deref(),
                 Some("req_123-45.6")
             );
+            assert_eq!(rejection.aws_request_id.as_deref(), Some("aws_123"));
             assert!(!format!("{rejection:?}").contains("SECRET"));
         }
     }

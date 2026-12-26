@@ -239,7 +239,7 @@ impl ReplayRequest {
                     if matches!(error, HttpError::Timeout { .. })
                         && let Some(retry_number) = self.reserve_retry()
                     {
-                        self.wait_before_retry(retry_number, RetryCause::Transport)
+                        self.wait_for_retry_delay(self.retry_delay(retry_number, None))
                             .await?;
                         continue;
                     }
@@ -481,13 +481,16 @@ impl ReplayRequest {
                     {
                         let rejection = HttpRejection::from_response(&response);
                         drop(response);
+                        if let Err(error) = self.authenticate(Some(&authentication)).await {
+                            self.client.observe_rejection(self.started, rejection);
+                            return Err(error);
+                        }
                         self.client.observe_retry(
                             self.started,
                             self.retries_used.load(Ordering::SeqCst),
                             Duration::ZERO,
                             RetryCause::HttpRejection(rejection),
                         );
-                        self.authenticate(Some(&authentication)).await?;
                         continue;
                     }
                     // Anthropic uses 529 for temporary overload.
@@ -501,6 +504,8 @@ impl ReplayRequest {
                                 self.client.observe_rejection(self.started, rejection);
                                 return Err(error);
                             }
+                            let refresh =
+                                (status == StatusCode::UNAUTHORIZED).then(|| rejection.clone());
                             self.client.observe_retry(
                                 self.started,
                                 retry_number,
@@ -510,8 +515,11 @@ impl ReplayRequest {
                             self.wait_for_retry_delay(delay).await?;
                             // The first 401 gets the original one-shot refresh. Later 401s
                             // must spend a retry slot before replacing the rejected grant.
-                            if status == StatusCode::UNAUTHORIZED {
-                                self.authenticate(Some(&authentication)).await?;
+                            if let Some(rejection) = refresh
+                                && let Err(error) = self.authenticate(Some(&authentication)).await
+                            {
+                                self.client.observe_rejection(self.started, rejection);
+                                return Err(error);
                             }
                             continue;
                         }
@@ -683,9 +691,6 @@ impl ModelSession for AnthropicSession {
                 };
 
                 if !status.is_success() {
-                    if let Some(error) = context_length_error(&body_text, Some(status.as_u16())) {
-                        return Err(error);
-                    }
                     return Err(LoopError::Provider(format!(
                         "Anthropic request failed with status {status}: {body_text}"
                     )));
@@ -926,8 +931,10 @@ mod tests {
             let config = AnthropicConfig::new("key", "model", 1024)
                 .unwrap()
                 .with_streaming(streaming);
-            let adapter =
-                AnthropicAdapter::with_client(config, Http::from_arc(Arc::new(ContextRejection)));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let http = Http::new(ContextRejection)
+                .with_retry_observer(move |event| tx.send(event).unwrap());
+            let adapter = AnthropicAdapter::with_client(config, http);
             let mut session = adapter
                 .start_session(SessionConfig::new("session"))
                 .await
@@ -944,6 +951,13 @@ mod tests {
                 Err(error) => error,
                 Ok(_) => panic!("expected rejection"),
             };
+            let event = rx.try_recv().unwrap();
+            assert_eq!(event.retry_number, None);
+            let RetryCause::HttpRejection(rejection) = event.cause else {
+                panic!()
+            };
+            assert_eq!(rejection.classification, Some("context_length_exceeded"));
+            assert!(rx.try_recv().is_err());
             assert_eq!(
                 error.provider_failure().unwrap().upstream.code,
                 agentkit_loop::UpstreamErrorKind::ContextLengthExceeded
@@ -1289,11 +1303,13 @@ mod tests {
         let client = Arc::new(AlwaysUnauthorized {
             authorizations: Default::default(),
         });
+        let (tx, rx) = std::sync::mpsc::channel();
         let adapter = AnthropicAdapter::with_client(
             AnthropicConfig::new("unused", "model", 1024)
                 .unwrap()
                 .with_authentication_provider(SlowAuth(calls.clone())),
-            Http::from_arc(client.clone()),
+            Http::from_arc(client.clone())
+                .with_retry_observer(move |event| tx.send(event).unwrap()),
         )
         .with_resilience(ResilienceConfig {
             initial_backoff: Duration::ZERO,
@@ -1312,6 +1328,9 @@ mod tests {
             .unwrap();
         assert!(error.to_string().contains("401"));
         assert_eq!(calls.load(Ordering::SeqCst), 4);
+        let events: Vec<_> = rx.try_iter().collect();
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|e| matches!(&e.cause, RetryCause::HttpRejection(r) if r.status == StatusCode::UNAUTHORIZED)));
         assert_eq!(
             *client.authorizations.lock().unwrap(),
             ["Bearer initial", "Bearer refresh"]
@@ -1509,6 +1528,61 @@ mod tests {
                 request.url,
                 Box::pin(stream::empty()),
             ))
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_refresh_preserves_terminal_401_after_immediate_or_budgeted_retry() {
+        struct Revoked(usize, RefreshingAuthentication);
+        #[async_trait]
+        impl AuthenticationProvider for Revoked {
+            async fn authenticate(
+                &self,
+                previous: Option<&AuthenticationAttempt>,
+            ) -> Result<AuthenticationAttempt, HttpError> {
+                if self.1.calls.load(Ordering::SeqCst) == self.0 {
+                    return Err(HttpError::Other("revoked".into()));
+                }
+                self.1.authenticate(previous).await
+            }
+        }
+        for fail_at in [1, 2] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let http = Http::new(AlwaysUnauthorized {
+                authorizations: Default::default(),
+            })
+            .with_retry_policy(agentkit_http::HttpRetryPolicy::AllRejections)
+            .with_retry_observer(move |event| tx.send(event).unwrap());
+            let config = AnthropicConfig::new("key", "model", 1024).unwrap();
+            let adapter = AnthropicAdapter::with_client(config, http)
+                .with_authentication_provider(Revoked(
+                    fail_at,
+                    RefreshingAuthentication {
+                        calls: Default::default(),
+                    },
+                ))
+                .with_resilience(ResilienceConfig {
+                    initial_backoff: Duration::ZERO,
+                    ..ResilienceConfig::unbounded()
+                });
+            let mut session = adapter
+                .start_session(SessionConfig::new("session"))
+                .await
+                .unwrap();
+            let error = session
+                .begin_turn(test_request(), None)
+                .await
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains("revoked"));
+            let events: Vec<_> = rx.try_iter().collect();
+            assert_eq!(events.len(), if fail_at == 1 { 1 } else { 3 });
+            for (index, event) in events.iter().enumerate() {
+                assert_eq!(event.retry_number.is_none(), index + 1 == events.len());
+                assert!(
+                    matches!(&event.cause, RetryCause::HttpRejection(r) if r.status == StatusCode::UNAUTHORIZED)
+                );
+            }
         }
     }
 

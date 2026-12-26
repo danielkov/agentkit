@@ -56,7 +56,9 @@ impl Http {
     }
 
     /// Observe adapter retry decisions and terminal HTTP rejections on this handle
-    /// and its clones. Raw HTTP sends do not emit events. The callback runs inline
+    /// and its clones. Raw HTTP sends and credential acquisition backoffs do not
+    /// emit events. A successful reactive refresh reports the original 401 as an
+    /// immediate retry. The callback runs inline
     /// and may run concurrently; it should return promptly without panicking.
     pub fn with_retry_observer(
         mut self,

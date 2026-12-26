@@ -222,6 +222,15 @@ fn retries_retryable_status_with_identical_body_bytes() {
     });
 }
 
+fn observe(client: &mut Http) -> Arc<std::sync::Mutex<Vec<agentkit_http::RetryObservation>>> {
+    let observations = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = observations.clone();
+    *client = client
+        .clone()
+        .with_retry_observer(move |event| sink.lock().unwrap().push(event));
+    observations
+}
+
 #[test]
 fn observes_replay_rejection_retry_and_terminal_status_in_order() {
     block_on(async {
@@ -241,11 +250,7 @@ fn observes_replay_rejection_retry_and_terminal_status_in_order() {
                 ..ResilienceConfig::default()
             }),
         );
-        let observations = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sink = observations.clone();
-        request.client = request
-            .client
-            .with_retry_observer(move |event| sink.lock().unwrap().push(event));
+        let observations = observe(&mut request.client);
         assert!(
             request
                 .replay_stream(RetryCause::TruncatedStream)
@@ -865,7 +870,7 @@ fn authentication_and_refresh_timeouts_share_retry_budget() {
             statuses: std::sync::Mutex::new([StatusCode::UNAUTHORIZED, StatusCode::OK].into()),
             bodies: std::sync::Mutex::new(Vec::new()),
         });
-        let request = replay_request(
+        let mut request = replay_request(
             client.clone(),
             Some(Authentication::new(SlowAuth(AtomicUsize::new(0)))),
             Some(ResilienceConfig {
@@ -875,12 +880,19 @@ fn authentication_and_refresh_timeouts_share_retry_budget() {
                 ..ResilienceConfig::unbounded()
             }),
         );
+        let observations = observe(&mut request.client);
         assert_eq!(
             request.open_response().await.unwrap().status(),
             StatusCode::OK
         );
         assert_eq!(request.retries_used.load(Ordering::SeqCst), 2);
         assert_eq!(client.bodies.lock().unwrap().len(), 2);
+        let events = observations.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(
+            matches!(&events[0].cause, RetryCause::HttpRejection(r) if r.status == StatusCode::UNAUTHORIZED)
+        );
+        assert_eq!(events[0].delay, Some(Duration::ZERO));
     });
 }
 
@@ -1050,9 +1062,11 @@ impl HttpClient for Rejections {
             format!("Bearer {attempt}")
         );
         let (status, body) = self.replies[attempt];
+        let mut headers = HeaderMap::new();
+        headers.insert("x-request-id", HeaderValue::from_static("req-123"));
         Ok(HttpResponse::new(
             StatusCode::from_u16(status).unwrap(),
-            HeaderMap::new(),
+            headers,
             request.url,
             Box::pin(stream::iter([Ok(Bytes::from_static(body.as_bytes()))])),
         ))
@@ -1099,6 +1113,87 @@ impl CompletionsProvider for NamedProvider {
         }
         Err(LoopError::Provider(body.to_owned()))
     }
+}
+
+#[test]
+fn default_policy_observes_provider_classified_overflow_once() {
+    block_on(async {
+        let mut client = Http::new(Rejections {
+            attempts: AtomicUsize::new(0),
+            replies: vec![(400, r#"{"error":{"code":"context_length_exceeded"}}"#)],
+        });
+        let observations = observe(&mut client);
+        let mut session = CompletionsAdapter::with_client(NamedProvider("OpenAI"), client)
+            .with_authentication(Authentication::bearer("0"))
+            .start_session(SessionConfig::new("session"))
+            .await
+            .unwrap();
+        let error = session
+            .begin_turn(turn_request(), None)
+            .await
+            .err()
+            .unwrap();
+        assert!(error.is_context_length_exceeded());
+        let events = observations.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].retry_number, None);
+        assert!(matches!(&events[0].cause, RetryCause::HttpRejection(r)
+            if r.status == StatusCode::BAD_REQUEST && r.classification == Some("context_length_exceeded")));
+    });
+}
+
+#[test]
+fn failed_refresh_preserves_terminal_401_with_or_without_backoff() {
+    struct Revoked;
+    #[async_trait]
+    impl AuthenticationProvider for Revoked {
+        async fn authenticate(
+            &self,
+            previous: Option<&AuthenticationAttempt>,
+        ) -> Result<AuthenticationAttempt, HttpError> {
+            if previous.is_some() {
+                return Err(HttpError::Other("grant revoked".into()));
+            }
+            Authentication::bearer("0").authenticate(None).await
+        }
+    }
+    block_on(async {
+        for budgeted in [false, true] {
+            let mut request = replay_request(
+                Arc::new(Rejections {
+                    attempts: AtomicUsize::new(0),
+                    replies: vec![(401, r#"{"error":{"code":"invalid_api_key"}}"#)],
+                }),
+                Some(Authentication::new(Revoked)),
+                Some(ResilienceConfig {
+                    initial_backoff: Duration::ZERO,
+                    ..ResilienceConfig::unbounded()
+                }),
+            );
+            if budgeted {
+                request.client = request
+                    .client
+                    .with_retry_policy(agentkit_http::HttpRetryPolicy::AllRejections);
+            }
+            let observations = observe(&mut request.client);
+            let error = request.open_response().await.unwrap_err();
+            assert!(error.to_string().contains("grant revoked"));
+            let events = observations.lock().unwrap();
+            assert_eq!(events.len(), if budgeted { 2 } else { 1 });
+            let terminal = events.last().unwrap();
+            assert_eq!(terminal.retry_number, None);
+            assert_eq!(terminal.delay, None);
+            assert!(matches!(&terminal.cause, RetryCause::HttpRejection(r)
+                if r.status == StatusCode::UNAUTHORIZED && r.provider_request_id.as_deref() == Some("req-123")));
+            if budgeted {
+                assert_eq!(events[0].retry_number, Some(0));
+                assert_eq!(events[0].cause, terminal.cause);
+                assert!(
+                    matches!(&terminal.cause, RetryCause::HttpRejection(r) if r.classification == Some("invalid_api_key"))
+                );
+            }
+        }
+    });
 }
 
 async fn all_rejections(

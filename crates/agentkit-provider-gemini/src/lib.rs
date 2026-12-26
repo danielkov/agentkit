@@ -526,7 +526,8 @@ impl ReplayRequest {
                         && !self.reauthenticated.swap(true, Ordering::SeqCst)
                     {
                         let auth_401 = classify_http_body(None, 401);
-                        let rejection = HttpRejection::from_response(&response);
+                        let mut rejection = HttpRejection::from_response(&response);
+                        rejection.error_type = auth_401.error_type.diagnostic_label();
                         drop(response);
                         if let Ok(mut tracker) = self.tracker.lock() {
                             tracker.scheduled_reauth(auth_401);
@@ -597,6 +598,8 @@ impl ReplayRequest {
                         }
                         if let Some(retry_number) = self.reserve_retry() {
                             let delay = self.retry_delay(retry_number, hint);
+                            let refresh_rejection =
+                                (status == StatusCode::UNAUTHORIZED).then(|| rejection.clone());
                             self.client.observe_retry(
                                 self.started,
                                 retry_number,
@@ -606,8 +609,12 @@ impl ReplayRequest {
                             self.wait_for_retry_delay(&attempt_err, delay).await?;
                             // The first 401 gets the existing one-shot refresh. Any
                             // later 401 needs a retry slot and its own rejected grant.
-                            if status == StatusCode::UNAUTHORIZED {
-                                self.authenticate(Some(&authentication)).await?;
+                            if let Some(rejection) = refresh_rejection {
+                                self.authenticate(Some(&authentication)).await.inspect_err(
+                                    |_| {
+                                        self.client.observe_rejection(self.started, rejection);
+                                    },
+                                )?;
                             }
                             continue;
                         }
@@ -1793,6 +1800,11 @@ mod tests {
                 b"",
             )]));
             let mut session = resilient_session(client, true).await;
+            let observations = Arc::new(Mutex::new(Vec::new()));
+            let capture = observations.clone();
+            session.client = session
+                .client
+                .with_retry_observer(move |event| capture.lock().unwrap().push(event));
             session.authentication = Authentication::new(TimeoutAuth(calls.clone(), refresh));
             session.resilience = Some(fast_resilience(retries));
             let Err(error) = session.begin_turn(sample_turn_request(), None).await else {
@@ -1803,6 +1815,14 @@ mod tests {
                 ProviderFailureReason::RetryExhausted
             );
             assert_eq!(calls.load(Ordering::SeqCst), retries + 1);
+            let events = observations.lock().unwrap();
+            assert_eq!(events.len(), usize::from(refresh));
+            if refresh {
+                assert_eq!(events[0].retry_number, None);
+                assert!(
+                    matches!(&events[0].cause, RetryCause::HttpRejection(r) if r.status == StatusCode::UNAUTHORIZED)
+                );
+            }
         }
     }
 
@@ -2395,7 +2415,9 @@ mod tests {
 
     #[tokio::test]
     async fn failed_refresh_after_401_retains_http_401_status() {
-        struct FailingRefresh(AtomicUsize);
+        struct FailingRefresh {
+            fail_next: AtomicBool,
+        }
 
         #[async_trait]
         impl AuthenticationProvider for FailingRefresh {
@@ -2403,39 +2425,75 @@ mod tests {
                 &self,
                 previous: Option<&AuthenticationAttempt>,
             ) -> Result<AuthenticationAttempt, HttpError> {
-                if previous.is_some() {
+                if previous.is_some() && self.fail_next.swap(true, Ordering::SeqCst) {
                     return Err(HttpError::Other("refresh failed".into()));
                 }
-                let _ = self.0.fetch_add(1, Ordering::SeqCst);
-                let mut headers = HeaderMap::new();
-                headers.insert(
-                    agentkit_http::header::AUTHORIZATION,
-                    HeaderValue::from_static("Bearer initial"),
-                );
-                Ok(AuthenticationAttempt::stateless(headers))
+                Ok(AuthenticationAttempt::stateless(HeaderMap::new()))
             }
         }
 
-        let client = Arc::new(SequenceClient::new(vec![status_response(
-            StatusCode::UNAUTHORIZED,
-            br#"{"error":{"code":401,"status":"UNAUTHENTICATED"}}"#,
-        )]));
-        let config = GeminiConfig::new("unused", "gemini-2.5-flash")
-            .unwrap()
-            .with_streaming(false)
-            .with_authentication_provider(FailingRefresh(AtomicUsize::new(0)));
-        let adapter = GeminiAdapter::with_client(config, Http::from_arc(client));
-        let mut session = adapter
-            .start_session(SessionConfig::new("s1"))
-            .await
-            .unwrap();
-        let err = match session.begin_turn(sample_turn_request(), None).await {
-            Err(e) => e,
-            Ok(_) => panic!("expected auth failure"),
-        };
-        let failure = *err.provider_failure().unwrap();
-        assert_eq!(failure.reason, ProviderFailureReason::Authentication);
-        assert_eq!(failure.upstream.http_status, Some(401));
+        for budgeted in [false, true] {
+            let responses = ["req_first", "req_second"]
+                .into_iter()
+                .map(|id| {
+                    let mut headers = HeaderMap::new();
+                    headers.insert("x-request-id", HeaderValue::from_static(id));
+                    Ok(HttpResponse::new(
+                        StatusCode::UNAUTHORIZED,
+                        headers,
+                        "https://example.test".into(),
+                        Box::pin(stream::once(async {
+                            Ok(Bytes::from_static(
+                                br#"{"error":{"status":"UNAUTHENTICATED"}}"#,
+                            ))
+                        })),
+                    ))
+                })
+                .collect();
+            let client = Arc::new(SequenceClient::new(responses));
+            let config = GeminiConfig::new("unused", "gemini-2.5-flash")
+                .unwrap()
+                .with_streaming(false)
+                .with_resilience(fast_resilience(1))
+                .with_authentication_provider(FailingRefresh {
+                    fail_next: AtomicBool::new(!budgeted),
+                });
+            let mut session = all_rejections_session(client.clone(), config).await;
+            let observations = Arc::new(Mutex::new(Vec::new()));
+            let capture = observations.clone();
+            session.client = session
+                .client
+                .with_retry_observer(move |event| capture.lock().unwrap().push(event));
+            let Err(err) = session.begin_turn(sample_turn_request(), None).await else {
+                panic!("expected auth failure")
+            };
+            let failure = err.provider_failure().unwrap();
+            assert_eq!(failure.reason, ProviderFailureReason::Authentication);
+            assert_eq!(failure.upstream.http_status, Some(401));
+            let events = observations.lock().unwrap();
+            assert_eq!(
+                client.calls.load(Ordering::SeqCst),
+                if budgeted { 2 } else { 1 }
+            );
+            assert_eq!(events.len(), if budgeted { 3 } else { 1 });
+            if budgeted {
+                assert_eq!(events[0].delay, Some(Duration::ZERO));
+                assert_eq!(events[1].retry_number, Some(0));
+                assert_eq!(events[1].cause, events[2].cause);
+            }
+            let terminal = events.last().unwrap();
+            assert_eq!(terminal.retry_number, None);
+            assert_eq!(terminal.delay, None);
+            let RetryCause::HttpRejection(rejection) = &terminal.cause else {
+                panic!("expected rejection")
+            };
+            assert_eq!(rejection.status, StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                rejection.provider_request_id.as_deref(),
+                Some(if budgeted { "req_second" } else { "req_first" })
+            );
+            assert_eq!(rejection.error_type, Some("unauthorized"));
+        }
     }
 
     #[tokio::test]
