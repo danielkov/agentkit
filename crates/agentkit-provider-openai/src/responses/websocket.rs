@@ -542,6 +542,7 @@ impl Connection {
 pub(super) async fn send(
     context: &mut ResponsesRequestContext,
     headers: HeaderMap,
+    http_cause: &mut Option<RetryCause>,
 ) -> Result<Option<LiveAttempt>, OpenFailure> {
     // Encode the complete credential-bound transcript first. The connection-local
     // checkpoint is only an optimization, never an alternative source of history.
@@ -575,7 +576,7 @@ pub(super) async fn send(
         context.tracker.accounting.attempts = context.tracker.accounting.attempts.saturating_add(1);
         connection
     } else {
-        let Some(connection) = connect(context, headers).await? else {
+        let Some(connection) = connect(context, headers, http_cause).await? else {
             return Ok(None);
         };
         connection
@@ -789,6 +790,7 @@ fn websocket_upgrade_client(
 async fn connect(
     context: &mut ResponsesRequestContext,
     mut headers: HeaderMap,
+    http_cause: &mut Option<RetryCause>,
 ) -> Result<Option<Box<Connection>>, OpenFailure> {
     headers.remove("idempotency-key"); // WebSocket response.create has no idempotency contract.
     headers.remove("accept");
@@ -828,6 +830,10 @@ async fn connect(
         return Ok(None);
     }
     if status != StatusCode::SWITCHING_PROTOCOLS {
+        *http_cause = Some(RetryCause::HttpRejection(HttpRejection::from_headers(
+            status,
+            response.headers(),
+        )));
         let headers = retry::rejection_headers(context, status, response.headers());
         let body = response
             .bytes_stream()

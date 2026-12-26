@@ -115,6 +115,39 @@ fn capture_http(
 }
 
 #[tokio::test]
+async fn deadline_during_backoff_reports_the_scheduled_rejection_as_terminal() {
+    let mut response = wire(StatusCode::TOO_MANY_REQUESTS, "");
+    response
+        .headers
+        .insert("retry-after", HeaderValue::from_static("60"));
+    response
+        .headers
+        .insert("x-request-id", HeaderValue::from_static("req_backoff"));
+    let config =
+        OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(ResilienceConfig {
+            retry_budget: Duration::from_millis(100),
+            ..policy(1)
+        });
+    let (mut session, _, client) = observed(config, vec![response]).await;
+    let observations = capture_http(&mut session);
+    assert!(session.begin_turn(request(), None).await.is_err());
+    assert_eq!(client.requests.lock().unwrap().len(), 1);
+    let observations = observations.lock().unwrap();
+    assert_eq!(observations.len(), 2);
+    assert!(observations[0].retry_number.is_some());
+    assert_eq!(observations[1].retry_number, None);
+    assert_eq!(observations[0].cause, observations[1].cause);
+    let RetryCause::HttpRejection(rejection) = &observations[1].cause else {
+        panic!("expected rejection")
+    };
+    assert_eq!(rejection.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        rejection.provider_request_id.as_deref(),
+        Some("req_backoff")
+    );
+}
+
+#[tokio::test]
 async fn http_replays_distinguish_clean_eof_from_explicit_provider_failure() {
     let (mut session, _, _) = observed(
         OpenAIResponsesConfig::chatgpt_private("private-model", "SECRET")

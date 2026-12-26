@@ -183,7 +183,8 @@ impl LogicalDeadline {
         }
     }
 
-    fn remaining(&self) -> Result<Duration, HttpError> {
+    /// Remaining logical request budget, or the deadline error if exhausted.
+    pub fn remaining(&self) -> Result<Duration, HttpError> {
         let elapsed = self.started_at.elapsed();
         if elapsed >= self.budget {
             Err(self.timeout_error())

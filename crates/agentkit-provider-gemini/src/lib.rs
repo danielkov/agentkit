@@ -289,6 +289,11 @@ impl ReplayRequest {
         run_bounded(
             async {
                 resilience_sleep(delay).await;
+                // Both timers can be ready on the same poll. Do not lose the
+                // rejected attempt to a preflight timeout on the next send.
+                if let Some(deadline) = &self.deadline {
+                    deadline.remaining()?;
+                }
                 Ok(())
             },
             None,
@@ -598,18 +603,20 @@ impl ReplayRequest {
                         }
                         if let Some(retry_number) = self.reserve_retry() {
                             let delay = self.retry_delay(retry_number, hint);
-                            let refresh_rejection =
-                                (status == StatusCode::UNAUTHORIZED).then(|| rejection.clone());
                             self.client.observe_retry(
                                 self.started,
                                 retry_number,
                                 delay,
-                                RetryCause::HttpRejection(rejection),
+                                RetryCause::HttpRejection(rejection.clone()),
                             );
-                            self.wait_for_retry_delay(&attempt_err, delay).await?;
+                            if let Err(error) = self.wait_for_retry_delay(&attempt_err, delay).await
+                            {
+                                self.client.observe_rejection(self.started, rejection);
+                                return Err(error);
+                            }
                             // The first 401 gets the existing one-shot refresh. Any
                             // later 401 needs a retry slot and its own rejected grant.
-                            if let Some(rejection) = refresh_rejection {
+                            if status == StatusCode::UNAUTHORIZED {
                                 self.authenticate(Some(&authentication)).await.inspect_err(
                                     |_| {
                                         self.client.observe_rejection(self.started, rejection);
@@ -2411,6 +2418,57 @@ mod tests {
             Some(ProviderFailureReason::HttpStatus)
         );
         assert_eq!(failure.upstream.http_status, Some(429));
+    }
+
+    #[tokio::test]
+    async fn deadline_during_backoff_emits_terminal_rejection_with_support_ids() {
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", HeaderValue::from_static("60"));
+        headers.insert("x-request-id", HeaderValue::from_static("req_123"));
+        headers.insert("x-amzn-requestid", HeaderValue::from_static("aws_123"));
+        let response = HttpResponse::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            headers,
+            "https://example.test".into(),
+            Box::pin(stream::empty()),
+        );
+        let client = Arc::new(SequenceClient::new(vec![Ok(response)]));
+        let config = GeminiConfig::new("k", "gemini-2.5-flash")
+            .unwrap()
+            .with_resilience(ResilienceConfig {
+                retry_budget: Duration::from_millis(80),
+                ..fast_resilience(1)
+            });
+        let mut session = all_rejections_session(client.clone(), config).await;
+        let observations = Arc::new(Mutex::new(Vec::new()));
+        let capture = observations.clone();
+        session.client = session
+            .client
+            .with_retry_observer(move |event| capture.lock().unwrap().push(event));
+        let Err(err) = session.begin_turn(sample_turn_request(), None).await else {
+            panic!("expected retry budget timeout")
+        };
+        assert_eq!(
+            err.provider_failure().unwrap().reason,
+            ProviderFailureReason::RetryBudget
+        );
+        assert_eq!(client.calls.load(Ordering::SeqCst), 1);
+        let events = observations.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(events[0].retry_number.is_some());
+        assert_eq!(events[1].retry_number, None);
+        assert_eq!(events[1].delay, None);
+        assert_eq!(events[1].cause, events[0].cause);
+        let RetryCause::HttpRejection(rejection) = &events[1].cause else {
+            panic!("expected terminal rejection")
+        };
+        assert_eq!(rejection.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            rejection.error_type,
+            UpstreamErrorKind::RateLimitExceeded.diagnostic_label()
+        );
+        assert_eq!(rejection.provider_request_id.as_deref(), Some("req_123"));
+        assert_eq!(rejection.aws_request_id.as_deref(), Some("aws_123"));
     }
 
     #[tokio::test]

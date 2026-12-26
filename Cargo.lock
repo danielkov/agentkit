@@ -168,7 +168,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-http"
-version = "0.10.12"
+version = "0.10.13"
 dependencies = [
  "async-trait",
  "bytes",
@@ -266,7 +266,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-provider-anthropic"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "agentkit-core",
  "agentkit-http",
@@ -318,7 +318,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-provider-gemini"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "agentkit-core",
  "agentkit-http",
@@ -373,7 +373,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-provider-openai"
-version = "0.12.5"
+version = "0.12.6"
 dependencies = [
  "agentkit-adapter-completions",
  "agentkit-core",

@@ -3865,15 +3865,7 @@ async fn open_live_attempt(
                     .as_ref()
                     .expect("retry requires resilience")
                     .retry_delay(context.retries, failure.headers.as_ref());
-                let refresh_rejection = match &http_cause {
-                    Some(RetryCause::HttpRejection(rejection))
-                        if rejection.status == StatusCode::UNAUTHORIZED =>
-                    {
-                        Some(rejection.clone())
-                    }
-                    _ => None,
-                };
-                if let Some(cause) = http_cause {
+                if let Some(cause) = http_cause.clone() {
                     context.observe_retry(delay, cause);
                 }
                 context.tracker.scheduled(&failure.error, delay);
@@ -3891,6 +3883,13 @@ async fn open_live_attempt(
                     cancellation,
                 )
                 .await?
+                .inspect_err(|_| {
+                    if let Some(RetryCause::HttpRejection(rejection)) = &http_cause {
+                        context
+                            .client
+                            .observe_rejection(context.tracker.started_at, rejection.clone());
+                    }
+                })
                 .map_err(http_loop_error)?;
                 context.tracker.completed_wait(delay);
                 // After the one immediate reactive refresh, subsequent 401s
@@ -3900,7 +3899,7 @@ async fn open_live_attempt(
                     refresh_authentication(context, cancellation)
                         .await
                         .inspect_err(|_| {
-                            if let Some(rejection) = refresh_rejection {
+                            if let Some(RetryCause::HttpRejection(rejection)) = http_cause {
                                 context
                                     .client
                                     .observe_rejection(context.tracker.started_at, rejection);
@@ -4012,7 +4011,7 @@ async fn send_live_attempt(
         .websocket
         .as_ref()
         .is_some_and(|lease| !lease.http_only())
-        && let Some(attempt) = websocket::send(context, headers.clone()).await?
+        && let Some(attempt) = websocket::send(context, headers.clone(), http_cause).await?
     {
         return Ok(attempt);
     }
