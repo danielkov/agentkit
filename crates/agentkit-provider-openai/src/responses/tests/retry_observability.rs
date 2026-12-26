@@ -73,6 +73,7 @@ async fn initial_retries_are_live_before_begin_turn_returns_and_cancelled_wait_i
         vec![overloaded],
     )
     .await;
+    let observations = capture_http(&mut session);
     let controller = CancellationController::new();
     let cancellation = TurnCancellation::new(controller.handle());
     let future = session.begin_turn(request(), Some(&cancellation));
@@ -90,6 +91,11 @@ async fn initial_retries_are_live_before_begin_turn_returns_and_cancelled_wait_i
     }
     controller.interrupt();
     assert!(matches!(future.await, Err(LoopError::Cancelled)));
+    let observations = observations.lock().unwrap();
+    assert_eq!(observations.len(), 2);
+    assert_eq!(observations[0].retry_number, Some(0));
+    assert_eq!(observations[1].retry_number, None);
+    assert_eq!(observations[0].cause, observations[1].cause);
     let events = events.lock().unwrap();
     let ProviderRetryEvent::Stopped(failure) = events[1] else {
         panic!("missing cancellation summary")
@@ -112,6 +118,130 @@ fn capture_http(
         captured.lock().unwrap().push(event);
     });
     observations
+}
+
+#[tokio::test]
+async fn deadline_during_backoff_reports_the_scheduled_rejection_as_terminal() {
+    let mut response = wire(StatusCode::TOO_MANY_REQUESTS, "");
+    response
+        .headers
+        .insert("retry-after", HeaderValue::from_static("60"));
+    response
+        .headers
+        .insert("x-request-id", HeaderValue::from_static("req_backoff"));
+    let config =
+        OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(ResilienceConfig {
+            retry_budget: Duration::from_millis(100),
+            ..policy(1)
+        });
+    let (mut session, _, client) = observed(config, vec![response]).await;
+    let observations = capture_http(&mut session);
+    assert!(session.begin_turn(request(), None).await.is_err());
+    assert_eq!(client.requests.lock().unwrap().len(), 1);
+    let observations = observations.lock().unwrap();
+    assert_eq!(observations.len(), 2);
+    assert!(observations[0].retry_number.is_some());
+    assert_eq!(observations[1].retry_number, None);
+    assert_eq!(observations[0].cause, observations[1].cause);
+    let RetryCause::HttpRejection(rejection) = &observations[1].cause else {
+        panic!("expected rejection")
+    };
+    assert_eq!(rejection.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        rejection.provider_request_id.as_deref(),
+        Some("req_backoff")
+    );
+}
+
+#[tokio::test]
+async fn late_wake_or_dropped_backoff_finalizes_the_pending_rejection_once() {
+    for drop_wait in [false, true] {
+        let mut response = wire(StatusCode::TOO_MANY_REQUESTS, "");
+        response
+            .headers
+            .insert("x-request-id", HeaderValue::from_static("req_pending"));
+        let config =
+            OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(ResilienceConfig {
+                initial_backoff: Duration::from_millis(50),
+                max_backoff: Duration::from_millis(50),
+                retry_budget: Duration::from_millis(100),
+                ..policy(1)
+            });
+        let (mut session, _, client) = observed(config, vec![response]).await;
+        let observations = capture_http(&mut session);
+        let mut opening = Box::pin(session.begin_turn(request(), None));
+        assert!(futures_util::poll!(opening.as_mut()).is_pending());
+        if drop_wait {
+            drop(opening);
+        } else {
+            // Do not poll the opening future until both timers are ready.
+            tokio::time::sleep(Duration::from_millis(125)).await;
+            let error = opening.await.err().unwrap();
+            assert_eq!(
+                error.provider_failure().unwrap().reason,
+                ProviderFailureReason::RetryBudget
+            );
+        }
+        assert_eq!(client.requests.lock().unwrap().len(), 1);
+        let observations = observations.lock().unwrap();
+        assert_eq!(observations.len(), 2);
+        assert_eq!(observations[0].retry_number, Some(0));
+        assert_eq!(observations[1].retry_number, None);
+        assert_eq!(observations[0].cause, observations[1].cause);
+        let RetryCause::HttpRejection(rejection) = &observations[1].cause else {
+            panic!("expected rejection")
+        };
+        assert_eq!(
+            rejection.provider_request_id.as_deref(),
+            Some("req_pending")
+        );
+    }
+}
+
+#[tokio::test]
+async fn refreshed_rejection_is_terminal_only_if_cancellation_prevents_the_resend() {
+    for cancel in [false, true] {
+        let mut response = wire(StatusCode::UNAUTHORIZED, "");
+        response
+            .headers
+            .insert("x-request-id", HeaderValue::from_static("req_refresh"));
+        let (mut session, _, client) = observed(
+            OpenAIResponsesConfig::new("secret", "gpt-test"),
+            vec![response, wire(StatusCode::OK, SUCCESS)],
+        )
+        .await;
+        let controller = CancellationController::new();
+        let cancellation = TurnCancellation::new(controller.handle());
+        let observations = Arc::new(Mutex::new(Vec::new()));
+        let captured = observations.clone();
+        session.client = session.client.clone().with_retry_observer(move |event| {
+            if cancel && event.retry_number.is_some() {
+                controller.interrupt();
+            }
+            captured.lock().unwrap().push(event);
+        });
+        let result = session.begin_turn(request(), Some(&cancellation)).await;
+        let observations = observations.lock().unwrap();
+        assert_eq!(observations[0].retry_number, Some(0));
+        let RetryCause::HttpRejection(rejection) = &observations[0].cause else {
+            panic!("expected rejection")
+        };
+        assert_eq!(
+            rejection.provider_request_id.as_deref(),
+            Some("req_refresh")
+        );
+        if cancel {
+            assert!(matches!(result, Err(LoopError::Cancelled)));
+            assert_eq!(client.requests.lock().unwrap().len(), 1);
+            assert_eq!(observations.len(), 2);
+            assert_eq!(observations[1].retry_number, None);
+            assert_eq!(observations[0].cause, observations[1].cause);
+        } else {
+            assert!(result.is_ok());
+            assert_eq!(client.requests.lock().unwrap().len(), 2);
+            assert_eq!(observations.len(), 1);
+        }
+    }
 }
 
 #[tokio::test]
@@ -717,6 +847,7 @@ async fn cancellation_during_initial_auth_and_refresh_preserves_phase_accounting
             },
         )
         .await;
+        let observations = capture_http(&mut session);
         let controller = CancellationController::new();
         let cancellation = TurnCancellation::new(controller.handle());
         let future = session.begin_turn(request(), Some(&cancellation));
@@ -724,6 +855,11 @@ async fn cancellation_during_initial_auth_and_refresh_preserves_phase_accounting
         assert!(futures_util::poll!(future.as_mut()).is_pending());
         controller.interrupt();
         assert!(matches!(future.await, Err(LoopError::Cancelled)));
+        let observations = observations.lock().unwrap();
+        assert_eq!(observations.len(), usize::from(!initial));
+        if !initial {
+            assert_eq!(observations[0].retry_number, None);
+        }
         let events = events.lock().unwrap();
         let Some(ProviderRetryEvent::Stopped(failure)) = events.last() else {
             panic!("missing stop")

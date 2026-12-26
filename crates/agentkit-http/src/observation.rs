@@ -19,8 +19,13 @@ pub struct HttpRejection {
 
 impl HttpRejection {
     pub fn from_response(response: &HttpResponse) -> Self {
+        Self::from_headers(response.status(), response.headers())
+    }
+
+    /// Extract the same sanitized metadata for transports such as HTTP upgrades.
+    pub fn from_headers(status: StatusCode, headers: &crate::HeaderMap) -> Self {
         let request_id = |name: &str| {
-            let value = response.headers().get(name)?;
+            let value = headers.get(name)?;
             if value.is_sensitive() {
                 return None;
             }
@@ -33,7 +38,7 @@ impl HttpRejection {
             .then(|| id.to_owned())
         };
         Self {
-            status: response.status(),
+            status,
             provider_request_id: request_id("request-id").or_else(|| request_id("x-request-id")),
             aws_request_id: request_id("x-amzn-requestid"),
             error_type: None,
