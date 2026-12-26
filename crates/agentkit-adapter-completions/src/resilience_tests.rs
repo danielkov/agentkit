@@ -154,6 +154,7 @@ fn replay_request(
         reauthenticated: Arc::new(AtomicBool::new(false)),
         resilience,
         deadline,
+        started: Instant::now(),
         retries_used: Arc::new(AtomicUsize::new(0)),
         unknown_throttles: Arc::default(),
     }
@@ -222,6 +223,53 @@ fn retries_retryable_status_with_identical_body_bytes() {
 }
 
 #[test]
+fn observes_replay_rejection_retry_and_terminal_status_in_order() {
+    block_on(async {
+        let client = Arc::new(SequenceClient {
+            statuses: std::sync::Mutex::new(VecDeque::from([
+                StatusCode::SERVICE_UNAVAILABLE,
+                StatusCode::FORBIDDEN,
+            ])),
+            bodies: std::sync::Mutex::default(),
+        });
+        let mut request = replay_request(
+            client,
+            None,
+            Some(ResilienceConfig {
+                max_retries: 2,
+                initial_backoff: Duration::ZERO,
+                ..ResilienceConfig::default()
+            }),
+        );
+        let observations = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = observations.clone();
+        request.client = request
+            .client
+            .with_retry_observer(move |event| sink.lock().unwrap().push(event));
+        assert!(
+            request
+                .replay_stream(RetryCause::TruncatedStream)
+                .await
+                .is_err()
+        );
+        let events = observations.lock().unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].cause, RetryCause::TruncatedStream);
+        assert_eq!(events[0].retry_number, Some(0));
+        assert!(
+            matches!(&events[1].cause, RetryCause::HttpRejection(r) if r.status == StatusCode::SERVICE_UNAVAILABLE)
+        );
+        assert_eq!(events[1].retry_number, Some(1));
+        assert_eq!(events[1].delay, Some(Duration::ZERO));
+        assert!(
+            matches!(&events[2].cause, RetryCause::HttpRejection(r) if r.status == StatusCode::FORBIDDEN)
+        );
+        assert_eq!(events[2].retry_number, None);
+        assert_eq!(events[2].delay, None);
+    });
+}
+
+#[test]
 fn logical_retry_budget_bounds_authentication_attempt_body_backoff_and_stream() {
     block_on(async {
         let short = || ResilienceConfig {
@@ -261,6 +309,7 @@ fn logical_retry_budget_bounds_authentication_attempt_body_backoff_and_stream() 
             reauthenticated: Arc::new(AtomicBool::new(false)),
             deadline: Some(LogicalDeadline::new(attempt_config.retry_budget)),
             resilience: Some(attempt_config),
+            started: Instant::now(),
             retries_used: Arc::new(AtomicUsize::new(0)),
             unknown_throttles: Arc::default(),
         };
@@ -334,7 +383,7 @@ fn stream_does_not_retry_non_transient_body_errors() {
     block_on(async {
         let replay_calls = Arc::new(AtomicUsize::new(0));
         let replay_counter = replay_calls.clone();
-        let replay: StreamReplay = Box::new(move || {
+        let replay: StreamReplay = Box::new(move |_| {
             replay_counter.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { unreachable!("non-transient errors must not replay") })
         });
@@ -360,7 +409,7 @@ fn stream_retries_only_before_output_without_supersession() {
     block_on(async {
         let replay_calls = Arc::new(AtomicUsize::new(0));
         let replay_counter = replay_calls.clone();
-        let replay: StreamReplay = Box::new(move || {
+        let replay: StreamReplay = Box::new(move |_| {
             replay_counter.fetch_add(1, Ordering::SeqCst);
             let body: BodyStream =
                 Box::pin(stream::iter([Ok::<_, HttpError>(Bytes::from_static(
@@ -920,7 +969,7 @@ fn comments_keep_stream_alive() {
 fn dropping_a_poll_resumes_the_same_replacement() {
     use futures_util::FutureExt;
     block_on(async {
-        let replay: StreamReplay = Box::new(move || {
+        let replay: StreamReplay = Box::new(move |_| {
             Box::pin(async move {
                 let mut first_poll = true;
                 std::future::poll_fn(|cx| {
@@ -1203,7 +1252,12 @@ fn proactive_authentication_cannot_change_account_on_retry_or_reopen() {
                 .with_retry_policy(agentkit_http::HttpRetryPolicy::AllRejections);
             let error = if status.is_success() {
                 request.open_response().await.unwrap();
-                request.clone().replay_stream().await.err().unwrap()
+                request
+                    .clone()
+                    .replay_stream(RetryCause::StreamInterrupted)
+                    .await
+                    .err()
+                    .unwrap()
             } else {
                 request.open_response().await.unwrap_err()
             };

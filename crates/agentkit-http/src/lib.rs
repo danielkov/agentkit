@@ -8,6 +8,7 @@
 mod authentication;
 mod client;
 mod error;
+mod observation;
 mod request;
 mod resilience;
 mod response;
@@ -21,6 +22,7 @@ mod reqwest_middleware_impl;
 pub use authentication::{Authentication, AuthenticationAttempt, AuthenticationProvider};
 pub use client::{Http, HttpClient, HttpRetryPolicy};
 pub use error::{BoxError, HttpError};
+pub use observation::{HttpRejection, RetryCause, RetryObservation};
 pub use request::{HttpRequest, HttpRequestBuilder};
 pub use resilience::{
     LogicalDeadline, ResilienceConfig, StreamIdleTimer, TruncatedStreamDetector,

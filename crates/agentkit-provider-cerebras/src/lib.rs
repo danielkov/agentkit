@@ -47,9 +47,9 @@ use std::time::{Duration, Instant};
 use agentkit_core::TurnCancellation;
 use agentkit_http::{
     Authentication, AuthenticationAttempt, AuthenticationProvider, BodyStream, Bytes, Http,
-    HttpError, HttpRequestBuilder, HttpResponse, LogicalDeadline, ResilienceConfig, StatusCode,
-    StreamIdleTimer, TruncatedStreamDetector, is_retryable_body_read, is_retryable_status,
-    retry_hint, run_bounded, sleep as resilience_sleep,
+    HttpError, HttpRejection, HttpRequestBuilder, HttpResponse, LogicalDeadline, ResilienceConfig,
+    RetryCause, StatusCode, StreamIdleTimer, TruncatedStreamDetector, is_retryable_body_read,
+    is_retryable_status, retry_hint, run_bounded, sleep as resilience_sleep,
 };
 use agentkit_loop::{
     LoopError, ModelAdapter, ModelSession, ModelTurn, ModelTurnEvent, ProviderClassification,
@@ -174,7 +174,7 @@ enum TurnInner {
 }
 
 type ReplayFuture = BoxFuture<'static, Result<(BodyStream, TruncatedStreamDetector), LoopError>>;
-type StreamReplay = Box<dyn FnMut() -> ReplayFuture + Send>;
+type StreamReplay = Box<dyn FnMut(RetryCause) -> ReplayFuture + Send>;
 
 struct StreamingState {
     body: BodyStream,
@@ -271,6 +271,7 @@ pub(crate) struct RequestExecutor {
     resilience: Option<ResilienceConfig>,
     deadline: Option<LogicalDeadline>,
     retries_used: Arc<AtomicUsize>,
+    started: Instant,
 }
 
 impl RequestExecutor {
@@ -292,6 +293,7 @@ impl RequestExecutor {
             resilience,
             deadline,
             retries_used: Arc::new(AtomicUsize::new(0)),
+            started: Instant::now(),
         }
     }
 
@@ -337,7 +339,7 @@ impl RequestExecutor {
                 }) if self.inference
                     && let Some(retry) = self.reserve_retry() =>
                 {
-                    self.wait_before_retry(retry, None).await?;
+                    self.wait_before_retry(retry, RetryCause::Transport).await?;
                 }
                 result => break result?,
             }
@@ -383,10 +385,14 @@ impl RequestExecutor {
     pub(crate) async fn wait_before_retry(
         &self,
         retry_number: usize,
-        headers: Option<&agentkit_http::HeaderMap>,
+        cause: RetryCause,
     ) -> Result<(), HttpError> {
-        self.wait_for_retry_delay(self.retry_delay(retry_number, headers))
-            .await
+        let delay = self.retry_delay(retry_number, None);
+        if self.inference {
+            self.client
+                .observe_retry(self.started, retry_number, delay, cause);
+        }
+        self.wait_for_retry_delay(delay).await
     }
 
     async fn wait_for_retry_delay(&self, delay: Duration) -> Result<(), HttpError> {
@@ -512,6 +518,14 @@ impl RequestExecutor {
                     if response.status() == StatusCode::UNAUTHORIZED
                         && !self.reauthenticated.swap(true, Ordering::SeqCst)
                     {
+                        if self.inference {
+                            self.client.observe_retry(
+                                self.started,
+                                self.retries_used.load(Ordering::SeqCst),
+                                Duration::ZERO,
+                                RetryCause::HttpRejection(HttpRejection::from_response(&response)),
+                            );
+                        }
                         drop(response);
                         self.authenticate(Some(&authentication)).await?;
                         continue;
@@ -524,6 +538,14 @@ impl RequestExecutor {
                         && let Some(retry_number) = self.reserve_retry()
                     {
                         let delay = self.retry_delay(retry_number, Some(response.headers()));
+                        if self.inference {
+                            self.client.observe_retry(
+                                self.started,
+                                retry_number,
+                                delay,
+                                RetryCause::HttpRejection(HttpRejection::from_response(&response)),
+                            );
+                        }
                         drop(response);
                         self.wait_for_retry_delay(delay).await?;
                         // The first 401 gets the original one-shot refresh. Later 401s
@@ -537,7 +559,8 @@ impl RequestExecutor {
                 }
                 Err(error) if retry_safe && error.is_retryable_transport() => {
                     if let Some(retry_number) = self.reserve_retry() {
-                        self.wait_before_retry(retry_number, None).await?;
+                        self.wait_before_retry(retry_number, RetryCause::Transport)
+                            .await?;
                         continue;
                     }
                     return Err(error);
@@ -580,7 +603,8 @@ impl RequestExecutor {
                 Ok(body) => return Ok(BufferedResponse { status, body }),
                 Err(error) if retry_safe && is_retryable_body_read(status, &error) => {
                     if let Some(retry_number) = self.reserve_retry() {
-                        self.wait_before_retry(retry_number, None).await?;
+                        self.wait_before_retry(retry_number, RetryCause::Transport)
+                            .await?;
                         continue;
                     }
                     return Err(error);
@@ -642,26 +666,40 @@ impl InferenceRequest {
         loop {
             let response = self.send().await?;
             let status = response.status();
-            if status.is_success()
-                || self.executor.resilience.is_none()
-                || !self.executor.client.retries_all_rejections()
-            {
+            if status.is_success() {
                 return Ok(response);
             }
-            let delay = self
-                .executor
-                .reserve_retry()
-                .map(|retry| self.executor.retry_delay(retry, Some(response.headers())));
+            let mut rejection = HttpRejection::from_response(&response);
+            let client = &self.executor.client;
+            let started = self.executor.started;
+            if self.executor.resilience.is_none() || !client.retries_all_rejections() {
+                client.observe_rejection(started, rejection);
+                return Ok(response);
+            }
+            let retry = self.executor.reserve_retry().map(|number| {
+                (
+                    number,
+                    self.executor.retry_delay(number, Some(response.headers())),
+                )
+            });
             if status == StatusCode::BAD_REQUEST {
-                self.check_context(response).await?;
+                if let Err(error) = self.check_context(response).await {
+                    if error.is_context_length_exceeded() {
+                        rejection.classification = Some("context_length_exceeded");
+                    }
+                    client.observe_rejection(started, rejection);
+                    return Err(error);
+                }
             } else {
                 drop(response);
             }
-            let Some(delay) = delay else {
+            let Some((number, delay)) = retry else {
+                client.observe_rejection(started, rejection);
                 return Err(LoopError::Provider(format!(
                     "Cerebras request failed with status {status}"
                 )));
             };
+            client.observe_retry(started, number, delay, RetryCause::HttpRejection(rejection));
             self.executor
                 .wait_for_retry_delay(delay)
                 .await
@@ -782,12 +820,15 @@ impl InferenceRequest {
         })
     }
 
-    async fn replay_stream(&self) -> Result<(BodyStream, TruncatedStreamDetector), LoopError> {
+    async fn replay_stream(
+        &self,
+        cause: RetryCause,
+    ) -> Result<(BodyStream, TruncatedStreamDetector), LoopError> {
         let retry_number = self.executor.reserve_retry().ok_or_else(|| {
             LoopError::Provider("Cerebras stream failed and retry budget is exhausted".into())
         })?;
         self.executor
-            .wait_before_retry(retry_number, None)
+            .wait_before_retry(retry_number, cause)
             .await
             .map_err(|error| LoopError::Provider(format!("retry backoff failed: {error}")))?;
         let response = self.open_response().await?;
@@ -904,10 +945,11 @@ impl ModelSession for CerebrasSession {
                     let replay = config.resilience.as_ref().and_then(|resilience| {
                         (resilience.max_retries > 0).then(|| {
                             let inference_request = inference_request.clone();
-                            Box::new(move || {
+                            Box::new(move |cause| {
                                 let inference_request = inference_request.clone();
-                                Box::pin(async move { inference_request.replay_stream().await })
-                                    as BoxFuture<'static, _>
+                                Box::pin(
+                                    async move { inference_request.replay_stream(cause).await },
+                                ) as BoxFuture<'static, _>
                             }) as StreamReplay
                         })
                     });
@@ -943,7 +985,10 @@ impl ModelSession for CerebrasSession {
                         if let Some(retry_number) = inference_request.executor.reserve_retry() {
                             inference_request
                                 .executor
-                                .wait_before_retry(retry_number, None)
+                                .wait_before_retry(
+                                    retry_number,
+                                    RetryCause::from_stream_error(&error),
+                                )
                                 .await
                                 .map_err(|error| {
                                     LoopError::Provider(format!("retry backoff failed: {error}"))
@@ -1150,7 +1195,7 @@ async fn next_streaming_event(
                     Ok(()) => "Cerebras stream ended before its terminal event".to_owned(),
                     Err(error) => format!("Cerebras stream body error: {error}"),
                 };
-                Some(LoopError::Provider(message))
+                Some((LoopError::Provider(message), RetryCause::TruncatedStream))
             }
             Err(error) if !error.is_retryable_transport() => {
                 return Err(LoopError::Provider(format!(
@@ -1160,12 +1205,13 @@ async fn next_streaming_event(
             Err(_) if !*has_retry_policy => {
                 return Err(transient_failure(ProviderFailureReason::Transport, None));
             }
-            Err(error) => Some(LoopError::Provider(format!(
-                "Cerebras stream body error: {error}"
-            ))),
+            Err(error) => Some((
+                LoopError::Provider(format!("Cerebras stream body error: {error}")),
+                RetryCause::from_stream_error(&error),
+            )),
         };
 
-        let Some(failure) = failure else {
+        let Some((failure, cause)) = failure else {
             continue;
         };
         if *visible_output && !*allow_supersession {
@@ -1177,7 +1223,7 @@ async fn next_streaming_event(
         };
         // Release the failed connection before waiting for another one.
         *body = Box::pin(futures_util::stream::empty());
-        *reopening = Some(reopen());
+        *reopening = Some(reopen(cause));
     }
 }
 
@@ -1665,7 +1711,11 @@ mod tests {
             (true, Some(4), 4),
         ] {
             let client = Arc::new(StatusSequence(AtomicUsize::new(0)));
-            let mut http = Http::from_arc(client.clone());
+            let observations = Arc::new(Mutex::new(Vec::new()));
+            let sink = observations.clone();
+            let mut http = Http::from_arc(client.clone()).with_retry_observer(move |observation| {
+                sink.lock().unwrap().push(observation);
+            });
             if opt_in {
                 http = http.with_retry_policy(agentkit_http::HttpRetryPolicy::AllRejections);
             }
@@ -1689,6 +1739,23 @@ mod tests {
                 .unwrap();
             assert_eq!(client.0.load(Ordering::SeqCst), sends);
             assert_eq!(error.is_context_length_exceeded(), sends == 4);
+            let observations = observations.lock().unwrap();
+            assert_eq!(observations.len(), sends);
+            for (index, observation) in observations.iter().enumerate() {
+                let RetryCause::HttpRejection(rejection) = &observation.cause else {
+                    panic!("expected HTTP rejection");
+                };
+                assert_eq!(rejection.status.as_u16(), [530, 400, 429, 400][index]);
+                assert_eq!(
+                    rejection.classification,
+                    (index == 3).then_some("context_length_exceeded")
+                );
+                assert_eq!(
+                    observation.retry_number,
+                    (index + 1 < sends).then_some(index)
+                );
+                assert_eq!(observation.delay.is_some(), index + 1 < sends);
+            }
             if opt_in && limit.is_some() {
                 assert!(!format!("{error:?}").contains("SECRET"));
             }
@@ -1801,7 +1868,7 @@ mod tests {
         state.visible_output = true;
         state.allow_supersession = true;
         let mut started = false;
-        state.replay = Some(Box::new(move || {
+        state.replay = Some(Box::new(move |_| {
             assert!(!std::mem::replace(&mut started, true));
             Box::pin(async {
                 tokio::task::yield_now().await;
@@ -1923,7 +1990,7 @@ mod tests {
         ]));
         let replay_count = Arc::new(AtomicUsize::new(0));
         let count = replay_count.clone();
-        let replay: StreamReplay = Box::new(move || {
+        let replay: StreamReplay = Box::new(move |_| {
             count.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Err(LoopError::Provider("unexpected replay".into())) })
         });
@@ -1965,7 +2032,7 @@ mod tests {
         ))]));
         let replay_count = Arc::new(AtomicUsize::new(0));
         let count = replay_count.clone();
-        let replay: StreamReplay = Box::new(move || {
+        let replay: StreamReplay = Box::new(move |_| {
             count.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { unreachable!("non-transient errors must not replay") })
         });

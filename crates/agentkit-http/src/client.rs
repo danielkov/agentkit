@@ -1,4 +1,6 @@
+use crate::{HttpRejection, RetryCause, RetryObservation};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use http::Method;
@@ -37,6 +39,7 @@ pub enum HttpRetryPolicy {
 pub struct Http {
     inner: Arc<dyn HttpClient>,
     retry_policy: HttpRetryPolicy,
+    observer: Option<Arc<dyn Fn(RetryObservation) + Send + Sync>>,
 }
 
 impl Http {
@@ -48,6 +51,48 @@ impl Http {
         Self {
             inner,
             retry_policy: HttpRetryPolicy::default(),
+            observer: None,
+        }
+    }
+
+    /// Observe adapter retry decisions and terminal HTTP rejections on this handle
+    /// and its clones. Raw HTTP sends do not emit events. The callback runs inline
+    /// and may run concurrently; it should return promptly without panicking.
+    pub fn with_retry_observer(
+        mut self,
+        observer: impl Fn(RetryObservation) + Send + Sync + 'static,
+    ) -> Self {
+        self.observer = Some(Arc::new(observer));
+        self
+    }
+
+    /// For adapters: report the selected delay before beginning backoff.
+    pub fn observe_retry(
+        &self,
+        started: Instant,
+        retry_number: usize,
+        delay: Duration,
+        cause: RetryCause,
+    ) {
+        if let Some(observer) = &self.observer {
+            observer(RetryObservation {
+                cause,
+                elapsed: started.elapsed(),
+                retry_number: Some(retry_number),
+                delay: Some(delay),
+            });
+        }
+    }
+
+    /// For adapters: report a rejection that will be returned to the caller.
+    pub fn observe_rejection(&self, started: Instant, rejection: HttpRejection) {
+        if let Some(observer) = &self.observer {
+            observer(RetryObservation {
+                cause: RetryCause::HttpRejection(rejection),
+                elapsed: started.elapsed(),
+                retry_number: None,
+                delay: None,
+            });
         }
     }
 

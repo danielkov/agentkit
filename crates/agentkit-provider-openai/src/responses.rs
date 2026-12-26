@@ -18,8 +18,8 @@ use agentkit_core::{
 };
 use agentkit_http::{
     Authentication, AuthenticationAttempt, AuthenticationProvider, HeaderMap, HeaderValue, Http,
-    HttpError, ResilienceConfig, StatusCode, StreamIdleTimer, TruncatedStreamDetector,
-    is_retryable_status, sleep,
+    HttpError, HttpRejection, ResilienceConfig, RetryCause, StatusCode, StreamIdleTimer,
+    TruncatedStreamDetector, is_retryable_status, sleep,
 };
 use agentkit_loop::{
     LoopError, ModelAdapter, ModelSession, ModelTurn, ModelTurnEvent, ModelTurnResult,
@@ -1058,6 +1058,20 @@ impl OpenAIResponsesTurn {
                     .as_ref()
                     .expect("retry requires resilience")
                     .retry_delay(self.context.retries, failure.headers.as_ref());
+                if let Some(attempt) = &self.attempt
+                    && matches!(attempt.body, LiveBody::Http(_))
+                {
+                    let cause = if attempt.eof && attempt.truncated.finish().is_err() {
+                        RetryCause::TruncatedStream
+                    } else if failure.error.provider_failure().is_some_and(|provider| {
+                        provider.reason == ProviderFailureReason::IdleTimeout
+                    }) {
+                        RetryCause::StreamIdle
+                    } else {
+                        RetryCause::StreamInterrupted
+                    };
+                    self.context.observe_retry(delay, cause);
+                }
                 self.context.tracker.scheduled(&failure.error, delay);
                 // Observers may request cancellation without re-entering this turn.
                 // Finalize now: the driver can drop the turn after this event.
@@ -3585,6 +3599,11 @@ fn charge_wire_bytes(
 }
 
 impl ResponsesRequestContext {
+    fn observe_retry(&self, delay: Duration, cause: RetryCause) {
+        self.client
+            .observe_retry(self.tracker.started_at, self.retries, delay, cause);
+    }
+
     fn note_failure(&mut self, failure: &AttemptFailure) -> Result<(), LoopError> {
         self.tracker.note_failure(&failure.error);
         // Delivery is ambiguous both during send and while awaiting a response.
@@ -3777,8 +3796,10 @@ async fn open_live_attempt(
                 .first_progress_timeout
                 .map_or(setup, |first| first.min(setup)),
         );
+        // Set only once an HTTP send starts, including after WebSocket fallback.
+        let mut http_cause = None;
         let opened = attempt_with_timeout(
-            send_live_attempt(context, cancellation),
+            send_live_attempt(context, cancellation, &mut http_cause),
             open_timeout,
             logical_deadline.as_ref(),
             cancellation,
@@ -3799,6 +3820,12 @@ async fn open_live_attempt(
             }
         };
         if let Err(failure) = &mut result {
+            if let Some(RetryCause::HttpRejection(rejection)) = &mut http_cause
+                && let Some(provider) = failure.error.provider_failure()
+            {
+                rejection.error_type = provider.upstream.error_type.diagnostic_label();
+                rejection.classification = provider.upstream.code.diagnostic_label();
+            }
             context.note_failure(failure)?;
             if context.websocket_sent {
                 // A timeout may interrupt the send after bytes have left the socket.
@@ -3813,7 +3840,17 @@ async fn open_live_attempt(
             }
             Err(failure) if is_unauthorized(&failure.error) && !context.refreshed => {
                 context.tracker.scheduled(&failure.error, Duration::ZERO);
-                refresh_authentication(context, cancellation).await?;
+                let refreshed = refresh_authentication(context, cancellation).await;
+                if let Some(RetryCause::HttpRejection(rejection)) = http_cause {
+                    if refreshed.is_ok() {
+                        context.observe_retry(Duration::ZERO, RetryCause::HttpRejection(rejection));
+                    } else {
+                        context
+                            .client
+                            .observe_rejection(context.tracker.started_at, rejection);
+                    }
+                }
+                refreshed?;
             }
             Err(failure)
                 if failure.retryable
@@ -3830,6 +3867,9 @@ async fn open_live_attempt(
                     .as_ref()
                     .expect("retry requires resilience")
                     .retry_delay(context.retries, failure.headers.as_ref());
+                if let Some(cause) = http_cause {
+                    context.observe_retry(delay, cause);
+                }
                 context.tracker.scheduled(&failure.error, delay);
                 context.retries += 1;
                 cancellable(
@@ -3854,7 +3894,14 @@ async fn open_live_attempt(
                     refresh_authentication(context, cancellation).await?;
                 }
             }
-            Err(failure) => return Err(stopped_attempt(context, failure)),
+            Err(failure) => {
+                if let Some(RetryCause::HttpRejection(rejection)) = http_cause {
+                    context
+                        .client
+                        .observe_rejection(context.tracker.started_at, rejection);
+                }
+                return Err(stopped_attempt(context, failure));
+            }
         }
     }
 }
@@ -3877,6 +3924,7 @@ impl From<AttemptFailure> for OpenFailure {
 async fn send_live_attempt(
     context: &mut ResponsesRequestContext,
     cancellation: Option<&TurnCancellation>,
+    http_cause: &mut Option<RetryCause>,
 ) -> Result<LiveAttempt, OpenFailure> {
     deadline_remaining(context.deadline.as_ref())
         .map_err(|error| nonretryable(http_loop_error(error)))?;
@@ -3967,6 +4015,7 @@ async fn send_live_attempt(
             // Count only a polled send, after preflight and cancellation checks.
             context.tracker.accounting.attempts =
                 context.tracker.accounting.attempts.saturating_add(1);
+            *http_cause = Some(RetryCause::Transport);
             context.client.execute(request).await
         },
         cancellation,
@@ -3977,6 +4026,9 @@ async fn send_live_attempt(
 
     let status = response.status();
     if !status.is_success() {
+        *http_cause = Some(RetryCause::HttpRejection(HttpRejection::from_response(
+            &response,
+        )));
         let headers = retry::rejection_headers(context, status, response.headers());
         return Err(OpenFailure::Rejected {
             status,
@@ -6734,7 +6786,10 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
                 responses: Mutex::new(VecDeque::from([
                     WireResponse {
                         status: StatusCode::SERVICE_UNAVAILABLE,
-                        headers: HeaderMap::new(),
+                        headers: HeaderMap::from_iter([(
+                            header::HeaderName::from_static("x-request-id"),
+                            HeaderValue::from_static("req_503"),
+                        )]),
                         body: "",
                     },
                     WireResponse {
@@ -6747,14 +6802,28 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
             });
             let mut config = OpenAIResponsesConfig::new("secret", "gpt-test");
             config.resilience = resilience;
-            let adapter =
-                OpenAIResponsesAdapter::with_client(config, Http::from_arc(client.clone()));
+            let observations = Arc::new(Mutex::new(Vec::new()));
+            let captured = observations.clone();
+            let http = Http::from_arc(client.clone()).with_retry_observer(move |event| {
+                captured.lock().unwrap().push(event);
+            });
+            let adapter = OpenAIResponsesAdapter::with_client(config, http);
             let mut session = adapter
                 .start_session(SessionConfig::new("session"))
                 .await
                 .unwrap();
             let result = session.begin_turn(request(), None).await;
             assert_eq!(result.is_ok(), succeeds);
+            let observations = observations.lock().unwrap();
+            assert_eq!(observations.len(), 1);
+            let event = &observations[0];
+            assert_eq!(event.retry_number, succeeds.then_some(0));
+            assert_eq!(event.delay, succeeds.then_some(Duration::ZERO));
+            let RetryCause::HttpRejection(rejection) = &event.cause else {
+                panic!("expected a rejection");
+            };
+            assert_eq!(rejection.status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(rejection.provider_request_id.as_deref(), Some("req_503"));
             assert_eq!(client.requests.lock().unwrap().len(), expected_requests);
         }
     }

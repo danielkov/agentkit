@@ -42,6 +42,30 @@ pub enum UpstreamErrorKind {
     Unknown,
 }
 
+impl UpstreamErrorKind {
+    /// Stable diagnostic spelling for recognized upstream classifications.
+    pub fn diagnostic_label(self) -> Option<&'static str> {
+        match self {
+            UpstreamErrorKind::ServiceUnavailableError => Some("service_unavailable_error"),
+            UpstreamErrorKind::ServerIsOverloaded => Some("server_is_overloaded"),
+            UpstreamErrorKind::ServerError => Some("server_error"),
+            UpstreamErrorKind::RateLimitError => Some("rate_limit_error"),
+            UpstreamErrorKind::RateLimitExceeded => Some("rate_limit_exceeded"),
+            UpstreamErrorKind::TemporarilyUnavailable => Some("temporarily_unavailable"),
+            UpstreamErrorKind::AuthenticationError => Some("authentication_error"),
+            UpstreamErrorKind::InvalidApiKey => Some("invalid_api_key"),
+            UpstreamErrorKind::InvalidAuthentication => Some("invalid_authentication"),
+            UpstreamErrorKind::Unauthorized => Some("unauthorized"),
+            UpstreamErrorKind::InvalidRequestError => Some("invalid_request_error"),
+            UpstreamErrorKind::PermissionDenied => Some("permission_denied"),
+            UpstreamErrorKind::InsufficientQuota => Some("insufficient_quota"),
+            UpstreamErrorKind::ContentPolicyViolation => Some("content_policy_violation"),
+            UpstreamErrorKind::ContextLengthExceeded => Some("context_length_exceeded"),
+            UpstreamErrorKind::Unknown => None,
+        }
+    }
+}
+
 /// Sanitized source classification, kept separate from the local stopping reason.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderClassification {
