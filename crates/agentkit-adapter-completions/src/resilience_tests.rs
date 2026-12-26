@@ -154,6 +154,7 @@ fn replay_request(
         reauthenticated: Arc::new(AtomicBool::new(false)),
         resilience,
         deadline,
+        started: Instant::now(),
         retries_used: Arc::new(AtomicUsize::new(0)),
         unknown_throttles: Arc::default(),
     }
@@ -221,6 +222,58 @@ fn retries_retryable_status_with_identical_body_bytes() {
     });
 }
 
+fn observe(client: &mut Http) -> Arc<std::sync::Mutex<Vec<agentkit_http::RetryObservation>>> {
+    let observations = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = observations.clone();
+    *client = client
+        .clone()
+        .with_retry_observer(move |event| sink.lock().unwrap().push(event));
+    observations
+}
+
+#[test]
+fn observes_replay_rejection_retry_and_terminal_status_in_order() {
+    block_on(async {
+        let client = Arc::new(SequenceClient {
+            statuses: std::sync::Mutex::new(VecDeque::from([
+                StatusCode::SERVICE_UNAVAILABLE,
+                StatusCode::FORBIDDEN,
+            ])),
+            bodies: std::sync::Mutex::default(),
+        });
+        let mut request = replay_request(
+            client,
+            None,
+            Some(ResilienceConfig {
+                max_retries: 2,
+                initial_backoff: Duration::ZERO,
+                ..ResilienceConfig::default()
+            }),
+        );
+        let observations = observe(&mut request.client);
+        assert!(
+            request
+                .replay_stream(RetryCause::TruncatedStream)
+                .await
+                .is_err()
+        );
+        let events = observations.lock().unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].cause, RetryCause::TruncatedStream);
+        assert_eq!(events[0].retry_number, Some(0));
+        assert!(
+            matches!(&events[1].cause, RetryCause::HttpRejection(r) if r.status == StatusCode::SERVICE_UNAVAILABLE)
+        );
+        assert_eq!(events[1].retry_number, Some(1));
+        assert_eq!(events[1].delay, Some(Duration::ZERO));
+        assert!(
+            matches!(&events[2].cause, RetryCause::HttpRejection(r) if r.status == StatusCode::FORBIDDEN)
+        );
+        assert_eq!(events[2].retry_number, None);
+        assert_eq!(events[2].delay, None);
+    });
+}
+
 #[test]
 fn logical_retry_budget_bounds_authentication_attempt_body_backoff_and_stream() {
     block_on(async {
@@ -261,6 +314,7 @@ fn logical_retry_budget_bounds_authentication_attempt_body_backoff_and_stream() 
             reauthenticated: Arc::new(AtomicBool::new(false)),
             deadline: Some(LogicalDeadline::new(attempt_config.retry_budget)),
             resilience: Some(attempt_config),
+            started: Instant::now(),
             retries_used: Arc::new(AtomicUsize::new(0)),
             unknown_throttles: Arc::default(),
         };
@@ -334,7 +388,7 @@ fn stream_does_not_retry_non_transient_body_errors() {
     block_on(async {
         let replay_calls = Arc::new(AtomicUsize::new(0));
         let replay_counter = replay_calls.clone();
-        let replay: StreamReplay = Box::new(move || {
+        let replay: StreamReplay = Box::new(move |_| {
             replay_counter.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { unreachable!("non-transient errors must not replay") })
         });
@@ -360,7 +414,7 @@ fn stream_retries_only_before_output_without_supersession() {
     block_on(async {
         let replay_calls = Arc::new(AtomicUsize::new(0));
         let replay_counter = replay_calls.clone();
-        let replay: StreamReplay = Box::new(move || {
+        let replay: StreamReplay = Box::new(move |_| {
             replay_counter.fetch_add(1, Ordering::SeqCst);
             let body: BodyStream =
                 Box::pin(stream::iter([Ok::<_, HttpError>(Bytes::from_static(
@@ -816,7 +870,7 @@ fn authentication_and_refresh_timeouts_share_retry_budget() {
             statuses: std::sync::Mutex::new([StatusCode::UNAUTHORIZED, StatusCode::OK].into()),
             bodies: std::sync::Mutex::new(Vec::new()),
         });
-        let request = replay_request(
+        let mut request = replay_request(
             client.clone(),
             Some(Authentication::new(SlowAuth(AtomicUsize::new(0)))),
             Some(ResilienceConfig {
@@ -826,12 +880,19 @@ fn authentication_and_refresh_timeouts_share_retry_budget() {
                 ..ResilienceConfig::unbounded()
             }),
         );
+        let observations = observe(&mut request.client);
         assert_eq!(
             request.open_response().await.unwrap().status(),
             StatusCode::OK
         );
         assert_eq!(request.retries_used.load(Ordering::SeqCst), 2);
         assert_eq!(client.bodies.lock().unwrap().len(), 2);
+        let events = observations.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(
+            matches!(&events[0].cause, RetryCause::HttpRejection(r) if r.status == StatusCode::UNAUTHORIZED)
+        );
+        assert_eq!(events[0].delay, Some(Duration::ZERO));
     });
 }
 
@@ -920,7 +981,7 @@ fn comments_keep_stream_alive() {
 fn dropping_a_poll_resumes_the_same_replacement() {
     use futures_util::FutureExt;
     block_on(async {
-        let replay: StreamReplay = Box::new(move || {
+        let replay: StreamReplay = Box::new(move |_| {
             Box::pin(async move {
                 let mut first_poll = true;
                 std::future::poll_fn(|cx| {
@@ -1001,9 +1062,11 @@ impl HttpClient for Rejections {
             format!("Bearer {attempt}")
         );
         let (status, body) = self.replies[attempt];
+        let mut headers = HeaderMap::new();
+        headers.insert("x-request-id", HeaderValue::from_static("req-123"));
         Ok(HttpResponse::new(
             StatusCode::from_u16(status).unwrap(),
-            HeaderMap::new(),
+            headers,
             request.url,
             Box::pin(stream::iter([Ok(Bytes::from_static(body.as_bytes()))])),
         ))
@@ -1050,6 +1113,87 @@ impl CompletionsProvider for NamedProvider {
         }
         Err(LoopError::Provider(body.to_owned()))
     }
+}
+
+#[test]
+fn default_policy_observes_provider_classified_overflow_once() {
+    block_on(async {
+        let mut client = Http::new(Rejections {
+            attempts: AtomicUsize::new(0),
+            replies: vec![(400, r#"{"error":{"code":"context_length_exceeded"}}"#)],
+        });
+        let observations = observe(&mut client);
+        let mut session = CompletionsAdapter::with_client(NamedProvider("OpenAI"), client)
+            .with_authentication(Authentication::bearer("0"))
+            .start_session(SessionConfig::new("session"))
+            .await
+            .unwrap();
+        let error = session
+            .begin_turn(turn_request(), None)
+            .await
+            .err()
+            .unwrap();
+        assert!(error.is_context_length_exceeded());
+        let events = observations.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].retry_number, None);
+        assert!(matches!(&events[0].cause, RetryCause::HttpRejection(r)
+            if r.status == StatusCode::BAD_REQUEST && r.classification == Some("context_length_exceeded")));
+    });
+}
+
+#[test]
+fn failed_refresh_preserves_terminal_401_with_or_without_backoff() {
+    struct Revoked;
+    #[async_trait]
+    impl AuthenticationProvider for Revoked {
+        async fn authenticate(
+            &self,
+            previous: Option<&AuthenticationAttempt>,
+        ) -> Result<AuthenticationAttempt, HttpError> {
+            if previous.is_some() {
+                return Err(HttpError::Other("grant revoked".into()));
+            }
+            Authentication::bearer("0").authenticate(None).await
+        }
+    }
+    block_on(async {
+        for budgeted in [false, true] {
+            let mut request = replay_request(
+                Arc::new(Rejections {
+                    attempts: AtomicUsize::new(0),
+                    replies: vec![(401, r#"{"error":{"code":"invalid_api_key"}}"#)],
+                }),
+                Some(Authentication::new(Revoked)),
+                Some(ResilienceConfig {
+                    initial_backoff: Duration::ZERO,
+                    ..ResilienceConfig::unbounded()
+                }),
+            );
+            if budgeted {
+                request.client = request
+                    .client
+                    .with_retry_policy(agentkit_http::HttpRetryPolicy::AllRejections);
+            }
+            let observations = observe(&mut request.client);
+            let error = request.open_response().await.unwrap_err();
+            assert!(error.to_string().contains("grant revoked"));
+            let events = observations.lock().unwrap();
+            assert_eq!(events.len(), if budgeted { 2 } else { 1 });
+            let terminal = events.last().unwrap();
+            assert_eq!(terminal.retry_number, None);
+            assert_eq!(terminal.delay, None);
+            assert!(matches!(&terminal.cause, RetryCause::HttpRejection(r)
+                if r.status == StatusCode::UNAUTHORIZED && r.provider_request_id.as_deref() == Some("req-123")));
+            if budgeted {
+                assert_eq!(events[0].retry_number, Some(0));
+                assert_eq!(events[0].cause, terminal.cause);
+                assert!(
+                    matches!(&terminal.cause, RetryCause::HttpRejection(r) if r.classification == Some("invalid_api_key"))
+                );
+            }
+        }
+    });
 }
 
 async fn all_rejections(
@@ -1203,7 +1347,12 @@ fn proactive_authentication_cannot_change_account_on_retry_or_reopen() {
                 .with_retry_policy(agentkit_http::HttpRetryPolicy::AllRejections);
             let error = if status.is_success() {
                 request.open_response().await.unwrap();
-                request.clone().replay_stream().await.err().unwrap()
+                request
+                    .clone()
+                    .replay_stream(RetryCause::StreamInterrupted)
+                    .await
+                    .err()
+                    .unwrap()
             } else {
                 request.open_response().await.unwrap_err()
             };
