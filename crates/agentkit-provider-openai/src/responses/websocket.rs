@@ -605,6 +605,7 @@ pub(super) async fn send(
     context.websocket_sent = true;
     run_bounded_http(
         async {
+            *http_cause = None;
             connection
                 .stream
                 .send(Message::Text(request_text.into()))
@@ -809,6 +810,9 @@ async fn connect(
     );
     let client =
         websocket_upgrade_client(&context.websocket_client, context.config.websocket_no_proxy)?;
+    deadline_remaining(context.deadline.as_ref())
+        .map_err(|error| nonretryable(http_loop_error(error)))?;
+    *http_cause = None;
     context.tracker.accounting.attempts = context.tracker.accounting.attempts.saturating_add(1);
     // HTTP/1 upgrade on https uses reqwest's existing rustls trust/proxy stack;
     // it is the same wire operation as connecting to the corresponding wss URL.
@@ -819,21 +823,21 @@ async fn connect(
         .await
         .map_err(|error| transport_failure(HttpError::request(error)))?;
     let status = response.status();
-    if status == StatusCode::UPGRADE_REQUIRED
-        && context.config.transport == OpenAIResponsesTransport::Auto
-    {
-        context
-            .websocket
-            .as_mut()
-            .expect("WebSocket lease")
-            .fallback()?;
-        return Ok(None);
-    }
     if status != StatusCode::SWITCHING_PROTOCOLS {
-        *http_cause = Some(RetryCause::HttpRejection(HttpRejection::from_headers(
-            status,
-            response.headers(),
-        )));
+        let cause =
+            RetryCause::HttpRejection(HttpRejection::from_headers(status, response.headers()));
+        *http_cause = Some(cause.clone());
+        if status == StatusCode::UPGRADE_REQUIRED
+            && context.config.transport == OpenAIResponsesTransport::Auto
+        {
+            context
+                .websocket
+                .as_mut()
+                .expect("WebSocket lease")
+                .fallback()?;
+            context.observe_retry(Duration::ZERO, cause);
+            return Ok(None);
+        }
         let headers = retry::rejection_headers(context, status, response.headers());
         let body = response
             .bytes_stream()

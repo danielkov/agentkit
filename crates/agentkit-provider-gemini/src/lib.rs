@@ -183,7 +183,33 @@ struct ReplayRequest {
     tracker: Arc<Mutex<RetryTracker>>,
 }
 
+/// Keep the rejection until dispatch, even across refresh and backoff.
+/// Dropping the future on cancellation also finalizes the observation.
+struct PendingRejection<'a> {
+    request: &'a ReplayRequest,
+    rejection: Option<HttpRejection>,
+}
+
+impl Drop for PendingRejection<'_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking()
+            && let Some(rejection) = self.rejection.take()
+        {
+            self.request
+                .client
+                .observe_rejection(self.request.started, rejection);
+        }
+    }
+}
+
 impl ReplayRequest {
+    fn pending_rejection(&self) -> PendingRejection<'_> {
+        PendingRejection {
+            request: self,
+            rejection: None,
+        }
+    }
+
     fn attempt_timeout(&self) -> Option<Duration> {
         self.resilience
             .as_ref()
@@ -311,6 +337,7 @@ impl ReplayRequest {
     async fn execute_attempt(
         &self,
         request: agentkit_http::HttpRequest,
+        pending: &mut PendingRejection<'_>,
     ) -> Result<HttpResponse, HttpError> {
         if let Ok(mut tracker) = self.tracker.lock() {
             tracker.accounting.attempts += 1;
@@ -322,7 +349,11 @@ impl ReplayRequest {
             .map(|config| config.attempt_timeout.unwrap_or(Duration::from_secs(300)));
         let started = Instant::now();
         let response = run_bounded(
-            self.client.execute(request),
+            async {
+                // run_bounded may fail preflight without polling this future.
+                pending.rejection = None;
+                self.client.execute(request).await
+            },
             setup,
             self.deadline.as_ref(),
             "HTTP request attempt",
@@ -469,7 +500,10 @@ impl ReplayRequest {
     }
 
     async fn rejection_error(&self, response: HttpResponse) -> LoopError {
-        let mut rejection = HttpRejection::from_response(&response);
+        let mut pending = self.pending_rejection();
+        let rejection = pending
+            .rejection
+            .insert(HttpRejection::from_response(&response));
         let status = response.status();
         let reason = match status {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
@@ -480,10 +514,7 @@ impl ReplayRequest {
         };
         let body = match self.inspect_rejection(response, reason).await {
             Ok(body) => body,
-            Err(error) => {
-                self.client.observe_rejection(self.started, rejection);
-                return error;
-            }
+            Err(error) => return error,
         };
         if status == StatusCode::BAD_REQUEST
             && let Some(text) = body.as_deref()
@@ -491,17 +522,16 @@ impl ReplayRequest {
         {
             rejection.error_type = Some("invalid_request_error");
             rejection.classification = Some("context_length_exceeded");
-            self.client.observe_rejection(self.started, rejection);
             return ctx_err;
         }
         let classification = classify_http_body(body.as_deref(), status.as_u16());
         rejection.error_type = classification.error_type.diagnostic_label();
         rejection.classification = classification.code.diagnostic_label();
-        self.client.observe_rejection(self.started, rejection);
         provider_error(reason, classification)
     }
 
     async fn open_response(&self) -> Result<HttpResponse, LoopError> {
+        let mut pending = self.pending_rejection();
         loop {
             let authentication = self.authentication_attempt().await?;
             let mut builder = self
@@ -524,14 +554,16 @@ impl ReplayRequest {
                 .build()
                 .map_err(|_| local_error(ProviderFailureReason::InvalidRequest))?;
 
-            match self.execute_attempt(request).await {
+            match self.execute_attempt(request, &mut pending).await {
                 Ok(response) => {
                     let status = response.status();
                     if status == StatusCode::UNAUTHORIZED
                         && !self.reauthenticated.swap(true, Ordering::SeqCst)
                     {
                         let auth_401 = classify_http_body(None, 401);
-                        let mut rejection = HttpRejection::from_response(&response);
+                        let rejection = pending
+                            .rejection
+                            .insert(HttpRejection::from_response(&response));
                         rejection.error_type = auth_401.error_type.diagnostic_label();
                         drop(response);
                         if let Ok(mut tracker) = self.tracker.lock() {
@@ -544,29 +576,26 @@ impl ReplayRequest {
                                     auth_401,
                                 ));
                             }
-                            self.client.observe_rejection(self.started, rejection);
                             return Err(refresh_err);
                         }
                         self.client.observe_retry(
                             self.started,
                             self.retries_used.load(Ordering::SeqCst),
                             Duration::ZERO,
-                            RetryCause::HttpRejection(rejection),
+                            RetryCause::HttpRejection(rejection.clone()),
                         );
                         continue;
                     }
                     let all_rejections =
                         self.resilience.is_some() && self.client.retries_all_rejections();
                     if is_retryable_status(status) || (all_rejections && !status.is_success()) {
-                        let mut rejection = HttpRejection::from_response(&response);
+                        let rejection = pending
+                            .rejection
+                            .insert(HttpRejection::from_response(&response));
                         let headers = response.headers().clone();
                         let body = self
                             .inspect_rejection(response, ProviderFailureReason::HttpStatus)
-                            .await
-                            .inspect_err(|_| {
-                                self.client
-                                    .observe_rejection(self.started, rejection.clone())
-                            })?;
+                            .await?;
                         let bounded = self.resilience.as_ref().is_some_and(|policy| {
                             !policy.is_unbounded() || policy.max_retries < usize::MAX
                         });
@@ -579,7 +608,6 @@ impl ReplayRequest {
                         rejection.classification = classification.code.diagnostic_label();
                         // Retrying the same oversized prompt would prevent compaction.
                         if classification.code == UpstreamErrorKind::ContextLengthExceeded {
-                            self.client.observe_rejection(self.started, rejection);
                             return Err(provider_error(
                                 ProviderFailureReason::InvalidRequest,
                                 classification,
@@ -598,7 +626,6 @@ impl ReplayRequest {
                                     | UpstreamErrorKind::Unauthorized
                             )
                         {
-                            self.client.observe_rejection(self.started, rejection);
                             return Err(attempt_err);
                         }
                         if let Some(retry_number) = self.reserve_retry() {
@@ -609,23 +636,14 @@ impl ReplayRequest {
                                 delay,
                                 RetryCause::HttpRejection(rejection.clone()),
                             );
-                            if let Err(error) = self.wait_for_retry_delay(&attempt_err, delay).await
-                            {
-                                self.client.observe_rejection(self.started, rejection);
-                                return Err(error);
-                            }
+                            self.wait_for_retry_delay(&attempt_err, delay).await?;
                             // The first 401 gets the existing one-shot refresh. Any
                             // later 401 needs a retry slot and its own rejected grant.
                             if status == StatusCode::UNAUTHORIZED {
-                                self.authenticate(Some(&authentication)).await.inspect_err(
-                                    |_| {
-                                        self.client.observe_rejection(self.started, rejection);
-                                    },
-                                )?;
+                                self.authenticate(Some(&authentication)).await?;
                             }
                             continue;
                         }
-                        self.client.observe_rejection(self.started, rejection);
                         if let Ok(mut tracker) = self.tracker.lock() {
                             tracker.note_failure(&attempt_err);
                             tracker.retry_after = hint;
@@ -943,6 +961,9 @@ impl ModelTurn for GeminiTurn {
     }
 
     fn on_cancelled(&mut self) {
+        if let TurnInner::Streaming(state) = &mut self.inner {
+            state.pending_replay = None;
+        }
         if let Ok(mut guard) = self.tracker.lock() {
             let _ = guard.finish(LoopError::Cancelled);
         }
@@ -1054,7 +1075,7 @@ async fn next_streaming_event(
                 let cancelled = cancellation.cancelled();
                 futures_util::pin_mut!(cancelled);
                 match select(cancelled, replay_future).await {
-                    Either::Left((_, _)) => return Err(LoopError::Cancelled),
+                    Either::Left((_, _)) => Err(LoopError::Cancelled),
                     Either::Right((result, _)) => result,
                 }
             } else {
@@ -1585,6 +1606,13 @@ mod tests {
             )),
         ]));
         let mut session = resilient_session(client.clone(), true).await;
+        let observations = Arc::new(Mutex::new(Vec::new()));
+        let capture = observations.clone();
+        session.client = session.client.with_retry_observer(move |event| {
+            if matches!(event.cause, RetryCause::HttpRejection(_)) {
+                capture.lock().unwrap().push(event);
+            }
+        });
         let mut turn = session
             .begin_turn(sample_turn_request(), None)
             .await
@@ -1604,6 +1632,14 @@ mod tests {
         let result = turn.next_event(Some(&checkpoint)).await;
         assert!(matches!(result, Err(LoopError::Cancelled)));
         assert_eq!(client.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(observations.lock().unwrap().len(), 2);
+        turn.on_cancelled();
+        drop(turn);
+        let events = observations.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(events[0].retry_number.is_some());
+        assert_eq!(events[1].retry_number, None);
+        assert_eq!(events[0].cause, events[1].cause);
     }
 
     #[tokio::test]
@@ -2469,6 +2505,57 @@ mod tests {
         );
         assert_eq!(rejection.provider_request_id.as_deref(), Some("req_123"));
         assert_eq!(rejection.aws_request_id.as_deref(), Some("aws_123"));
+    }
+
+    #[tokio::test]
+    async fn expired_preflight_after_refresh_keeps_original_rejection() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-request-id", HeaderValue::from_static("req_refresh"));
+        let client = Arc::new(SequenceClient::new(vec![Ok(HttpResponse::new(
+            StatusCode::UNAUTHORIZED,
+            headers,
+            "https://example.test".into(),
+            Box::pin(stream::empty()),
+        ))]));
+        let budget = Duration::from_millis(80);
+        let config = GeminiConfig::new("k", "gemini-2.5-flash")
+            .unwrap()
+            .with_authentication_provider(RefreshAuth(AtomicUsize::new(0)))
+            .with_resilience(ResilienceConfig {
+                retry_budget: budget,
+                ..fast_resilience(0)
+            });
+        let mut session = all_rejections_session(client.clone(), config).await;
+        let observations = Arc::new(Mutex::new(Vec::new()));
+        let capture = observations.clone();
+        session.client = session.client.with_retry_observer(move |event| {
+            // The zero-delay observation follows refresh but precedes resend preflight.
+            if event.retry_number == Some(0) {
+                std::thread::sleep(budget);
+            }
+            capture.lock().unwrap().push(event);
+        });
+        let Err(err) = session.begin_turn(sample_turn_request(), None).await else {
+            panic!("expected preflight timeout")
+        };
+        assert_eq!(
+            err.provider_failure().unwrap().reason,
+            ProviderFailureReason::RetryBudget
+        );
+        assert_eq!(client.calls.load(Ordering::SeqCst), 1);
+        let events = observations.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].retry_number, Some(0));
+        assert_eq!(events[1].retry_number, None);
+        assert_eq!(events[1].cause, events[0].cause);
+        let RetryCause::HttpRejection(rejection) = &events[1].cause else {
+            panic!("expected terminal rejection")
+        };
+        assert_eq!(rejection.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            rejection.provider_request_id.as_deref(),
+            Some("req_refresh")
+        );
     }
 
     #[tokio::test]

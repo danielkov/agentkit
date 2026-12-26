@@ -279,35 +279,59 @@ async fn http_and_websocket_have_identical_text_tool_reasoning_usage_events() {
     peer.join().unwrap();
 }
 #[tokio::test]
-async fn auto_upgrade_rejection_reaches_http_observer() {
-    let (endpoint, peer) = server(|listener| {
-        let (headers, _) = http(&listener, "403 Forbidden\r\nx-request-id: req_upgrade", "");
-        assert!(headers.starts_with("GET /v1/responses"));
-    });
-    let adapter =
-        OpenAIResponsesAdapter::new(config(&endpoint, OpenAIResponsesTransport::Auto)).unwrap();
-    let mut session = adapter
-        .start_session(SessionConfig::new("session"))
-        .await
-        .unwrap();
-    let observations = Arc::new(Mutex::new(Vec::new()));
-    let captured = observations.clone();
-    session.client = session.client.clone().with_retry_observer(move |event| {
-        captured.lock().unwrap().push(event);
-    });
-    assert!(session.begin_turn(request(), None).await.is_err());
-    peer.join().unwrap();
-    let observations = observations.lock().unwrap();
-    assert_eq!(observations.len(), 1);
-    assert_eq!(observations[0].retry_number, None);
-    let RetryCause::HttpRejection(rejection) = &observations[0].cause else {
-        panic!("expected rejection")
-    };
-    assert_eq!(rejection.status, StatusCode::FORBIDDEN);
-    assert_eq!(
-        rejection.provider_request_id.as_deref(),
-        Some("req_upgrade")
-    );
+async fn auto_reports_rejected_upgrade_and_any_rejected_fallback_post() {
+    for fallback in [false, true] {
+        let (endpoint, peer) = server(move |listener| {
+            let status = if fallback {
+                "426 Upgrade Required\r\nx-request-id: req_upgrade"
+            } else {
+                "403 Forbidden\r\nx-request-id: req_upgrade"
+            };
+            let (headers, _) = http(&listener, status, "");
+            assert!(headers.starts_with("GET /v1/responses"));
+            if fallback {
+                let (headers, _) = http(&listener, "403 Forbidden\r\nx-request-id: req_post", "");
+                assert!(headers.starts_with("POST /v1/responses"));
+            }
+        });
+        let adapter =
+            OpenAIResponsesAdapter::new(config(&endpoint, OpenAIResponsesTransport::Auto)).unwrap();
+        let mut session = adapter
+            .start_session(SessionConfig::new("session"))
+            .await
+            .unwrap();
+        let observations = Arc::new(Mutex::new(Vec::new()));
+        let captured = observations.clone();
+        session.client = session.client.clone().with_retry_observer(move |event| {
+            captured.lock().unwrap().push(event);
+        });
+        assert!(session.begin_turn(request(), None).await.is_err());
+        peer.join().unwrap();
+        let observations = observations.lock().unwrap();
+        assert_eq!(observations.len(), if fallback { 2 } else { 1 });
+        if fallback {
+            assert_eq!(observations[0].retry_number, Some(0));
+            assert_eq!(observations[0].delay, Some(Duration::ZERO));
+            let RetryCause::HttpRejection(rejection) = &observations[0].cause else {
+                panic!("expected fallback rejection")
+            };
+            assert_eq!(rejection.status, StatusCode::UPGRADE_REQUIRED);
+            assert_eq!(
+                rejection.provider_request_id.as_deref(),
+                Some("req_upgrade")
+            );
+        }
+        let terminal = observations.last().unwrap();
+        assert_eq!(terminal.retry_number, None);
+        let RetryCause::HttpRejection(rejection) = &terminal.cause else {
+            panic!("expected rejection")
+        };
+        assert_eq!(rejection.status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            rejection.provider_request_id.as_deref(),
+            Some(if fallback { "req_post" } else { "req_upgrade" })
+        );
+    }
 }
 
 #[tokio::test]

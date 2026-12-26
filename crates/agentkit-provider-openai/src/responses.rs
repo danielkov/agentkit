@@ -3771,10 +3771,34 @@ async fn refresh_authentication(
     Ok(())
 }
 
+// A scheduled retry can still be abandoned during backoff, authentication or
+// send preflight. Keep the rejection until the next send is actually polled,
+// including when the caller cancels by dropping the opening future.
+struct PendingHttpAttempt {
+    client: Http,
+    started_at: Instant,
+    cause: Option<RetryCause>,
+}
+
+impl Drop for PendingHttpAttempt {
+    fn drop(&mut self) {
+        if !std::thread::panicking()
+            && let Some(RetryCause::HttpRejection(rejection)) = self.cause.take()
+        {
+            self.client.observe_rejection(self.started_at, rejection);
+        }
+    }
+}
+
 async fn open_live_attempt(
     context: &mut ResponsesRequestContext,
     cancellation: Option<&TurnCancellation>,
 ) -> Result<LiveAttempt, LoopError> {
+    let mut pending = PendingHttpAttempt {
+        client: context.client.clone(),
+        started_at: context.tracker.started_at,
+        cause: None,
+    };
     loop {
         let attempt_timeout = context
             .config
@@ -3794,10 +3818,8 @@ async fn open_live_attempt(
                 .first_progress_timeout
                 .map_or(setup, |first| first.min(setup)),
         );
-        // Set only once an HTTP send starts, including after WebSocket fallback.
-        let mut http_cause = None;
         let opened = attempt_with_timeout(
-            send_live_attempt(context, cancellation, &mut http_cause),
+            send_live_attempt(context, cancellation, &mut pending.cause),
             open_timeout,
             logical_deadline.as_ref(),
             cancellation,
@@ -3814,16 +3836,18 @@ async fn open_live_attempt(
                 body,
             }) => {
                 let remaining = open_timeout.map(|bound| bound.saturating_sub(opened_at.elapsed()));
-                Err(status_failure(context, status, headers, body, remaining, cancellation).await)
+                let failure =
+                    status_failure(context, status, headers, body, remaining, cancellation).await;
+                if let Some(RetryCause::HttpRejection(rejection)) = &mut pending.cause
+                    && let Some(provider) = failure.error.provider_failure()
+                {
+                    rejection.error_type = provider.upstream.error_type.diagnostic_label();
+                    rejection.classification = provider.upstream.code.diagnostic_label();
+                }
+                Err(failure)
             }
         };
         if let Err(failure) = &mut result {
-            if let Some(RetryCause::HttpRejection(rejection)) = &mut http_cause
-                && let Some(provider) = failure.error.provider_failure()
-            {
-                rejection.error_type = provider.upstream.error_type.diagnostic_label();
-                rejection.classification = provider.upstream.code.diagnostic_label();
-            }
             context.note_failure(failure)?;
             if context.websocket_sent {
                 // A timeout may interrupt the send after bytes have left the socket.
@@ -3838,17 +3862,10 @@ async fn open_live_attempt(
             }
             Err(failure) if is_unauthorized(&failure.error) && !context.refreshed => {
                 context.tracker.scheduled(&failure.error, Duration::ZERO);
-                let refreshed = refresh_authentication(context, cancellation).await;
-                if let Some(RetryCause::HttpRejection(rejection)) = http_cause {
-                    if refreshed.is_ok() {
-                        context.observe_retry(Duration::ZERO, RetryCause::HttpRejection(rejection));
-                    } else {
-                        context
-                            .client
-                            .observe_rejection(context.tracker.started_at, rejection);
-                    }
+                refresh_authentication(context, cancellation).await?;
+                if let Some(cause) = pending.cause.clone() {
+                    context.observe_retry(Duration::ZERO, cause);
                 }
-                refreshed?;
             }
             Err(failure)
                 if failure.retryable
@@ -3865,7 +3882,7 @@ async fn open_live_attempt(
                     .as_ref()
                     .expect("retry requires resilience")
                     .retry_delay(context.retries, failure.headers.as_ref());
-                if let Some(cause) = http_cause.clone() {
+                if let Some(cause) = pending.cause.clone() {
                     context.observe_retry(delay, cause);
                 }
                 context.tracker.scheduled(&failure.error, delay);
@@ -3883,38 +3900,16 @@ async fn open_live_attempt(
                     cancellation,
                 )
                 .await?
-                .inspect_err(|_| {
-                    if let Some(RetryCause::HttpRejection(rejection)) = &http_cause {
-                        context
-                            .client
-                            .observe_rejection(context.tracker.started_at, rejection.clone());
-                    }
-                })
                 .map_err(http_loop_error)?;
                 context.tracker.completed_wait(delay);
                 // After the one immediate reactive refresh, subsequent 401s
                 // consume normal retry slots. Renew the rejected grant only
                 // after backoff so the next send starts with fresh credentials.
                 if is_unauthorized(&failure.error) {
-                    refresh_authentication(context, cancellation)
-                        .await
-                        .inspect_err(|_| {
-                            if let Some(RetryCause::HttpRejection(rejection)) = http_cause {
-                                context
-                                    .client
-                                    .observe_rejection(context.tracker.started_at, rejection);
-                            }
-                        })?;
+                    refresh_authentication(context, cancellation).await?;
                 }
             }
-            Err(failure) => {
-                if let Some(RetryCause::HttpRejection(rejection)) = http_cause {
-                    context
-                        .client
-                        .observe_rejection(context.tracker.started_at, rejection);
-                }
-                return Err(stopped_attempt(context, failure));
-            }
+            Err(failure) => return Err(stopped_attempt(context, failure)),
         }
     }
 }
@@ -4023,13 +4018,22 @@ async fn send_live_attempt(
         .body(context.body.clone())
         .build()
         .map_err(|error| nonretryable(http_loop_error(error)))?;
+    deadline_remaining(context.deadline.as_ref())
+        .map_err(|error| nonretryable(http_loop_error(error)))?;
     let response = cancellable(
         async {
             // Count only a polled send, after preflight and cancellation checks.
             context.tracker.accounting.attempts =
                 context.tracker.accounting.attempts.saturating_add(1);
             *http_cause = Some(RetryCause::Transport);
-            context.client.execute(request).await
+            let response = context.client.execute(request).await?;
+            // Capture headers before cancellation can win the response race.
+            if !response.status().is_success() {
+                *http_cause = Some(RetryCause::HttpRejection(HttpRejection::from_response(
+                    &response,
+                )));
+            }
+            Ok(response)
         },
         cancellation,
     )
@@ -4039,9 +4043,6 @@ async fn send_live_attempt(
 
     let status = response.status();
     if !status.is_success() {
-        *http_cause = Some(RetryCause::HttpRejection(HttpRejection::from_response(
-            &response,
-        )));
         let headers = retry::rejection_headers(context, status, response.headers());
         return Err(OpenFailure::Rejected {
             status,
