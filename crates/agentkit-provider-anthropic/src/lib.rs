@@ -577,15 +577,27 @@ impl ReplayRequest {
             classify_rejection(&value, rejection);
             Ok(context_length_failure(&value, Some(400)))
         };
-        run_bounded(
+        match run_bounded(
             inspect,
             Some(timeout),
             self.deadline.as_ref(),
             "HTTP rejection body",
         )
         .await
-        .ok()
-        .flatten()
+        {
+            Ok(error) => error,
+            // Only the logical deadline ends the retry policy. An optional
+            // inspection timeout still falls back to the status as before.
+            Err(error) if http_reason(&error, Reason::Protocol) == Reason::RetryBudget => {
+                self.failures
+                    .stop(Reason::RetryBudget, Some(Reason::HttpStatus));
+                Some(LoopError::Provider(format!(
+                    "Anthropic request failed with status {}",
+                    rejection.status
+                )))
+            }
+            Err(_) => None,
+        }
     }
 
     async fn open_response(&self, history: &mut AttemptHistory) -> Result<HttpResponse, LoopError> {
@@ -1482,6 +1494,37 @@ mod tests {
         };
         assert_eq!(rejection.status.as_u16(), status);
         assert_eq!(rejection.provider_request_id.as_deref(), Some("req_test"));
+    }
+
+    #[tokio::test]
+    async fn stalled_rejection_inspection_reports_budget_and_terminal_status() {
+        for limit in [1, 2] {
+            let (mut adapter, events) = observed_adapter(
+                vec![
+                    Ok(reply(429, Box::pin(stream::empty()))),
+                    Ok(reply(400, Box::pin(stream::pending()))),
+                ],
+                false,
+                limit,
+            );
+            adapter.client = adapter
+                .client
+                .with_retry_policy(agentkit_http::HttpRetryPolicy::AllRejections);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut session = adapter
+                .with_terminal_failure_observer(move |_, reason, last| {
+                    tx.send((reason, last)).unwrap()
+                })
+                .start_session(SessionConfig::new("session"))
+                .await
+                .unwrap();
+            assert!(session.begin_turn(test_request(), None).await.is_err());
+            assert_eq!(
+                rx.try_iter().collect::<Vec<_>>(),
+                [(Reason::RetryBudget, Some(Reason::HttpStatus))]
+            );
+            assert_terminal_rejection(&events, 400);
+        }
     }
 
     #[tokio::test]
