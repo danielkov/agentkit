@@ -67,8 +67,8 @@ call, usage update, and reconstruction state from that preceding attempt.
 `ResilienceConfig::unbounded()` removes the logical Responses deadline while
 retaining cancellation, idle timeouts, and any configured attempt timeout or retry
 count limit. It retries disconnects (including EOF before `response.created`)
-and recognized transient failures. Unknown statusless errors, permanent quota
-rejections, and HTTP 404 stop the request under this policy.
+and every other upstream failure, whatever its status, type or code. Context
+overflows, local limits and unsafe replays still stop the request.
 
 Responses default to a 32 MiB serialized request limit, 16 MiB per
 attempt, and 64 MiB aggregate wire limit across retries. Requests and responses
@@ -134,10 +134,12 @@ WebSocket retries are intentionally more conservative than HTTP retries:
   response state for such a request, so a lost or unfinished delivery cannot
   create a duplicate stored response or corrupt a continuation. With any other
   `store` setting these failures are not replayed.
-- Transient `response.failed` and wrapped errors can also retry on a fresh
-  socket with the full request when `store: false`, even without a response ID.
-  Lifecycle and sequence validation must succeed. Mismatched IDs, malformed
-  frames, policy violations and permanent failures do not authorize replay.
+- Any other upstream failure on the socket is resent the same way when
+  `store: false`: `response.failed`, wrapped errors with any status or code
+  (including the 60-minute `websocket_connection_limit_reached`), any close code,
+  and malformed or inconsistent frames. Only the resilience config limits these
+  retries. Context overflows and configured byte limits are not retried.
+  `HttpRetryPolicy::Transient` restores retries of recognized transient errors only.
 - After visible output, these resends happen only when the consumer opts into
   response-attempt supersession, exactly as for HTTP: the adapter emits
   `ModelTurnEvent::ResponseAttemptSuperseded` before the replacement attempt.
@@ -201,9 +203,9 @@ An explicit `previous_response_not_found` rejection before acceptance or visible
 output may reconnect and retry once with the full request, **within the configured
 resilience retry budget**. Recovery requires the documented 400
 `invalid_request_error` message naming the exact predecessor sent by this request
-(`Previous response with id '<id>' not found.`). Code-only errors, older IDs, changed
-message formats, and malformed error events fail closed: they cannot safely
-correlate a rejection on a reused socket. Set `with_resilience` with `max_retries >= 1` to allow
+(`Previous response with id '<id>' not found.`). Code-only errors, older IDs and changed
+message formats cannot be correlated on a reused socket; they are resent only as
+ordinary upstream failures, which requires `store: false`. Set `with_resilience` with `max_retries >= 1` to allow
 this recovery. The full retry has no previous ID, so this special recovery cannot
 repeat. This recovery never replays accepted responses, visible output, or ambiguous
 sends/disconnects. Recovery uses the existing retry observations and deadline budget.

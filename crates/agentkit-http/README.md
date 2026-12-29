@@ -74,6 +74,14 @@ each five-minute idle window. Set `attempt_timeout` to cap individual attempts,
 including active streams, or `max_retries` to limit retries. Supply cancellation
 to stop persistent failures.
 
+Once resilience is configured, adapters retry **every** upstream failure within its
+limits, whatever the status, type or code, and whether it arrives as a rejected
+response or as an error inside an open stream. Recognized context overflows (which
+compaction handles), local limits and invalid local requests, failed credential
+refreshes, and replays that would repeat a completed response or visible output are
+not retried. Use `Http::with_retry_policy(HttpRetryPolicy::Transient)` to retry only
+what an adapter classifies as transient.
+
 ## Bring your own client
 
 Any type that implements `HttpClient` plugs in unchanged. This is the seam

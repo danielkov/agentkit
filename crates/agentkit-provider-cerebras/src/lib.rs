@@ -185,6 +185,8 @@ struct StreamingState {
     visible_output: bool,
     allow_supersession: bool,
     has_retry_policy: bool,
+    /// Retry any upstream failure in the stream, whatever its classification.
+    retry_all: bool,
     idle_timeout: Option<Duration>,
     idle_timer: StreamIdleTimer,
     deadline: Option<LogicalDeadline>,
@@ -665,6 +667,27 @@ struct InferenceRequest {
     rate_limit_slot: Arc<Mutex<Option<RateLimitSnapshot>>>,
 }
 
+fn is_context_overflow(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|value| {
+        let error = value.get("error").unwrap_or(&value);
+        error["code"] == "context_length_exceeded" || error["type"] == "context_length_exceeded"
+    })
+}
+
+fn context_overflow(attempt: ProviderFailureReason, http_status: Option<u16>) -> LoopError {
+    LoopError::ProviderFailure(Box::new(ProviderFailure {
+        route: Default::default(),
+        reason: ProviderFailureReason::InvalidRequest,
+        last_attempt_reason: Some(attempt),
+        upstream: ProviderClassification {
+            http_status,
+            code: agentkit_loop::UpstreamErrorKind::ContextLengthExceeded,
+            ..Default::default()
+        },
+        accounting: Default::default(),
+    }))
+}
+
 fn transient_failure(reason: ProviderFailureReason, http_status: Option<u16>) -> LoopError {
     LoopError::ProviderFailure(Box::new(ProviderFailure {
         route: Default::default(),
@@ -740,13 +763,7 @@ impl InferenceRequest {
                 }
                 bytes.extend_from_slice(&chunk);
             }
-            Ok(
-                serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|value| {
-                    let error = value.get("error").unwrap_or(&value);
-                    error["code"] == "context_length_exceeded"
-                        || error["type"] == "context_length_exceeded"
-                }),
-            )
+            Ok(is_context_overflow(&bytes))
         };
         let timeout = self
             .executor
@@ -762,17 +779,10 @@ impl InferenceRequest {
             ) => Err(LoopError::Provider(format!(
                 "Cerebras request failed: {error}"
             ))),
-            Ok(true) => Err(LoopError::ProviderFailure(Box::new(ProviderFailure {
-                route: Default::default(),
-                reason: ProviderFailureReason::InvalidRequest,
-                last_attempt_reason: Some(ProviderFailureReason::HttpStatus),
-                upstream: ProviderClassification {
-                    http_status: Some(400),
-                    code: agentkit_loop::UpstreamErrorKind::ContextLengthExceeded,
-                    ..Default::default()
-                },
-                accounting: Default::default(),
-            }))),
+            Ok(true) => Err(context_overflow(
+                ProviderFailureReason::HttpStatus,
+                Some(400),
+            )),
             // A local inspection limit or unreadable body does not invalidate the status.
             Ok(false) | Err(_) => Ok(()),
         }
@@ -982,6 +992,8 @@ impl ModelSession for CerebrasSession {
                             visible_output: false,
                             allow_supersession: self.allow_supersession,
                             has_retry_policy: config.resilience.is_some(),
+                            retry_all: config.resilience.is_some()
+                                && self.client.retries_all_rejections(),
                             idle_timeout,
                             idle_timer: StreamIdleTimer::new(),
                             reopening: None,
@@ -1142,6 +1154,7 @@ async fn next_streaming_event(
         visible_output,
         allow_supersession,
         has_retry_policy,
+        retry_all,
         idle_timeout,
         idle_timer,
         deadline,
@@ -1195,14 +1208,35 @@ async fn next_streaming_event(
                 integrity.observe(&bytes);
                 let records = decoder.feed_bytes(&bytes).map_err(|e| {
                     LoopError::Provider(format!("invalid UTF-8 in Cerebras stream: {e}"))
-                })?;
+                });
+                // The record limit is local; a resend cannot satisfy it.
                 decoder.check_pending_record()?;
-                for sse in records {
-                    translator
-                        .handle_into(&sse, pending)
-                        .map_err(|e| LoopError::Provider(e.to_string()))?;
+                let result = records.and_then(|records| {
+                    records.iter().try_for_each(|sse| {
+                        translator
+                            .handle_into(sse, pending)
+                            .map(|_| ())
+                            .map_err(|e| {
+                                if is_context_overflow(sse.data.as_bytes()) {
+                                    context_overflow(ProviderFailureReason::ResponseFailed, None)
+                                } else {
+                                    LoopError::Provider(e.to_string())
+                                }
+                            })
+                    })
+                });
+                match result {
+                    Ok(()) => None,
+                    // Never repeat a completed response or a context overflow.
+                    Err(error)
+                        if !*retry_all
+                            || translator.is_done()
+                            || error.is_context_length_exceeded() =>
+                    {
+                        return Err(error);
+                    }
+                    Err(error) => Some((error, RetryCause::ProviderFailure)),
                 }
-                None
             }
             Ok(None) if !*has_retry_policy && !decoder.has_incomplete_utf8() => {
                 *eof = true;
@@ -1216,7 +1250,7 @@ async fn next_streaming_event(
                 };
                 Some((LoopError::Provider(message), RetryCause::TruncatedStream))
             }
-            Err(error) if !error.is_retryable_transport() => {
+            Err(error) if !error.is_retryable_transport() && !*retry_all => {
                 return Err(LoopError::Provider(format!(
                     "Cerebras stream body error: {error}"
                 )));
@@ -1651,6 +1685,75 @@ mod tests {
         }
     }
 
+    struct Bodies(Mutex<VecDeque<&'static [u8]>>);
+
+    #[async_trait]
+    impl HttpClient for Bodies {
+        async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+            let body = self.0.lock().unwrap().pop_front().expect("unexpected send");
+            Ok(HttpResponse::new(
+                StatusCode::OK,
+                HeaderMap::new(),
+                request.url,
+                Box::pin(stream::iter([Ok(Bytes::from_static(body))])),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_failures_retry_whatever_they_report_except_context_overflow() {
+        for (last, overflow) in [
+            (
+                b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"
+                    .as_slice(),
+                false,
+            ),
+            (
+                b"data: {\"error\":{\"code\":\"context_length_exceeded\"}}\n\n",
+                true,
+            ),
+        ] {
+            let client = Arc::new(Bodies(Mutex::new(
+                [
+                    b"event: error\ndata: {\"error\":{\"message\":\"x\"},\"status_code\":400}\n\n"
+                        .as_slice(),
+                    b"data: {\"error\":{\"code\":\"insufficient_quota\"}}\n\n",
+                    b"data: not-json\n\n",
+                    b"\xff",
+                    last,
+                ]
+                .into(),
+            )));
+            let adapter = CerebrasAdapter::with_client(
+                CerebrasConfig::new("key", "model").unwrap(),
+                Http::from_arc(client.clone()),
+            )
+            .unwrap()
+            .with_resilience(ResilienceConfig {
+                initial_backoff: Duration::ZERO,
+                max_backoff: Duration::ZERO,
+                ..ResilienceConfig::unbounded()
+            });
+            let mut session = adapter
+                .start_session(SessionConfig::new("session"))
+                .await
+                .unwrap();
+            let mut turn = session.begin_turn(test_request(), None).await.unwrap();
+            let result = loop {
+                match turn.next_event(None).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break Ok(()),
+                    Err(error) => break Err(error),
+                }
+            };
+            match result {
+                Ok(()) => assert!(!overflow),
+                Err(error) => assert!(overflow && error.is_context_length_exceeded(), "{error}"),
+            }
+            assert!(client.0.lock().unwrap().is_empty());
+        }
+    }
+
     async fn fault_turn(idle: Option<Duration>) -> CerebrasTurn {
         fault_turn_with_policy(ResilienceConfig {
             stream_idle_timeout: idle,
@@ -1815,8 +1918,8 @@ mod tests {
             let mut http = Http::from_arc(client.clone()).with_retry_observer(move |observation| {
                 sink.lock().unwrap().push(observation);
             });
-            if opt_in {
-                http = http.with_retry_policy(agentkit_http::HttpRetryPolicy::AllRejections);
+            if !opt_in {
+                http = http.with_retry_policy(agentkit_http::HttpRetryPolicy::Transient);
             }
             let config = CerebrasConfig::new("key", "model").unwrap();
             let mut adapter = CerebrasAdapter::with_client(config, http).unwrap();
@@ -2051,6 +2154,7 @@ mod tests {
                 visible_output: false,
                 allow_supersession: false,
                 has_retry_policy: false,
+                retry_all: false,
                 idle_timeout: None,
                 idle_timer: StreamIdleTimer::new(),
                 reopening: None,
@@ -2103,6 +2207,7 @@ mod tests {
                 visible_output: false,
                 allow_supersession: false,
                 has_retry_policy: false,
+                retry_all: false,
                 idle_timeout: None,
                 idle_timer: StreamIdleTimer::new(),
                 reopening: None,
@@ -2145,6 +2250,7 @@ mod tests {
                 visible_output: false,
                 allow_supersession: false,
                 has_retry_policy: true,
+                retry_all: false,
                 idle_timeout: None,
                 idle_timer: StreamIdleTimer::new(),
                 reopening: None,

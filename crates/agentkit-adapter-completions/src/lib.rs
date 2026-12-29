@@ -360,6 +360,8 @@ enum TurnInner {
 }
 
 type Replacement = BoxFuture<'static, Result<(BodyStream, TruncatedStreamDetector), LoopError>>;
+/// Returns the typed error when an error frame reports a context overflow.
+type ContextOverflow = Arc<dyn Fn(&str) -> Option<LoopError> + Send + Sync>;
 type StreamReplay = Box<dyn FnMut(RetryCause) -> Replacement + Send>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -377,6 +379,9 @@ struct StreamingState {
     eof: bool,
     visible_output: bool,
     recovery: StreamRecovery,
+    /// Set to retry any upstream failure in the stream, whatever its
+    /// classification, except the context overflows it identifies.
+    retry_all: Option<ContextOverflow>,
     idle_timeout: Option<Duration>,
     idle_timer: StreamIdleTimer,
     deadline: Option<LogicalDeadline>,
@@ -411,6 +416,7 @@ impl CompletionsTurn {
                 eof: false,
                 visible_output: false,
                 recovery,
+                retry_all: None,
                 idle_timeout,
                 idle_timer: StreamIdleTimer::new(),
                 deadline,
@@ -420,6 +426,13 @@ impl CompletionsTurn {
                 postprocess,
             })),
         }
+    }
+
+    fn retrying_all(mut self, context_overflow: Option<ContextOverflow>) -> Self {
+        if let TurnInner::Streaming(state) = &mut self.inner {
+            state.retry_all = context_overflow;
+        }
+        self
     }
 }
 
@@ -1106,6 +1119,18 @@ impl<P: CompletionsProvider + 'static> ModelSession for CompletionsSession<P> {
                             }) as StreamReplay
                         })
                     });
+                    let retry_all = (self.resilience.is_some()
+                        && self.client.retries_all_rejections())
+                    .then(|| {
+                        let provider = provider.clone();
+                        Arc::new(move |body: &str| {
+                            // Provider hooks identify context overflows on 400s.
+                            provider
+                                .preprocess_response(StatusCode::BAD_REQUEST, body)
+                                .err()
+                                .filter(LoopError::is_context_length_exceeded)
+                        }) as ContextOverflow
+                    });
                     return Ok(CompletionsTurn::streaming(
                         response.bytes_stream(),
                         postprocess,
@@ -1114,7 +1139,8 @@ impl<P: CompletionsProvider + 'static> ModelSession for CompletionsSession<P> {
                         deadline.clone(),
                         integrity,
                         replay,
-                    ));
+                    )
+                    .retrying_all(retry_all));
                 }
 
                 let rejection =
@@ -1270,6 +1296,7 @@ async fn next_streaming_event(
         eof,
         visible_output,
         recovery,
+        retry_all,
         idle_timeout,
         idle_timer,
         deadline,
@@ -1307,16 +1334,36 @@ async fn next_streaming_event(
         let failure = match chunk {
             Ok(Some(bytes)) => {
                 integrity.observe(&bytes);
-                let events = decoder.feed_bytes(&bytes).map_err(|e| {
+                let records = decoder.feed_bytes(&bytes).map_err(|e| {
                     LoopError::Provider(format!("invalid UTF-8 in completions stream: {e}"))
-                })?;
+                });
+                // The record limit is local; a resend cannot satisfy it.
                 decoder.check_pending_record()?;
-                for sse in events {
-                    translator
-                        .handle_into(&sse, postprocess, pending)
-                        .map_err(|e| LoopError::Provider(e.to_string()))?;
+                let result = records.and_then(|records| {
+                    records.iter().try_for_each(|sse| {
+                        translator
+                            .handle_into(sse, postprocess, pending)
+                            .map(|_| ())
+                            .map_err(|e| {
+                                retry_all
+                                    .as_ref()
+                                    .and_then(|context_overflow| context_overflow(&sse.data))
+                                    .unwrap_or_else(|| LoopError::Provider(e.to_string()))
+                            })
+                    })
+                });
+                match result {
+                    Ok(()) => None,
+                    // Never repeat a completed response or a context overflow.
+                    Err(error)
+                        if retry_all.is_none()
+                            || translator.is_done()
+                            || error.is_context_length_exceeded() =>
+                    {
+                        return Err(error);
+                    }
+                    Err(error) => Some((error, RetryCause::ProviderFailure)),
                 }
-                None
             }
             Ok(None) if *recovery == StreamRecovery::Legacy => {
                 if integrity.finish().is_err() {
@@ -1338,7 +1385,7 @@ async fn next_streaming_event(
                 };
                 Some((LoopError::Provider(message), RetryCause::TruncatedStream))
             }
-            Err(error) if !error.is_retryable_transport() => {
+            Err(error) if !error.is_retryable_transport() && retry_all.is_none() => {
                 return Err(LoopError::Provider(format!(
                     "completions stream body error: {error}"
                 )));

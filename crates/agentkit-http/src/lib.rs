@@ -283,6 +283,13 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("retry-after", HeaderValue::from_static("inf"));
         assert!(config.retry_delay(0, Some(&headers)) <= std::time::Duration::from_millis(5));
+        headers.insert("retry-after", HeaderValue::from_static("0"));
+        let backoff = ResilienceConfig {
+            initial_backoff: std::time::Duration::from_secs(1 << 20),
+            max_backoff: std::time::Duration::from_secs(1 << 20),
+            ..ResilienceConfig::unbounded()
+        };
+        assert!(!backoff.retry_delay(0, Some(&headers)).is_zero());
         assert!(format!("{config:?}").contains("retry_budget"));
     }
 
@@ -296,14 +303,12 @@ mod tests {
         };
         let stub = Arc::new(stub);
         let http = Http::from_arc(stub.clone());
-        let inference = http
-            .clone()
-            .with_retry_policy(HttpRetryPolicy::AllRejections);
-        assert!(!http.retries_all_rejections());
-        assert!(inference.retries_all_rejections());
+        let transient = http.clone().with_retry_policy(HttpRetryPolicy::Transient);
+        assert!(http.retries_all_rejections());
+        assert!(!transient.retries_all_rejections());
 
-        // A raw request never replays, even on an opt-in handle.
-        let resp = inference.get("https://example.test").send().await.unwrap();
+        // A raw request never replays, whatever the policy.
+        let resp = http.get("https://example.test").send().await.unwrap();
         assert!(resp.error_for_status().is_err());
         assert_eq!(stub.calls.load(Ordering::SeqCst), 1);
     }

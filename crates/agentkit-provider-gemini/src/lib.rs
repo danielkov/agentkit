@@ -166,6 +166,19 @@ struct StreamingState {
     tracker: Arc<Mutex<RetryTracker>>,
 }
 
+impl StreamingState {
+    /// Whether an upstream failure in the stream may be retried, whatever its
+    /// classification. Never repeats a completed response or a context overflow.
+    fn may_retry(&self, error: &LoopError) -> bool {
+        self.replay
+            .as_ref()
+            .is_some_and(|request| request.client.retries_all_rejections())
+            && !self.translator.is_done()
+            && !self.translator.saw_terminal_signal()
+            && !error.is_context_length_exceeded()
+    }
+}
+
 #[derive(Clone)]
 struct ReplayRequest {
     started: Instant,
@@ -301,7 +314,9 @@ impl ReplayRequest {
             .resilience
             .as_ref()
             .expect("reserved retry requires resilience");
-        hint.unwrap_or_else(|| resilience.retry_delay(retry_number, None))
+        // A zero hint carries no wait, so back off instead of resending in a loop.
+        hint.filter(|hint| !hint.is_zero())
+            .unwrap_or_else(|| resilience.retry_delay(retry_number, None))
     }
 
     async fn wait_for_retry_delay(
@@ -1121,14 +1136,25 @@ async fn next_streaming_event(
                     return Err(local_error(ProviderFailureReason::Protocol));
                 }
                 state.integrity.observe(&bytes);
-                let sse_events = state
+                let result = state
                     .decoder
                     .feed_bytes(&bytes)
-                    .map_err(|_| local_error(ProviderFailureReason::Protocol))?;
-                for sse in sse_events {
-                    state.translator.handle_into(&sse, &mut state.pending)?;
+                    .map_err(|_| local_error(ProviderFailureReason::Protocol))
+                    .and_then(|records| {
+                        records.iter().try_for_each(|sse| {
+                            state
+                                .translator
+                                .handle_into(sse, &mut state.pending)
+                                .map(|_| ())
+                        })
+                    });
+                match result {
+                    Ok(()) => None,
+                    Err(error) if state.may_retry(&error) => {
+                        Some((error, RetryCause::ProviderFailure))
+                    }
+                    Err(error) => return Err(error),
                 }
-                None
             }
             Ok(None) => {
                 state.eof = true;
@@ -1170,7 +1196,11 @@ async fn next_streaming_event(
                 }
             }
             Err(error) if !error.is_retryable_transport() => {
-                return Err(map_http_error(&error, ProviderFailureReason::Protocol));
+                let failure = map_http_error(&error, ProviderFailureReason::Protocol);
+                if !state.may_retry(&failure) {
+                    return Err(failure);
+                }
+                Some((failure, RetryCause::from_stream_error(&error)))
             }
             Err(error) => {
                 let err = map_http_error(&error, ProviderFailureReason::Transport);
@@ -1526,6 +1556,45 @@ mod tests {
             .start_session(SessionConfig::new("s1").with_response_attempt_supersession())
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn stream_failures_retry_whatever_they_report_except_context_overflow() {
+        for (last, overflow) in [
+            (COMPLETE, false),
+            (
+                br#"data: {"error":{"code":400,"status":"INVALID_ARGUMENT","message":"The input token count (2000000) exceeds the maximum number of tokens allowed (1048576)."}}
+
+"#
+                .as_slice(),
+                true,
+            ),
+        ] {
+            let client = Arc::new(SequenceClient::new(vec![
+                ok_response(b"data: {\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\"}}\n\n"),
+                ok_response(b"data: {\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\"}}\n\n"),
+                ok_response(b"data: not-json\n\n"),
+                ok_response(b"\xff"),
+                ok_response(last),
+            ]));
+            let mut session = resilient_session(client.clone(), true).await;
+            let mut turn = session
+                .begin_turn(sample_turn_request(), None)
+                .await
+                .unwrap();
+            let result = loop {
+                match turn.next_event(None).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break Ok(()),
+                    Err(error) => break Err(error),
+                }
+            };
+            match result {
+                Ok(()) => assert!(!overflow),
+                Err(error) => assert!(overflow && error.is_context_length_exceeded(), "{error}"),
+            }
+            assert_eq!(client.calls.load(Ordering::SeqCst), 5);
+        }
     }
 
     #[tokio::test]
@@ -2178,13 +2247,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn zero_quota_stays_terminal_despite_hint() {
+    async fn transient_policy_stops_on_zero_quota_despite_hint() {
         let quota = br#"{"error":{"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"RequestsPerMinute","quotaValue":"0"}]},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"0s"}]}}"#;
         let client = Arc::new(SequenceClient::new(vec![status_response(
             StatusCode::TOO_MANY_REQUESTS,
             quota,
         )]));
         let mut session = resilient_session(client.clone(), true).await;
+        session.client = session
+            .client
+            .clone()
+            .with_retry_policy(HttpRetryPolicy::Transient);
         let Err(error) = session.begin_turn(sample_turn_request(), None).await else {
             panic!("expected quota error")
         };
@@ -2196,13 +2269,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unbounded_retries_stop_on_structured_quota_failure() {
+    async fn transient_policy_stops_on_structured_quota_failure() {
         let quota = br#"{"error":{"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure"}]}}"#;
         let client = Arc::new(SequenceClient::new(vec![status_response(
             StatusCode::TOO_MANY_REQUESTS,
             quota,
         )]));
         let mut session = resilient_session(client.clone(), true).await;
+        session.client = session
+            .client
+            .clone()
+            .with_retry_policy(HttpRetryPolicy::Transient);
         let Err(error) = session.begin_turn(sample_turn_request(), None).await else {
             panic!("expected quota error")
         };
@@ -2723,7 +2800,10 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":""#.to_vec();
         let config = GeminiConfig::new("k", "gemini-2.5-flash")
             .unwrap()
             .with_resilience(resilience);
-        let adapter = GeminiAdapter::with_client(config, Http::from_arc(client));
+        let adapter = GeminiAdapter::with_client(
+            config,
+            Http::from_arc(client).with_retry_policy(HttpRetryPolicy::Transient),
+        );
         let mut session = adapter
             .start_session(SessionConfig::new("s1"))
             .await

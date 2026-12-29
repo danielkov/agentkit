@@ -609,6 +609,7 @@ pub struct OpenAIResponsesTurn {
     unclassified_retries: usize,
     pending_reopen: bool,
     pending_delay: Duration,
+    pending_refresh: bool,
     interrupted_operation: Option<ProviderFailureReason>,
     finished: bool,
 }
@@ -704,6 +705,7 @@ impl OpenAIResponsesTurn {
             unclassified_retries: 0,
             pending_reopen: true,
             pending_delay: Duration::ZERO,
+            pending_refresh: false,
             interrupted_operation: None,
             finished: false,
         };
@@ -737,6 +739,13 @@ impl OpenAIResponsesTurn {
             .map_err(http_loop_error)?;
             self.pending_delay = Duration::ZERO;
             self.context.tracker.completed_wait(delay);
+        }
+        // Renew a repeatedly rejected grant after backoff, as HTTP opens do.
+        if self.pending_refresh {
+            self.interrupted_operation = Some(ProviderFailureReason::Authentication);
+            refresh_authentication(&mut self.context, cancellation).await?;
+            self.pending_refresh = false;
+            self.interrupted_operation = None;
         }
         // An owned turn can outlive a dropped next_event future. Conservatively
         // terminate an interrupted WS opening operation on repoll: it may have
@@ -894,6 +903,7 @@ impl OpenAIResponsesTurn {
                                         ProviderFailureReason::IdleTimeout,
                                     )),
                                     retryable: true,
+                                    local: false,
                                     headers: None,
                                 })
                             } else {
@@ -901,6 +911,9 @@ impl OpenAIResponsesTurn {
                             }
                         }
                     }
+                    Ok(Ok(Some(LiveChunk::Oversized))) => Err(local_failure(
+                        "Responses WebSocket message exceeds byte limit",
+                    )),
                     // Receiving a control frame starts a new idle window, but does not
                     // advance the decoder or reset an explicitly configured progress gap.
                     Ok(Ok(Some(LiveChunk::Heartbeat(bytes)))) => charge_wire_bytes(
@@ -944,6 +957,8 @@ impl OpenAIResponsesTurn {
                 }
             };
             if let Err(mut failure) = result {
+                let retry_all = self.context.retry_all();
+                failure.apply_policy(retry_all);
                 // Recovery at either layer must not repeat a completed POST,
                 // including on truncation or an explicit attempt deadline.
                 if failure.retryable
@@ -972,7 +987,8 @@ impl OpenAIResponsesTurn {
                 // existing retry budget, observer and cancellation-safe reopen path.
                 if missing_previous {
                     failure.retryable = true;
-                } else if let Some(provider) = failure.error.provider_failure()
+                } else if !retry_all
+                    && let Some(provider) = failure.error.provider_failure()
                     && provider.reason == ProviderFailureReason::ResponseFailed
                 {
                     unclassified = self.context.config.profile
@@ -988,8 +1004,7 @@ impl OpenAIResponsesTurn {
                 // Retry transient failures on a fresh socket with the authoritative
                 // full request, even when the error cannot be correlated. Correlation
                 // is not an idempotency guarantee: require store:false and either
-                // no visible output or explicit supersession support. Protocol and
-                // permanent provider failures retain their nonretryable classification.
+                // no visible output or explicit supersession support.
                 let resendable = websocket
                     && (!self.attempt_output_emitted || self.supersession_enabled)
                     && self.context.config.request_policy.store == Some(false)
@@ -1009,13 +1024,17 @@ impl OpenAIResponsesTurn {
                 if websocket {
                     self.context.websocket_sent = false;
                 }
-                if websocket
-                    && failure
-                        .error
-                        .provider_failure()
-                        .is_some_and(|f| f.upstream.http_status == Some(401))
-                    && !self.context.refreshed
-                {
+                let unauthorized = failure
+                    .error
+                    .provider_failure()
+                    .is_some_and(|f| f.upstream.http_status == Some(401));
+                // An uncorrelated 401 on a reused socket may be stale. Resend it
+                // on a fresh socket before spending a credential refresh.
+                let correlated = self.attempt.as_ref().is_some_and(|attempt| {
+                    matches!(&attempt.body, LiveBody::WebSocket(connection)
+                        if attempt.decoder.request_rejected && connection.can_retry_rejection())
+                });
+                if correlated && unauthorized && !self.context.refreshed {
                     self.context
                         .tracker
                         .scheduled(&failure.error, Duration::ZERO);
@@ -1080,6 +1099,7 @@ impl OpenAIResponsesTurn {
                 self.attempt = None;
                 self.pending_reopen = true;
                 self.pending_delay = delay;
+                self.pending_refresh = correlated && unauthorized;
                 if self.attempt_output_emitted {
                     self.attempt_output_emitted = false;
                     return Ok(Some(ModelTurnEvent::ResponseAttemptSuperseded));
@@ -3545,10 +3565,23 @@ fn http_loop_error(error: HttpError) -> LoopError {
 struct AttemptFailure {
     error: Box<LoopError>,
     retryable: bool,
+    /// Decided locally (cancellation, budgets, limits, invalid configuration).
+    /// No retry policy may override it, unlike an upstream failure.
+    local: bool,
     headers: Option<HeaderMap>,
 }
 
 impl AttemptFailure {
+    /// The one place that decides whether an upstream failure may be retried.
+    /// Under `retry_all` its status, type, code and message are irrelevant: only
+    /// `ResilienceConfig` limits it. Context overflow belongs to compaction.
+    /// Callers still enforce replay safety.
+    fn apply_policy(&mut self, retry_all: bool) {
+        if retry_all && !self.local {
+            self.retryable = !self.error.is_context_length_exceeded();
+        }
+    }
+
     fn is_transport_failure(&self) -> bool {
         self.error.provider_failure().is_some_and(|failure| {
             matches!(
@@ -3587,9 +3620,9 @@ fn charge_wire_bytes(
 ) -> Result<(), AttemptFailure> {
     *wire_bytes = wire_bytes
         .checked_add(count)
-        .ok_or_else(|| protocol_failure("Responses wire-byte count overflowed"))?;
+        .ok_or_else(|| local_failure("Responses wire-byte count overflowed"))?;
     if *wire_bytes > limit {
-        return Err(protocol_failure(
+        return Err(local_failure(
             "Responses logical turn exceeds configured wire-byte limit",
         ));
     }
@@ -3597,6 +3630,10 @@ fn charge_wire_bytes(
 }
 
 impl ResponsesRequestContext {
+    fn retry_all(&self) -> bool {
+        self.config.resilience.is_some() && self.client.retries_all_rejections()
+    }
+
     fn observe_retry(&self, delay: Duration, cause: RetryCause) {
         self.client
             .observe_retry(self.tracker.started_at, self.retries, delay, cause);
@@ -3620,6 +3657,8 @@ impl ResponsesRequestContext {
 enum LiveChunk {
     Data(agentkit_http::Bytes),
     Heartbeat(usize),
+    /// A frame exceeded the configured local limit.
+    Oversized,
 }
 
 enum LiveBody {
@@ -3853,6 +3892,7 @@ async fn open_live_attempt(
                 // A timeout may interrupt the send after bytes have left the socket.
                 failure.retryable = failure.is_transport_failure();
             }
+            failure.apply_policy(context.retry_all());
         }
         match result {
             Ok(mut attempt) => {
@@ -3962,7 +4002,7 @@ async fn send_live_attempt(
     headers.insert(
         "idempotency-key",
         HeaderValue::from_str(&context.idempotency_key)
-            .map_err(|_| protocol_failure("invalid idempotency key"))?,
+            .map_err(|_| local_failure("invalid idempotency key"))?,
     );
     if let Some(originator) = &context.config.originator {
         headers.insert(
@@ -3995,7 +4035,7 @@ async fn send_live_attempt(
         if let Some(value) = context
             .turn_state
             .lock()
-            .map_err(|_| protocol_failure("turn-state lock poisoned"))?
+            .map_err(|_| local_failure("turn-state lock poisoned"))?
             .clone()
         {
             headers.insert(X_CODEX_TURN_STATE, value);
@@ -4039,7 +4079,11 @@ async fn send_live_attempt(
     )
     .await
     .map_err(nonretryable)?
-    .map_err(transport_failure)?;
+    .map_err(|error: HttpError| AttemptFailure {
+        // The client refused to send, so nothing upstream failed.
+        local: !error.is_retryable_transport(),
+        ..transport_failure(error)
+    })?;
 
     let status = response.status();
     if !status.is_success() {
@@ -4056,10 +4100,7 @@ async fn send_live_attempt(
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.split(';').next().unwrap_or("").trim() != "text/event-stream")
     {
-        return Err(nonretryable(LoopError::Provider(
-            "OpenAI Responses response is not text/event-stream".into(),
-        ))
-        .into());
+        return Err(protocol_failure("OpenAI Responses response is not text/event-stream").into());
     }
     if context.config.profile == OpenAIResponsesProfile::ChatGptPrivate
         && let Some(captured) = validated_turn_state_header(response.headers())?
@@ -4067,7 +4108,7 @@ async fn send_live_attempt(
         *context
             .turn_state
             .lock()
-            .map_err(|_| protocol_failure("turn-state lock poisoned"))? = Some(captured);
+            .map_err(|_| local_failure("turn-state lock poisoned"))? = Some(captured);
     }
     let truncated = TruncatedStreamDetector::from_headers(response.headers());
     Ok(LiveAttempt::new(
@@ -4098,7 +4139,7 @@ async fn status_failure(
         http_status: Some(status.as_u16()),
         ..ProviderClassification::default()
     };
-    let retry_all = config.resilience.is_some() && context.client.retries_all_rejections();
+    let retry_all = context.retry_all();
     let mut retryable = retryable_response_status(status, config.profile);
     // Inspect only bounded structured rejections. A 429 can signal permanent
     // quota exhaustion under the default policy, and a 400 can signal
@@ -4118,7 +4159,7 @@ async fn status_failure(
                 )?;
                 let total = bytes.len().saturating_add(chunk.len());
                 if total > config.limits.max_attempt_bytes {
-                    return Err(protocol_failure(
+                    return Err(local_failure(
                         "Responses rejection exceeds configured attempt byte limit",
                     ));
                 }
@@ -4141,14 +4182,10 @@ async fn status_failure(
         }
         retryable &= transient_upstream(upstream);
     }
-    // Only rejected opens qualify. A status inside an established stream
-    // may be stale or follow an accepted request, and must use its own rules.
-    if retry_all {
-        retryable = upstream.code != UpstreamErrorKind::ContextLengthExceeded;
-    }
     AttemptFailure {
         error: Box::new(provider_error(ProviderFailureReason::HttpStatus, upstream)),
         retryable,
+        local: false,
         headers,
     }
 }
@@ -4198,6 +4235,7 @@ fn attempt_timeout_failure(_timeout: Duration) -> AttemptFailure {
     AttemptFailure {
         error: Box::new(local_error(ProviderFailureReason::AttemptTimeout)),
         retryable: true,
+        local: false,
         headers: None,
     }
 }
@@ -4248,6 +4286,7 @@ where
         Err(error) => Err(AttemptFailure {
             error: Box::new(error),
             retryable: false,
+            local: true,
             headers: None,
         }
         .into()),
@@ -4311,7 +4350,7 @@ impl ResponsesSseDecoder {
     fn push(&mut self, bytes: &[u8]) -> Result<(), AttemptFailure> {
         self.received = self.received.saturating_add(bytes.len());
         if self.received > self.max_attempt_bytes {
-            return Err(protocol_failure(
+            return Err(local_failure(
                 "Responses SSE attempt exceeds configured byte limit",
             ));
         }
@@ -4343,7 +4382,7 @@ impl ResponsesSseDecoder {
         else {
             self.scan_pos = self.buffer.len();
             if self.buffer.len().saturating_sub(self.buffer_start) > self.max_attempt_bytes {
-                return Err(protocol_failure(
+                return Err(local_failure(
                     "Responses SSE event exceeds configured byte limit",
                 ));
             }
@@ -4351,7 +4390,7 @@ impl ResponsesSseDecoder {
         };
         let start = self.buffer_start;
         if end - start > self.max_attempt_bytes {
-            return Err(protocol_failure(
+            return Err(local_failure(
                 "Responses SSE event exceeds configured byte limit",
             ));
         }
@@ -4395,6 +4434,7 @@ impl ResponsesSseDecoder {
                     "Responses SSE closed with a partial event".into(),
                 )),
                 retryable: true,
+                local: false,
                 headers: None,
             });
         }
@@ -4410,6 +4450,7 @@ impl ResponsesSseDecoder {
                     "Responses SSE closed with a partial event".into(),
                 )),
                 retryable: true,
+                local: false,
                 headers: None,
             });
         }
@@ -4424,7 +4465,7 @@ impl ResponsesSseDecoder {
     fn charge_websocket_bytes(&mut self, bytes: usize) -> Result<(), AttemptFailure> {
         self.received = self.received.saturating_add(bytes);
         if self.received > self.max_attempt_bytes {
-            return Err(protocol_failure(
+            return Err(local_failure(
                 "Responses WebSocket attempt exceeds byte limit",
             ));
         }
@@ -5023,7 +5064,7 @@ impl ResponsesState {
             .ok_or_else(|| protocol_failure("Responses text field is missing or too large"))?;
         let entry = item.function_arguments.get_or_insert_with(String::new);
         if entry.len().saturating_add(delta.len()) > limits.max_text_bytes {
-            return Err(protocol_failure(
+            return Err(local_failure(
                 "Responses output exceeds configured text bounds",
             ));
         }
@@ -5121,6 +5162,7 @@ impl ResponsesState {
                         stream_classification(value, kind),
                     )),
                     retryable,
+                    local: false,
                     headers: None,
                 })
             }
@@ -5130,8 +5172,7 @@ impl ResponsesState {
                     *self
                         .turn_state
                         .lock()
-                        .map_err(|_| protocol_failure("turn-state lock poisoned"))? =
-                        Some(captured);
+                        .map_err(|_| local_failure("turn-state lock poisoned"))? = Some(captured);
                 }
                 Ok(())
             }
@@ -5144,8 +5185,7 @@ impl ResponsesState {
                     *self
                         .turn_state
                         .lock()
-                        .map_err(|_| protocol_failure("turn-state lock poisoned"))? =
-                        Some(captured);
+                        .map_err(|_| local_failure("turn-state lock poisoned"))? = Some(captured);
                 }
                 Ok(())
             }
@@ -5860,6 +5900,7 @@ impl ResponsesState {
                     "OpenAI Responses SSE stream closed before a terminal event".into(),
                 )),
                 retryable: true,
+                local: false,
                 headers: None,
             });
         }
@@ -5925,7 +5966,7 @@ fn append_part(
             .expect("inserted part accumulator")
     };
     if part.text.len().saturating_add(delta.len()) > limits.max_text_bytes {
-        return Err(protocol_failure(
+        return Err(local_failure(
             "Responses streamed content exceeds configured text bounds",
         ));
     }
@@ -5977,7 +6018,7 @@ fn zeroizing_extend(
         .len()
         .checked_add(bytes.len())
         .filter(|length| *length <= limit)
-        .ok_or_else(|| protocol_failure("Responses SSE buffer exceeds canonical bounds"))?;
+        .ok_or_else(|| local_failure("Responses SSE buffer exceeds canonical bounds"))?;
     if new_len > buffer.capacity() {
         let capacity = buffer.capacity().saturating_mul(2).max(new_len).min(limit);
         let mut replacement = Vec::with_capacity(capacity);
@@ -6213,16 +6254,30 @@ fn transport_failure(error: HttpError) -> AttemptFailure {
             HttpError::Other(_) | HttpError::Body(_) | HttpError::Request(_)
         )
     {
-        return nonretryable(local_error(ProviderFailureReason::Protocol));
+        return AttemptFailure {
+            // A malformed local request also surfaces as `Request`.
+            local: matches!(error, HttpError::Request(_)),
+            ..nonretryable(local_error(ProviderFailureReason::Protocol))
+        };
     }
     AttemptFailure {
         error: Box::new(http_loop_error(error)),
         retryable,
+        local: false,
         headers: None,
     }
 }
 
+/// The peer sent something this adapter cannot accept.
 fn protocol_failure(message: &str) -> AttemptFailure {
+    AttemptFailure {
+        local: false,
+        ..local_failure(message)
+    }
+}
+
+/// A local invariant or configured limit failed. Resending cannot help.
+fn local_failure(message: &str) -> AttemptFailure {
     nonretryable(LoopError::Provider(message.into()))
 }
 
@@ -6313,6 +6368,7 @@ fn nonretryable(error: LoopError) -> AttemptFailure {
     AttemptFailure {
         error: Box::new(error),
         retryable: false,
+        local: true,
         headers: None,
     }
 }

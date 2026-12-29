@@ -21,16 +21,18 @@ pub trait HttpClient: Send + Sync + 'static {
     async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError>;
 }
 
-/// Which rejected HTTP responses a resilient inference adapter may retry.
+/// Which upstream failures a resilient inference adapter may retry, whether they
+/// arrive as a rejected HTTP response or as an error inside an open stream.
 /// This does not enable retries on raw HTTP requests or change stream replay safety.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum HttpRetryPolicy {
-    /// Use the adapter's normal transient status and quota classifications.
-    #[default]
+    /// Opt out: retry only what the adapter classifies as transient.
     Transient,
-    /// Retry any rejected inference status within the configured limits.
-    /// Recognized context overflows and credential acquisition errors still surface.
+    /// Retry every upstream failure, whatever its status, type or code, within the
+    /// limits of the configured [`crate::ResilienceConfig`]. Recognized context
+    /// overflows and credential acquisition errors still surface.
+    #[default]
     AllRejections,
 }
 
@@ -98,14 +100,14 @@ impl Http {
         }
     }
 
-    /// Select the status policy for adapters using this handle. Configure a
+    /// Select the failure policy for adapters using this handle. Configure a
     /// [`crate::ResilienceConfig`] on the adapter to enable retries.
     pub fn with_retry_policy(mut self, policy: HttpRetryPolicy) -> Self {
         self.retry_policy = policy;
         self
     }
 
-    /// Whether the adapter should broaden status classification beyond transient failures.
+    /// Whether the adapter should ignore failure classification and retry within its limits.
     pub fn retries_all_rejections(&self) -> bool {
         self.retry_policy == HttpRetryPolicy::AllRejections
     }
