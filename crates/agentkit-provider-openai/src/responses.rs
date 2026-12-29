@@ -1027,7 +1027,7 @@ impl OpenAIResponsesTurn {
                 let unauthorized = failure
                     .error
                     .provider_failure()
-                    .is_some_and(|f| f.upstream.http_status == Some(401));
+                    .is_some_and(|f| rejects_credential(f.upstream));
                 // An uncorrelated 401 on a reused socket may be stale. Resend it
                 // on a fresh socket before spending a credential refresh.
                 let attributable =
@@ -3772,8 +3772,7 @@ impl LiveAttempt {
 
 fn stopped_attempt(context: &ResponsesRequestContext, failure: AttemptFailure) -> LoopError {
     if failure.error.provider_failure().is_some_and(|provider| {
-        matches!(provider.upstream.http_status, Some(401 | 403))
-            && !(failure.retryable && provider.reason == ProviderFailureReason::HttpStatus)
+        matches!(provider.upstream.http_status, Some(401 | 403)) && !failure.retryable
     }) {
         local_error(ProviderFailureReason::Authentication)
     } else if !failure.retryable {
@@ -4851,6 +4850,8 @@ fn consume_json_into(
             *failure.error = provider_error(ProviderFailureReason::ResponseFailed, classification);
             failure.retryable = !terminal_stream_rejection(classification)
                 && retryable_response_status(status, state.profile);
+        } else if !state.created && rejects_credential(stream_classification(&value, &kind)) {
+            *request_rejected = true;
         }
         if let Some(headers) = value.get("headers").and_then(Value::as_object) {
             let mut parsed = HeaderMap::new();
@@ -5534,9 +5535,7 @@ impl ResponsesState {
                     .and_then(Value::as_array)
                     .ok_or_else(|| protocol_failure("output message content is malformed"))?;
                 if content.len() > self.limits.max_items {
-                    return Err(protocol_failure(
-                        "output message has too many content parts",
-                    ));
+                    return Err(local_failure("output message has too many content parts"));
                 }
                 let mut parts = Vec::new();
                 for (index, raw) in content.iter().enumerate() {
@@ -6028,10 +6027,14 @@ fn bounded_text<'a>(
 }
 
 fn bounded_id(value: Option<&Value>) -> Result<&str, AttemptFailure> {
-    value
+    let id = value
         .and_then(Value::as_str)
-        .filter(|value| !value.is_empty() && value.len() <= 512)
-        .ok_or_else(|| protocol_failure("Responses ID is missing or outside bounds"))
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| protocol_failure("Responses ID is missing"))?;
+    if id.len() > 512 {
+        return Err(local_failure("Responses ID exceeds its length limit"));
+    }
+    Ok(id)
 }
 
 fn bounded_nonempty_field<'a>(
@@ -6401,6 +6404,22 @@ fn nonretryable(error: LoopError) -> AttemptFailure {
         retryable: false,
         local: true,
         headers: None,
+    }
+}
+
+/// Stream errors can reject a credential by code alone, without a status.
+fn rejects_credential(upstream: ProviderClassification) -> bool {
+    use UpstreamErrorKind::{
+        AuthenticationError, InvalidApiKey, InvalidAuthentication, Unauthorized,
+    };
+    match upstream.http_status {
+        Some(status) => status == 401,
+        None => [upstream.code, upstream.error_type].iter().any(|kind| {
+            matches!(
+                kind,
+                AuthenticationError | InvalidApiKey | InvalidAuthentication | Unauthorized
+            )
+        }),
     }
 }
 
