@@ -1374,26 +1374,63 @@ async fn in_stream_unauthorized_refreshes_the_rejected_grant() {
             Ok(AuthenticationAttempt::new(headers, generation).with_binding("account"))
         }
     }
-    let body = r#"data: {"type":"response.created","response":{"id":"r","model":"gpt-test"}}
+    // Private envelopes can carry only a code, with no HTTP status.
+    for body in [
+        r#"data: {"type":"response.created","response":{"id":"r","model":"gpt-test"}}
 
 data: {"type":"error","status":401,"error":{"message":"expired"}}
 
-"#;
-    let config = OpenAIResponsesConfig::new("secret", "gpt-test")
-        .with_authentication_provider(Generations)
-        .with_resilience(policy(1));
-    let (mut session, _, client) = observed(
-        config,
-        vec![wire(StatusCode::OK, body), wire(StatusCode::OK, SUCCESS)],
-    )
-    .await;
+"#,
+        "data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_api_key\"}}\n\n",
+        "data: {\"type\":\"error\",\"code\":\"unauthorized\"}\n\n",
+    ] {
+        let config = OpenAIResponsesConfig::new("secret", "gpt-test")
+            .with_authentication_provider(Generations)
+            .with_resilience(policy(1));
+        let (mut session, _, client) = observed(
+            config,
+            vec![wire(StatusCode::OK, body), wire(StatusCode::OK, SUCCESS)],
+        )
+        .await;
+        let mut turn = session.begin_turn(request(), None).await.unwrap();
+        assert_eq!(finish(&mut turn).await.unwrap(), 1);
+        let requests = client.requests.lock().unwrap();
+        assert_eq!(
+            requests[1].headers[header::AUTHORIZATION],
+            "Bearer generation-1"
+        );
+    }
+}
+
+#[tokio::test]
+async fn repeated_in_stream_forbidden_reports_exhaustion_not_authentication() {
+    let body = "data: {\"type\":\"error\",\"status\":403,\"error\":{\"code\":\"forbidden\"}}\n\n";
+    let config = OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(policy(1));
+    let (mut session, _, client) = observed(config, vec![wire(StatusCode::OK, body); 2]).await;
     let mut turn = session.begin_turn(request(), None).await.unwrap();
-    assert_eq!(finish(&mut turn).await.unwrap(), 1);
-    let requests = client.requests.lock().unwrap();
+    let error = finish(&mut turn).await.unwrap_err();
+    let failure = error.provider_failure().unwrap();
+    assert_eq!(failure.reason, ProviderFailureReason::RetryExhausted);
     assert_eq!(
-        requests[1].headers[header::AUTHORIZATION],
-        "Bearer generation-1"
+        failure.last_attempt_reason,
+        Some(ProviderFailureReason::ResponseFailed)
     );
+    assert_eq!(failure.upstream.http_status, Some(403));
+    assert_eq!(client.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn oversized_response_id_is_a_local_limit() {
+    let body = format!(
+        "data: {{\"type\":\"response.created\",\"response\":{{\"id\":\"{}\",\"model\":\"gpt-test\"}}}}\n\n",
+        "x".repeat(513)
+    );
+    let config = OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(policy(1));
+    let (mut session, _, client) =
+        observed(config, vec![wire(StatusCode::OK, body.leak()); 2]).await;
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    assert!(finish(&mut turn).await.is_err());
+    assert_eq!(client.requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
