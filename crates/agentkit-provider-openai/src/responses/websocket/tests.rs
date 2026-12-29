@@ -999,12 +999,19 @@ impl AuthenticationProvider for RefreshAuth {
     reason = "tungstenite fixes the handshake callback error type"
 )]
 async fn handshake_and_wrapped_401_refresh_credentials_on_fresh_connection() {
-    for wrapped in [false, true] {
+    // A rejection can arrive as a status, a wrapped status, or only a code.
+    for wrapped in [
+        None,
+        Some(
+            r#"{"type":"error","status":401,"error":{"type":"authentication_error","code":"invalid_api_key"}}"#,
+        ),
+        Some(r#"{"type":"error","error":{"code":"invalid_api_key"}}"#),
+    ] {
         let (endpoint, peer) = server(move |listener| {
-            let original = if wrapped {
+            let original = if let Some(rejection) = wrapped {
                 let mut first = socket(&listener);
                 let request = receive(&mut first);
-                first.send(Message::Text(r#"{"type":"error","status":401,"error":{"type":"authentication_error","code":"invalid_api_key"}}"#.into())).unwrap();
+                first.send(Message::Text(rejection.into())).unwrap();
                 Some(request)
             } else {
                 let (headers, _) = http(&listener, "401 Unauthorized", "");

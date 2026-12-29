@@ -4850,6 +4850,8 @@ fn consume_json_into(
             *failure.error = provider_error(ProviderFailureReason::ResponseFailed, classification);
             failure.retryable = !terminal_stream_rejection(classification)
                 && retryable_response_status(status, state.profile);
+        } else if !state.created && rejects_credential(stream_classification(&value, &kind)) {
+            *request_rejected = true;
         }
         if let Some(headers) = value.get("headers").and_then(Value::as_object) {
             let mut parsed = HeaderMap::new();
