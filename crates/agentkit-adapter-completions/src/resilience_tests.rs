@@ -156,6 +156,7 @@ fn replay_request(
         deadline,
         started: Instant::now(),
         retries_used: Arc::new(AtomicUsize::new(0)),
+        accounting: Arc::default(),
         unknown_throttles: Arc::default(),
     }
 }
@@ -320,6 +321,7 @@ fn logical_retry_budget_bounds_authentication_attempt_body_backoff_and_stream() 
             resilience: Some(attempt_config),
             started: Instant::now(),
             retries_used: Arc::new(AtomicUsize::new(0)),
+            accounting: Arc::default(),
             unknown_throttles: Arc::default(),
         };
         assert_budget(attempt_request.open_response().await.unwrap_err());
@@ -1247,6 +1249,7 @@ fn exhausted_stream_retries_keep_the_last_upstream_classification() {
         assert_eq!(failure.reason, ProviderFailureReason::RetryExhausted);
         assert_eq!(failure.upstream.code, UpstreamErrorKind::InsufficientQuota);
         assert_eq!(failure.upstream.http_status, Some(402));
+        assert_eq!(failure.accounting.attempts, 2);
         assert!(!error.to_string().contains("SECRET"));
     });
 }

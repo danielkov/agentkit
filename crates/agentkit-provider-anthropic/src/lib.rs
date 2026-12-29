@@ -284,6 +284,7 @@ struct ReplayRequest {
     deadline: Option<LogicalDeadline>,
     started: Instant,
     retries_used: Arc<AtomicUsize>,
+    accounting: Arc<std::sync::Mutex<agentkit_loop::RetryAccounting>>,
 }
 
 // Keep the sanitized response through inspection, backoff, refresh and send
@@ -411,6 +412,22 @@ impl ReplayRequest {
         Ok(attempt)
     }
 
+    /// Exact sends and completed waits of this logical request so far.
+    fn retry_accounting(&self) -> agentkit_loop::RetryAccounting {
+        let accounting = *self.lock_accounting();
+        agentkit_loop::RetryAccounting {
+            elapsed: self.started.elapsed(),
+            ..accounting
+        }
+    }
+
+    fn lock_accounting(&self) -> std::sync::MutexGuard<'_, agentkit_loop::RetryAccounting> {
+        // Plain counters stay valid even if a holder panicked.
+        self.accounting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn reserve_retry(&self) -> Option<usize> {
         let maximum = self.resilience.as_ref()?.max_retries;
         self.retries_used
@@ -464,7 +481,9 @@ impl ReplayRequest {
         )
         .await
         .inspect_err(|_| self.failures.stop(Reason::RetryBudget, last))
-        .map_err(|error| LoopError::Provider(format!("retry backoff failed: {error}")))
+        .map_err(|error| LoopError::Provider(format!("retry backoff failed: {error}")))?;
+        self.lock_accounting().completed_backoff += delay;
+        Ok(())
     }
 
     async fn execute_attempt(
@@ -482,6 +501,7 @@ impl ReplayRequest {
             async {
                 // run_bounded checks the logical deadline before polling us.
                 pending.rejection = None;
+                self.lock_accounting().attempts += 1;
                 self.client.execute(request).await
             },
             setup,
@@ -752,7 +772,7 @@ impl ReplayRequest {
                         reason: Reason::RetryExhausted,
                         last_attempt_reason: Some(Reason::ResponseFailed),
                         upstream,
-                        accounting: Default::default(),
+                        accounting: self.retry_accounting(),
                     }))
                 }
                 None => LoopError::Provider(
@@ -826,6 +846,7 @@ impl ModelSession for AnthropicSession {
                 deadline: deadline.clone(),
                 started: Instant::now(),
                 retries_used: Arc::new(AtomicUsize::new(0)),
+                accounting: Arc::default(),
             };
 
             let mut history = AttemptHistory::default();
@@ -1650,6 +1671,34 @@ data: {"type":"error","error":{"type":"invalid_request_error","message":"prompt 
     }
 
     #[tokio::test]
+    async fn exhausted_stream_retries_keep_the_last_error_type_and_sends() {
+        let error = || -> BodyStream {
+            Box::pin(stream::iter([Ok(Bytes::from_static(
+                b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"SECRET\"}}\n\n",
+            ))]))
+        };
+        let (adapter, _events) = observed_adapter(
+            vec![Ok(reply(200, error())), Ok(reply(200, error()))],
+            true,
+            1,
+        );
+        let mut session = adapter
+            .start_session(SessionConfig::new("session"))
+            .await
+            .unwrap();
+        let mut turn = session.begin_turn(test_request(), None).await.unwrap();
+        let error = turn.next_event(None).await.unwrap_err();
+        let failure = error.provider_failure().unwrap();
+        assert_eq!(failure.reason, Reason::RetryExhausted);
+        assert_eq!(
+            failure.upstream.error_type,
+            agentkit_loop::UpstreamErrorKind::RateLimitError
+        );
+        assert_eq!(failure.accounting.attempts, 2);
+        assert!(!error.to_string().contains("SECRET"));
+    }
+
+    #[tokio::test]
     async fn terminal_observer_reports_exhaustion_only_for_enabled_retryable_failures() {
         use Reason::*;
         for (resend, reason, last) in [
@@ -2412,6 +2461,7 @@ data: {"type":"error","error":{"type":"invalid_request_error","message":"prompt 
             deadline: None,
             started: Instant::now(),
             retries_used: Arc::new(AtomicUsize::new(0)),
+            accounting: Arc::default(),
         };
 
         let response = request
@@ -2449,6 +2499,7 @@ data: {"type":"error","error":{"type":"invalid_request_error","message":"prompt 
             deadline: Some(deadline),
             started: Instant::now(),
             retries_used: Arc::new(AtomicUsize::new(0)),
+            accounting: Arc::default(),
         };
 
         let error = request

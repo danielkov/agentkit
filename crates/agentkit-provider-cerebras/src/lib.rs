@@ -274,6 +274,7 @@ pub(crate) struct RequestExecutor {
     resilience: Option<ResilienceConfig>,
     deadline: Option<LogicalDeadline>,
     retries_used: Arc<AtomicUsize>,
+    accounting: Arc<Mutex<agentkit_loop::RetryAccounting>>,
     started: Instant,
 }
 
@@ -296,6 +297,7 @@ impl RequestExecutor {
             resilience,
             deadline,
             retries_used: Arc::new(AtomicUsize::new(0)),
+            accounting: Arc::default(),
             started: Instant::now(),
         }
     }
@@ -366,6 +368,22 @@ impl RequestExecutor {
         Ok(attempt)
     }
 
+    /// Exact sends and completed waits of this logical request so far.
+    fn retry_accounting(&self) -> agentkit_loop::RetryAccounting {
+        let accounting = *self.lock_accounting();
+        agentkit_loop::RetryAccounting {
+            elapsed: self.started.elapsed(),
+            ..accounting
+        }
+    }
+
+    fn lock_accounting(&self) -> std::sync::MutexGuard<'_, agentkit_loop::RetryAccounting> {
+        // Plain counters stay valid even if a holder panicked.
+        self.accounting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub(crate) fn reserve_retry(&self) -> Option<usize> {
         let maximum = self.resilience.as_ref()?.max_retries;
         self.retries_used
@@ -409,7 +427,9 @@ impl RequestExecutor {
             self.deadline.as_ref(),
             "retry backoff",
         )
-        .await
+        .await?;
+        self.lock_accounting().completed_backoff += delay;
+        Ok(())
     }
 
     async fn execute_attempt(
@@ -423,7 +443,10 @@ impl RequestExecutor {
             .map(|config| config.attempt_timeout.unwrap_or(Duration::from_secs(300)));
         let started = Instant::now();
         let response = run_bounded(
-            self.client.execute(request),
+            async {
+                self.lock_accounting().attempts += 1;
+                self.client.execute(request).await
+            },
             setup,
             self.deadline.as_ref(),
             "HTTP request attempt",
@@ -888,7 +911,7 @@ impl InferenceRequest {
                     reason: ProviderFailureReason::RetryExhausted,
                     last_attempt_reason: Some(ProviderFailureReason::ResponseFailed),
                     upstream,
-                    accounting: Default::default(),
+                    accounting: self.executor.retry_accounting(),
                 })),
                 None => LoopError::Provider(
                     "Cerebras stream failed and retry budget is exhausted".into(),
@@ -1738,6 +1761,38 @@ mod tests {
                 Box::pin(stream::iter([Ok(Bytes::from_static(body))])),
             ))
         }
+    }
+
+    #[tokio::test]
+    async fn exhausted_stream_retries_keep_the_last_error_code_and_sends() {
+        let body =
+            b"data: {\"error\":{\"code\":\"insufficient_quota\",\"message\":\"SECRET\"}}\n\n"
+                .as_slice();
+        let adapter = CerebrasAdapter::with_client(
+            CerebrasConfig::new("key", "model").unwrap(),
+            Http::from_arc(Arc::new(Bodies(Mutex::new([body, body].into())))),
+        )
+        .unwrap()
+        .with_resilience(ResilienceConfig {
+            max_retries: 1,
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+            ..ResilienceConfig::unbounded()
+        });
+        let mut session = adapter
+            .start_session(SessionConfig::new("session"))
+            .await
+            .unwrap();
+        let mut turn = session.begin_turn(test_request(), None).await.unwrap();
+        let error = turn.next_event(None).await.unwrap_err();
+        let failure = error.provider_failure().unwrap();
+        assert_eq!(failure.reason, ProviderFailureReason::RetryExhausted);
+        assert_eq!(
+            failure.upstream.code,
+            agentkit_loop::UpstreamErrorKind::InsufficientQuota
+        );
+        assert_eq!(failure.accounting.attempts, 2);
+        assert!(!error.to_string().contains("SECRET"));
     }
 
     #[tokio::test]

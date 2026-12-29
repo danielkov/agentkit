@@ -450,6 +450,7 @@ struct ReplayRequest<P: CompletionsProvider> {
     deadline: Option<LogicalDeadline>,
     started: Instant,
     retries_used: Arc<AtomicUsize>,
+    accounting: Arc<std::sync::Mutex<RetryAccounting>>,
     unknown_throttles: Arc<AtomicUsize>,
 }
 
@@ -684,6 +685,22 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
         }
     }
 
+    /// Exact sends and completed waits of this logical request so far.
+    fn retry_accounting(&self) -> RetryAccounting {
+        let accounting = *self.lock_accounting();
+        RetryAccounting {
+            elapsed: self.started.elapsed(),
+            ..accounting
+        }
+    }
+
+    fn lock_accounting(&self) -> std::sync::MutexGuard<'_, RetryAccounting> {
+        // Plain counters stay valid even if a holder panicked.
+        self.accounting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn reserve_retry(&self) -> Option<usize> {
         let maximum = self.resilience.as_ref()?.max_retries;
         self.retries_used
@@ -727,7 +744,9 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
             "retry backoff",
         )
         .await
-        .map_err(|error| LoopError::Provider(format!("retry backoff failed: {error}")))
+        .map_err(|error| LoopError::Provider(format!("retry backoff failed: {error}")))?;
+        self.lock_accounting().completed_backoff += delay;
+        Ok(())
     }
 
     async fn execute_attempt(
@@ -741,7 +760,10 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
             .map(|config| config.attempt_timeout.unwrap_or(Duration::from_secs(300)));
         let started = Instant::now();
         let response = run_bounded(
-            self.client.execute(request),
+            async {
+                self.lock_accounting().attempts += 1;
+                self.client.execute(request).await
+            },
             setup,
             self.deadline.as_ref(),
             "HTTP request attempt",
@@ -860,7 +882,7 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
                 reason: ProviderFailureReason::RetryExhausted,
                 last_attempt_reason: Some(ProviderFailureReason::HttpStatus),
                 upstream,
-                accounting: RetryAccounting::default(),
+                accounting: self.retry_accounting(),
             })));
         };
         self.wait_before_retry(
@@ -1028,7 +1050,7 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
                 reason: ProviderFailureReason::RetryExhausted,
                 last_attempt_reason: Some(ProviderFailureReason::ResponseFailed),
                 upstream,
-                accounting: RetryAccounting::default(),
+                accounting: self.retry_accounting(),
             })),
             None => LoopError::Provider("completions stream retry budget is exhausted".into()),
         })?;
@@ -1122,6 +1144,7 @@ impl<P: CompletionsProvider + 'static> ModelSession for CompletionsSession<P> {
                 deadline: deadline.clone(),
                 started,
                 retries_used: Arc::new(AtomicUsize::new(0)),
+                accounting: Arc::default(),
                 unknown_throttles: Arc::default(),
             };
 
