@@ -168,7 +168,7 @@ impl<F: Fn(ProviderRetryEvent) + Send + Sync> RetryObserver for F {
     }
 }
 
-/// Optional fallback for transient failures that escape adapter-level retries.
+/// Optional fallback for upstream failures that escape adapter-level retries.
 #[derive(Clone, Copy, Debug)]
 pub struct InferenceRecoveryPolicy {
     delay: Duration,
@@ -177,7 +177,9 @@ pub struct InferenceRecoveryPolicy {
 impl InferenceRecoveryPolicy {
     /// Retry without an attempt limit, backing off from 250 ms to 30 seconds.
     /// Longer provider retry delays take precedence over local backoff.
-    /// Cancellation, adapter stop decisions and context recovery deadlines still apply.
+    /// Cancellation, exhausted adapter retries and context recovery deadlines still apply.
+    /// This policy is independent of the adapter's HTTP retry policy: it also repeats
+    /// rejections that an adapter limited to transient failures returned without retrying.
     pub fn unbounded() -> Self {
         Self {
             delay: Duration::from_millis(250),
@@ -209,44 +211,24 @@ impl InferenceRecoveryPolicy {
     }
 }
 
-pub(super) fn transient(error: &super::LoopError) -> bool {
+/// Whether an unretried inference failure may be repeated. The upstream status,
+/// type and code are irrelevant; the policy and cancellation set the limits.
+/// Context overflow belongs to compaction, and an adapter's terminal decision
+/// (exhaustion, replay safety, a failed stream) stays terminal.
+pub(super) fn retryable(error: &super::LoopError) -> bool {
     use ProviderFailureReason as Reason;
-    use UpstreamErrorKind as Kind;
     let Some(failure) = error.provider_failure() else {
         return false;
     };
-    let upstream = failure.upstream;
-    if ![upstream.code, upstream.error_type]
-        .into_iter()
-        .all(|kind| {
-            matches!(
-                kind,
-                Kind::Unknown
-                    | Kind::ServiceUnavailableError
-                    | Kind::ServerIsOverloaded
-                    | Kind::ServerError
-                    | Kind::RateLimitError
-                    | Kind::RateLimitExceeded
-                    | Kind::TemporarilyUnavailable
-            )
-        })
-    {
-        return false;
-    }
-    let transient_status = matches!(
-        upstream.http_status,
-        Some(408 | 425 | 429 | 500 | 502 | 503 | 504 | 529)
-    );
-    if upstream.http_status.is_some_and(|status| status >= 400) && !transient_status {
-        return false;
-    }
-    // Never unwrap an adapter's terminal decision into a retryable last attempt.
-    let retryable = |reason| match reason {
-        Reason::Transport | Reason::AttemptTimeout | Reason::IdleTimeout => true,
-        Reason::HttpStatus => transient_status,
-        _ => false,
+    let retryable = |reason| {
+        matches!(
+            reason,
+            Reason::Transport | Reason::AttemptTimeout | Reason::IdleTimeout | Reason::HttpStatus
+        )
     };
-    retryable(failure.reason) && failure.last_attempt_reason.is_none_or(retryable)
+    !error.is_context_length_exceeded()
+        && retryable(failure.reason)
+        && failure.last_attempt_reason.is_none_or(retryable)
 }
 
 #[cfg(test)]
@@ -255,7 +237,7 @@ mod tests {
     use crate::AgentEvent;
 
     #[test]
-    fn terminal_decisions_and_unclassified_errors_never_trigger_fallback() {
+    fn fallback_ignores_status_and_code_but_keeps_terminal_decisions() {
         use crate::LoopError;
         use ProviderFailureReason as Reason;
         let mut failure = ProviderFailure {
@@ -265,13 +247,22 @@ mod tests {
             upstream: ProviderClassification::default(),
             accounting: RetryAccounting::default(),
         };
-        assert!(!transient(&LoopError::ProviderFailure(Box::new(failure))));
-        failure.upstream.http_status = Some(401);
-        assert!(!transient(&LoopError::ProviderFailure(Box::new(failure))));
-        failure.upstream.http_status = Some(429);
-        failure.upstream.code = UpstreamErrorKind::InsufficientQuota;
-        assert!(!transient(&LoopError::ProviderFailure(Box::new(failure))));
-        failure.upstream.code = UpstreamErrorKind::Unknown;
+        assert!(retryable(&LoopError::ProviderFailure(Box::new(failure))));
+        for status in 300..=599 {
+            failure.upstream.http_status = Some(status);
+            for code in [
+                UpstreamErrorKind::Unknown,
+                UpstreamErrorKind::InvalidRequestError,
+                UpstreamErrorKind::InsufficientQuota,
+                UpstreamErrorKind::PermissionDenied,
+            ] {
+                failure.upstream.code = code;
+                assert!(retryable(&LoopError::ProviderFailure(Box::new(failure))));
+            }
+        }
+        failure.upstream.code = UpstreamErrorKind::ContextLengthExceeded;
+        assert!(!retryable(&LoopError::ProviderFailure(Box::new(failure))));
+        failure.upstream = ProviderClassification::default();
         for reason in [
             Reason::Authentication,
             Reason::Protocol,
@@ -284,12 +275,12 @@ mod tests {
             Reason::Cancelled,
         ] {
             failure.reason = reason;
-            assert!(!transient(&LoopError::ProviderFailure(Box::new(failure))));
+            assert!(!retryable(&LoopError::ProviderFailure(Box::new(failure))));
         }
         failure.reason = Reason::Transport;
         failure.last_attempt_reason = Some(Reason::ReplayUnsafe);
-        assert!(!transient(&LoopError::ProviderFailure(Box::new(failure))));
-        assert!(!transient(&LoopError::Provider(
+        assert!(!retryable(&LoopError::ProviderFailure(Box::new(failure))));
+        assert!(!retryable(&LoopError::Provider(
             "model turn ended without a Finished event".into()
         )));
     }

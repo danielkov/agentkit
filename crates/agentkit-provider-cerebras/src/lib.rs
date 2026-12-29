@@ -174,7 +174,8 @@ enum TurnInner {
 }
 
 type ReplayFuture = BoxFuture<'static, Result<(BodyStream, TruncatedStreamDetector), LoopError>>;
-type StreamReplay = Box<dyn FnMut(RetryCause) -> ReplayFuture + Send>;
+type StreamReplay =
+    Box<dyn FnMut(RetryCause, Option<ProviderClassification>) -> ReplayFuture + Send>;
 
 struct StreamingState {
     body: BodyStream,
@@ -185,6 +186,8 @@ struct StreamingState {
     visible_output: bool,
     allow_supersession: bool,
     has_retry_policy: bool,
+    /// Retry any upstream failure in the stream, whatever its classification.
+    retry_all: bool,
     idle_timeout: Option<Duration>,
     idle_timer: StreamIdleTimer,
     deadline: Option<LogicalDeadline>,
@@ -271,6 +274,7 @@ pub(crate) struct RequestExecutor {
     resilience: Option<ResilienceConfig>,
     deadline: Option<LogicalDeadline>,
     retries_used: Arc<AtomicUsize>,
+    accounting: Arc<Mutex<agentkit_loop::RetryAccounting>>,
     started: Instant,
 }
 
@@ -293,6 +297,7 @@ impl RequestExecutor {
             resilience,
             deadline,
             retries_used: Arc::new(AtomicUsize::new(0)),
+            accounting: Arc::default(),
             started: Instant::now(),
         }
     }
@@ -348,7 +353,7 @@ impl RequestExecutor {
         if let Some(previous) = previous
             && self.inference
             && self.resilience.is_some()
-            && self.client.retries_all_rejections()
+            && self.client.retries_upstream_failures()
             && previous.binding() != attempt.binding()
         {
             return Err(HttpError::Other(
@@ -361,6 +366,22 @@ impl RequestExecutor {
             .map_err(|_| HttpError::Other("authentication state lock poisoned".into()))? =
             Some(attempt.clone());
         Ok(attempt)
+    }
+
+    /// Exact sends and completed waits of this logical request so far.
+    fn retry_accounting(&self) -> agentkit_loop::RetryAccounting {
+        let accounting = *self.lock_accounting();
+        agentkit_loop::RetryAccounting {
+            elapsed: self.started.elapsed(),
+            ..accounting
+        }
+    }
+
+    fn lock_accounting(&self) -> std::sync::MutexGuard<'_, agentkit_loop::RetryAccounting> {
+        // Plain counters stay valid even if a holder panicked.
+        self.accounting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub(crate) fn reserve_retry(&self) -> Option<usize> {
@@ -406,7 +427,9 @@ impl RequestExecutor {
             self.deadline.as_ref(),
             "retry backoff",
         )
-        .await
+        .await?;
+        self.lock_accounting().completed_backoff += delay;
+        Ok(())
     }
 
     async fn execute_attempt(
@@ -420,7 +443,10 @@ impl RequestExecutor {
             .map(|config| config.attempt_timeout.unwrap_or(Duration::from_secs(300)));
         let started = Instant::now();
         let response = run_bounded(
-            self.client.execute(request),
+            async {
+                self.lock_accounting().attempts += 1;
+                self.client.execute(request).await
+            },
             setup,
             self.deadline.as_ref(),
             "HTTP request attempt",
@@ -542,7 +568,7 @@ impl RequestExecutor {
                     }
                     let refresh = response.status() == StatusCode::UNAUTHORIZED
                         && self.inference
-                        && self.client.retries_all_rejections();
+                        && self.client.retries_upstream_failures();
                     if retry_safe
                         && (refresh || is_retryable_status(response.status()))
                         && let Some(retry_number) = self.reserve_retry()
@@ -665,6 +691,51 @@ struct InferenceRequest {
     rate_limit_slot: Arc<Mutex<Option<RateLimitSnapshot>>>,
 }
 
+fn is_context_overflow(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|value| {
+        let error = value.get("error").unwrap_or(&value);
+        error["code"] == "context_length_exceeded" || error["type"] == "context_length_exceeded"
+    })
+}
+
+/// Sanitized classification of an error frame, for failures reported after a retry.
+fn classify_error_frame(event: &sse::SseEvent) -> Option<ProviderClassification> {
+    let value: serde_json::Value = serde_json::from_str(&event.data).ok()?;
+    if event.name.as_deref() != Some("error") && value.get("error").is_none() {
+        return None;
+    }
+    let error = value.get("error").unwrap_or(&value);
+    let kind = |field: &str| {
+        error
+            .get(field)
+            .filter(|kind| kind.is_string())
+            .and_then(|kind| serde_json::from_value(kind.clone()).ok())
+            .unwrap_or_default()
+    };
+    Some(ProviderClassification {
+        code: kind("code"),
+        error_type: kind("type"),
+        http_status: value
+            .get("status_code")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|status| u16::try_from(status).ok()),
+    })
+}
+
+fn context_overflow(attempt: ProviderFailureReason, http_status: Option<u16>) -> LoopError {
+    LoopError::ProviderFailure(Box::new(ProviderFailure {
+        route: Default::default(),
+        reason: ProviderFailureReason::InvalidRequest,
+        last_attempt_reason: Some(attempt),
+        upstream: ProviderClassification {
+            http_status,
+            code: agentkit_loop::UpstreamErrorKind::ContextLengthExceeded,
+            ..Default::default()
+        },
+        accounting: Default::default(),
+    }))
+}
+
 fn transient_failure(reason: ProviderFailureReason, http_status: Option<u16>) -> LoopError {
     LoopError::ProviderFailure(Box::new(ProviderFailure {
         route: Default::default(),
@@ -691,7 +762,7 @@ impl InferenceRequest {
             let mut rejection = HttpRejection::from_response(&response);
             let client = &self.executor.client;
             let started = self.executor.started;
-            if self.executor.resilience.is_none() || !client.retries_all_rejections() {
+            if self.executor.resilience.is_none() || !client.retries_upstream_failures() {
                 client.observe_rejection(started, rejection);
                 return Ok(response);
             }
@@ -740,13 +811,7 @@ impl InferenceRequest {
                 }
                 bytes.extend_from_slice(&chunk);
             }
-            Ok(
-                serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|value| {
-                    let error = value.get("error").unwrap_or(&value);
-                    error["code"] == "context_length_exceeded"
-                        || error["type"] == "context_length_exceeded"
-                }),
-            )
+            Ok(is_context_overflow(&bytes))
         };
         let timeout = self
             .executor
@@ -762,17 +827,10 @@ impl InferenceRequest {
             ) => Err(LoopError::Provider(format!(
                 "Cerebras request failed: {error}"
             ))),
-            Ok(true) => Err(LoopError::ProviderFailure(Box::new(ProviderFailure {
-                route: Default::default(),
-                reason: ProviderFailureReason::InvalidRequest,
-                last_attempt_reason: Some(ProviderFailureReason::HttpStatus),
-                upstream: ProviderClassification {
-                    http_status: Some(400),
-                    code: agentkit_loop::UpstreamErrorKind::ContextLengthExceeded,
-                    ..Default::default()
-                },
-                accounting: Default::default(),
-            }))),
+            Ok(true) => Err(context_overflow(
+                ProviderFailureReason::HttpStatus,
+                Some(400),
+            )),
             // A local inspection limit or unreadable body does not invalidate the status.
             Ok(false) | Err(_) => Ok(()),
         }
@@ -842,10 +900,23 @@ impl InferenceRequest {
     async fn replay_stream(
         &self,
         cause: RetryCause,
+        upstream: Option<ProviderClassification>,
     ) -> Result<(BodyStream, TruncatedStreamDetector), LoopError> {
-        let retry_number = self.executor.reserve_retry().ok_or_else(|| {
-            LoopError::Provider("Cerebras stream failed and retry budget is exhausted".into())
-        })?;
+        let retry_number = self
+            .executor
+            .reserve_retry()
+            .ok_or_else(|| match upstream {
+                Some(upstream) => LoopError::ProviderFailure(Box::new(ProviderFailure {
+                    route: Default::default(),
+                    reason: ProviderFailureReason::RetryExhausted,
+                    last_attempt_reason: Some(ProviderFailureReason::ResponseFailed),
+                    upstream,
+                    accounting: self.executor.retry_accounting(),
+                })),
+                None => LoopError::Provider(
+                    "Cerebras stream failed and retry budget is exhausted".into(),
+                ),
+            })?;
         self.executor
             .wait_before_retry(retry_number, cause)
             .await
@@ -964,11 +1035,11 @@ impl ModelSession for CerebrasSession {
                     let replay = config.resilience.as_ref().and_then(|resilience| {
                         (resilience.max_retries > 0).then(|| {
                             let inference_request = inference_request.clone();
-                            Box::new(move |cause| {
+                            Box::new(move |cause, upstream| {
                                 let inference_request = inference_request.clone();
-                                Box::pin(
-                                    async move { inference_request.replay_stream(cause).await },
-                                ) as BoxFuture<'static, _>
+                                Box::pin(async move {
+                                    inference_request.replay_stream(cause, upstream).await
+                                }) as BoxFuture<'static, _>
                             }) as StreamReplay
                         })
                     });
@@ -982,6 +1053,8 @@ impl ModelSession for CerebrasSession {
                             visible_output: false,
                             allow_supersession: self.allow_supersession,
                             has_retry_policy: config.resilience.is_some(),
+                            retry_all: config.resilience.is_some()
+                                && self.client.retries_upstream_failures(),
                             idle_timeout,
                             idle_timer: StreamIdleTimer::new(),
                             reopening: None,
@@ -1142,6 +1215,7 @@ async fn next_streaming_event(
         visible_output,
         allow_supersession,
         has_retry_policy,
+        retry_all,
         idle_timeout,
         idle_timer,
         deadline,
@@ -1190,19 +1264,42 @@ async fn next_streaming_event(
             cancellation,
         )
         .await?;
+        let mut upstream = None;
         let failure = match chunk {
             Ok(Some(bytes)) => {
                 integrity.observe(&bytes);
                 let records = decoder.feed_bytes(&bytes).map_err(|e| {
                     LoopError::Provider(format!("invalid UTF-8 in Cerebras stream: {e}"))
-                })?;
+                });
+                // The record limit is local; a resend cannot satisfy it.
                 decoder.check_pending_record()?;
-                for sse in records {
-                    translator
-                        .handle_into(&sse, pending)
-                        .map_err(|e| LoopError::Provider(e.to_string()))?;
+                let result = records.and_then(|records| {
+                    records.iter().try_for_each(|sse| {
+                        translator
+                            .handle_into(sse, pending)
+                            .map(|_| ())
+                            .map_err(|e| {
+                                upstream = classify_error_frame(sse);
+                                if is_context_overflow(sse.data.as_bytes()) {
+                                    context_overflow(ProviderFailureReason::ResponseFailed, None)
+                                } else {
+                                    LoopError::Provider(e.to_string())
+                                }
+                            })
+                    })
+                });
+                match result {
+                    Ok(()) => None,
+                    // Never repeat a completed response or a context overflow.
+                    Err(error)
+                        if !*retry_all
+                            || translator.is_done()
+                            || error.is_context_length_exceeded() =>
+                    {
+                        return Err(error);
+                    }
+                    Err(error) => Some((error, RetryCause::ProviderFailure)),
                 }
-                None
             }
             Ok(None) if !*has_retry_policy && !decoder.has_incomplete_utf8() => {
                 *eof = true;
@@ -1216,7 +1313,7 @@ async fn next_streaming_event(
                 };
                 Some((LoopError::Provider(message), RetryCause::TruncatedStream))
             }
-            Err(error) if !error.is_retryable_transport() => {
+            Err(error) if !error.is_retryable_transport() && !*retry_all => {
                 return Err(LoopError::Provider(format!(
                     "Cerebras stream body error: {error}"
                 )));
@@ -1242,7 +1339,7 @@ async fn next_streaming_event(
         };
         // Release the failed connection before waiting for another one.
         *body = Box::pin(futures_util::stream::empty());
-        *reopening = Some(reopen(cause));
+        *reopening = Some(reopen(cause, upstream));
     }
 }
 
@@ -1651,6 +1748,107 @@ mod tests {
         }
     }
 
+    struct Bodies(Mutex<VecDeque<&'static [u8]>>);
+
+    #[async_trait]
+    impl HttpClient for Bodies {
+        async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+            let body = self.0.lock().unwrap().pop_front().expect("unexpected send");
+            Ok(HttpResponse::new(
+                StatusCode::OK,
+                HeaderMap::new(),
+                request.url,
+                Box::pin(stream::iter([Ok(Bytes::from_static(body))])),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn exhausted_stream_retries_keep_the_last_error_code_and_sends() {
+        let body =
+            b"data: {\"error\":{\"code\":\"insufficient_quota\",\"message\":\"SECRET\"}}\n\n"
+                .as_slice();
+        let adapter = CerebrasAdapter::with_client(
+            CerebrasConfig::new("key", "model").unwrap(),
+            Http::from_arc(Arc::new(Bodies(Mutex::new([body, body].into())))),
+        )
+        .unwrap()
+        .with_resilience(ResilienceConfig {
+            max_retries: 1,
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+            ..ResilienceConfig::unbounded()
+        });
+        let mut session = adapter
+            .start_session(SessionConfig::new("session"))
+            .await
+            .unwrap();
+        let mut turn = session.begin_turn(test_request(), None).await.unwrap();
+        let error = turn.next_event(None).await.unwrap_err();
+        let failure = error.provider_failure().unwrap();
+        assert_eq!(failure.reason, ProviderFailureReason::RetryExhausted);
+        assert_eq!(
+            failure.upstream.code,
+            agentkit_loop::UpstreamErrorKind::InsufficientQuota
+        );
+        assert_eq!(failure.accounting.attempts, 2);
+        assert!(!error.to_string().contains("SECRET"));
+    }
+
+    #[tokio::test]
+    async fn stream_failures_retry_whatever_they_report_except_context_overflow() {
+        for (last, overflow) in [
+            (
+                b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"
+                    .as_slice(),
+                false,
+            ),
+            (
+                b"data: {\"error\":{\"code\":\"context_length_exceeded\"}}\n\n",
+                true,
+            ),
+        ] {
+            let client = Arc::new(Bodies(Mutex::new(
+                [
+                    b"event: error\ndata: {\"error\":{\"message\":\"x\"},\"status_code\":400}\n\n"
+                        .as_slice(),
+                    b"data: {\"error\":{\"code\":\"insufficient_quota\"}}\n\n",
+                    b"data: not-json\n\n",
+                    b"\xff",
+                    last,
+                ]
+                .into(),
+            )));
+            let adapter = CerebrasAdapter::with_client(
+                CerebrasConfig::new("key", "model").unwrap(),
+                Http::from_arc(client.clone()),
+            )
+            .unwrap()
+            .with_resilience(ResilienceConfig {
+                initial_backoff: Duration::ZERO,
+                max_backoff: Duration::ZERO,
+                ..ResilienceConfig::unbounded()
+            });
+            let mut session = adapter
+                .start_session(SessionConfig::new("session"))
+                .await
+                .unwrap();
+            let mut turn = session.begin_turn(test_request(), None).await.unwrap();
+            let result = loop {
+                match turn.next_event(None).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break Ok(()),
+                    Err(error) => break Err(error),
+                }
+            };
+            match result {
+                Ok(()) => assert!(!overflow),
+                Err(error) => assert!(overflow && error.is_context_length_exceeded(), "{error}"),
+            }
+            assert!(client.0.lock().unwrap().is_empty());
+        }
+    }
+
     async fn fault_turn(idle: Option<Duration>) -> CerebrasTurn {
         fault_turn_with_policy(ResilienceConfig {
             stream_idle_timeout: idle,
@@ -1815,8 +2013,8 @@ mod tests {
             let mut http = Http::from_arc(client.clone()).with_retry_observer(move |observation| {
                 sink.lock().unwrap().push(observation);
             });
-            if opt_in {
-                http = http.with_retry_policy(agentkit_http::HttpRetryPolicy::AllRejections);
+            if !opt_in {
+                http = http.with_retry_policy(agentkit_http::HttpRetryPolicy::Transient);
             }
             let config = CerebrasConfig::new("key", "model").unwrap();
             let mut adapter = CerebrasAdapter::with_client(config, http).unwrap();
@@ -1967,7 +2165,7 @@ mod tests {
         state.visible_output = true;
         state.allow_supersession = true;
         let mut started = false;
-        state.replay = Some(Box::new(move |_| {
+        state.replay = Some(Box::new(move |_, _| {
             assert!(!std::mem::replace(&mut started, true));
             Box::pin(async {
                 tokio::task::yield_now().await;
@@ -2051,6 +2249,7 @@ mod tests {
                 visible_output: false,
                 allow_supersession: false,
                 has_retry_policy: false,
+                retry_all: false,
                 idle_timeout: None,
                 idle_timer: StreamIdleTimer::new(),
                 reopening: None,
@@ -2089,7 +2288,7 @@ mod tests {
         ]));
         let replay_count = Arc::new(AtomicUsize::new(0));
         let count = replay_count.clone();
-        let replay: StreamReplay = Box::new(move |_| {
+        let replay: StreamReplay = Box::new(move |_, _| {
             count.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Err(LoopError::Provider("unexpected replay".into())) })
         });
@@ -2103,6 +2302,7 @@ mod tests {
                 visible_output: false,
                 allow_supersession: false,
                 has_retry_policy: false,
+                retry_all: false,
                 idle_timeout: None,
                 idle_timer: StreamIdleTimer::new(),
                 reopening: None,
@@ -2131,7 +2331,7 @@ mod tests {
         ))]));
         let replay_count = Arc::new(AtomicUsize::new(0));
         let count = replay_count.clone();
-        let replay: StreamReplay = Box::new(move |_| {
+        let replay: StreamReplay = Box::new(move |_, _| {
             count.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { unreachable!("non-transient errors must not replay") })
         });
@@ -2145,6 +2345,7 @@ mod tests {
                 visible_output: false,
                 allow_supersession: false,
                 has_retry_policy: true,
+                retry_all: false,
                 idle_timeout: None,
                 idle_timer: StreamIdleTimer::new(),
                 reopening: None,

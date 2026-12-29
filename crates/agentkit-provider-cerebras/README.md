@@ -68,8 +68,8 @@ preserves the existing single-attempt behavior.
 For chat streams, retries after visible output require a session configured
 with `with_response_attempt_supersession()`. On `ResponseAttemptSuperseded`,
 discard the previous attempt's partial output and usage. With
-`ResilienceConfig::unbounded()`, transient failures can retry until cancellation.
-Unsafe file and batch operations still do not retry transient failures.
+`ResilienceConfig::unbounded()`, upstream failures retry until cancellation.
+Unsafe file and batch operations still do not retry failures.
 
 ## Metadata keys
 

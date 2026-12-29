@@ -1211,8 +1211,193 @@ async fn unbounded_sse_recovers_empty_partial_and_accepted_disconnects() {
     assert_eq!(client.requests.lock().unwrap().len(), 7);
 }
 
+/// Opt a session out of the default policy, which retries every upstream failure.
+fn transient_only(session: &mut OpenAIResponsesSession) {
+    session.client = session
+        .client
+        .clone()
+        .with_retry_policy(agentkit_http::HttpRetryPolicy::Transient);
+}
+
 #[tokio::test]
-async fn private_stream_limits_unclassified_retries_across_transient_failures() {
+async fn stream_failures_retry_whatever_their_status_type_or_code() {
+    let mut frames = Vec::new();
+    for status in 300..=599 {
+        frames.push(json!({"type":"error","status":status,"error":{"message":"x"}}));
+    }
+    for code in [
+        "websocket_connection_limit_reached",
+        "invalid_request_error",
+        "insufficient_quota",
+        "permission_denied",
+        "bio_policy",
+        "image_too_large",
+        "data_residency_mismatch",
+        "never_seen_before",
+    ] {
+        frames.push(json!({"type":"error","error":{"code":code}}));
+        frames.push(json!({"type":"error","status":400,"error":{"type":code,"code":code}}));
+    }
+    let mut bodies: Vec<String> = frames.iter().map(|f| format!("data: {f}\n\n")).collect();
+    bodies.push("data: invalid-json\n\n".into());
+    bodies.push("data: {\"no\":\"type\"}\n\n".into());
+    for private in [false, true] {
+        // Every failure belongs to one turn, so no hidden cap can stop it either.
+        let mut responses: Vec<_> = bodies
+            .iter()
+            .map(|body| wire(StatusCode::OK, body.clone().leak()))
+            .collect();
+        responses.push(wire(StatusCode::OK, SUCCESS));
+        let sends = responses.len();
+        let config = if private {
+            OpenAIResponsesConfig::chatgpt_private("gpt-test", "secret")
+        } else {
+            OpenAIResponsesConfig::new("secret", "gpt-test")
+        }
+        .with_resilience(ResilienceConfig {
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+            ..ResilienceConfig::unbounded()
+        });
+        let (mut session, _, client) = observed(config, responses).await;
+        let mut turn = session.begin_turn(request(), None).await.unwrap();
+        finish(&mut turn).await.unwrap();
+        assert_eq!(client.requests.lock().unwrap().len(), sends);
+    }
+}
+
+#[tokio::test]
+async fn stream_failures_stop_at_the_configured_retry_limit() {
+    let body = "data: {\"type\":\"error\",\"status\":400,\"error\":{\"code\":\"nope\"}}\n\n";
+    for (resilience, sends) in [(None, 1), (Some(policy(0)), 1), (Some(policy(3)), 4)] {
+        let mut config = OpenAIResponsesConfig::chatgpt_private("gpt-test", "secret");
+        config.resilience = resilience;
+        let (mut session, _, client) =
+            observed(config, vec![wire(StatusCode::OK, body); sends]).await;
+        let mut turn = session.begin_turn(request(), None).await.unwrap();
+        finish(&mut turn).await.unwrap_err();
+        assert_eq!(client.requests.lock().unwrap().len(), sends);
+    }
+}
+
+#[tokio::test]
+async fn local_wire_limits_are_never_retried() {
+    let mut config = OpenAIResponsesConfig::new("secret", "gpt-test")
+        .with_resilience(ResilienceConfig::unbounded());
+    config.limits.max_text_bytes = 4096;
+    config.limits.max_attempt_bytes = 4096;
+    config.limits.max_wire_bytes = 4096;
+    let body: &'static str = std::str::from_utf8(&[b'x'; 5000]).unwrap();
+    let (mut session, _, client) = observed(config, vec![wire(StatusCode::OK, body)]).await;
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    finish(&mut turn).await.unwrap_err();
+    assert_eq!(client.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn configured_output_limits_are_never_retried() {
+    const PREFIX: &str = r#"data: {"type":"response.created","response":{"id":"r","model":"gpt-test"}}
+
+data: {"type":"response.output_item.added","output_index":0,"item":{"id":"m","type":"message"}}
+
+data: {"type":"response.content_part.added","item_id":"m","output_index":0,"content_index":0,"part":{"type":"output_text"}}
+
+"#;
+    let long = "x".repeat(65);
+    for frame in [
+        json!({"type":"response.output_text.delta","item_id":"m","output_index":0,"content_index":0,"delta":long}),
+        json!({"type":"response.output_text.done","item_id":"m","output_index":0,"content_index":0,"text":long}),
+        json!({"type":"response.output_item.added","output_index":4,"item":{"id":"n","type":"message"}}),
+    ] {
+        let mut config = OpenAIResponsesConfig::new("secret", "gpt-test")
+            .with_resilience(ResilienceConfig::unbounded());
+        config.limits.max_text_bytes = 64;
+        config.limits.max_items = 4;
+        let body = format!("{PREFIX}data: {frame}\n\n").leak();
+        let (mut session, _, client) = observed(config, vec![wire(StatusCode::OK, body)]).await;
+        let mut turn = session.begin_turn(request(), None).await.unwrap();
+        finish(&mut turn).await.unwrap_err();
+        assert_eq!(client.requests.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn completed_http_response_with_invalid_output_is_never_repeated() {
+    let body = r#"data: {"type":"response.created","response":{"id":"r","model":"gpt-test"}}
+
+data: {"type":"response.output_item.added","output_index":0,"item":{"id":"m","type":"message"}}
+
+data: {"type":"response.completed","response":{"id":"r"}}
+
+"#;
+    let config = OpenAIResponsesConfig::new("secret", "gpt-test")
+        .with_resilience(ResilienceConfig::unbounded());
+    let (mut session, _, client) = observed(config, vec![wire(StatusCode::OK, body)]).await;
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    let error = finish(&mut turn).await.unwrap_err();
+    assert_eq!(
+        error.provider_failure().unwrap().reason,
+        ProviderFailureReason::ReplayUnsafe
+    );
+    assert_eq!(client.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn sse_media_type_is_case_insensitive() {
+    let mut response = wire(StatusCode::OK, SUCCESS);
+    response.headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("Text/Event-Stream; charset=utf-8"),
+    );
+    let config = OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(policy(0));
+    let (mut session, _, client) = observed(config, vec![response]).await;
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    assert_eq!(finish(&mut turn).await.unwrap(), 1);
+    assert_eq!(client.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn in_stream_unauthorized_refreshes_the_rejected_grant() {
+    struct Generations;
+    #[async_trait]
+    impl AuthenticationProvider for Generations {
+        async fn authenticate(
+            &self,
+            previous: Option<&AuthenticationAttempt>,
+        ) -> Result<AuthenticationAttempt, HttpError> {
+            let generation = previous.map_or(0, |auth| auth.state::<usize>().unwrap() + 1);
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::AUTHORIZATION,
+                format!("Bearer generation-{generation}").parse().unwrap(),
+            );
+            Ok(AuthenticationAttempt::new(headers, generation).with_binding("account"))
+        }
+    }
+    let body = r#"data: {"type":"response.created","response":{"id":"r","model":"gpt-test"}}
+
+data: {"type":"error","status":401,"error":{"message":"expired"}}
+
+"#;
+    let config = OpenAIResponsesConfig::new("secret", "gpt-test")
+        .with_authentication_provider(Generations)
+        .with_resilience(policy(1));
+    let (mut session, _, client) = observed(
+        config,
+        vec![wire(StatusCode::OK, body), wire(StatusCode::OK, SUCCESS)],
+    )
+    .await;
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    assert_eq!(finish(&mut turn).await.unwrap(), 1);
+    let requests = client.requests.lock().unwrap();
+    assert_eq!(
+        requests[1].headers[header::AUTHORIZATION],
+        "Bearer generation-1"
+    );
+}
+
+#[tokio::test]
+async fn transient_policy_limits_unclassified_private_stream_retries() {
     for retry_budget in [Duration::MAX, Duration::from_secs(300)] {
         let unknown = "data: {\"type\":\"error\",\"error\":{\"code\":\"unknown_error\"}}\n\n";
         let mut responses = vec![wire(StatusCode::OK, unknown); 6];
@@ -1229,6 +1414,7 @@ async fn private_stream_limits_unclassified_retries_across_transient_failures() 
             responses,
         )
         .await;
+        transient_only(&mut session);
         let mut turn = session.begin_turn(request(), None).await.unwrap();
         let error = finish(&mut turn).await.unwrap_err();
         let failure = error.provider_failure().unwrap();
@@ -1253,6 +1439,7 @@ async fn replacement_inherits_only_the_replayed_requests_allowance() {
         responses,
     )
     .await;
+    transient_only(&mut session);
     let mut first = session.begin_turn(request(), None).await.unwrap();
     let error = finish(&mut first).await.unwrap_err();
     assert_eq!(
@@ -1312,7 +1499,7 @@ data: {"type":"response.failed","sequence_number":5,"response":{"error":{}}}
 }
 
 #[tokio::test]
-async fn wrapped_policy_codes_override_retryable_status() {
+async fn transient_policy_honors_wrapped_policy_codes_over_status() {
     for body in [
         "data: {\"type\":\"error\",\"status\":429,\"error\":{\"code\":\"bio_policy\"}}\n\n",
         "data: {\"type\":\"error\",\"status\":429,\"error\":{\"code\":\"misalignment_policy_violation\"}}\n\n",
@@ -1324,6 +1511,7 @@ async fn wrapped_policy_codes_override_retryable_status() {
                 vec![wire(StatusCode::OK, body), wire(StatusCode::OK, SUCCESS)],
             )
             .await;
+            transient_only(&mut session);
             let mut turn = session.begin_turn(request(), None).await.unwrap();
             let error = finish(&mut turn).await.unwrap_err();
             let failure = error.provider_failure().unwrap();
@@ -1338,7 +1526,7 @@ async fn wrapped_policy_codes_override_retryable_status() {
 }
 
 #[tokio::test]
-async fn unbounded_policy_stops_on_permanent_rejections() {
+async fn transient_policy_stops_on_permanent_rejections() {
     for (status, body) in [
         (
             StatusCode::TOO_MANY_REQUESTS,
@@ -1384,6 +1572,7 @@ data: {"type":"response.failed","sequence_number":2,"response":{"error":{"code":
             vec![wire(status, body)],
         )
         .await;
+        transient_only(&mut session);
         let error = match session.begin_turn(request(), None).await {
             Ok(mut turn) => finish(&mut turn).await.unwrap_err(),
             Err(error) => error,
@@ -1545,7 +1734,7 @@ async fn opt_in_retries_rejected_opens_after_refresh_and_on_stream_reopen() {
 }
 
 #[tokio::test]
-async fn opt_in_does_not_replay_context_errors_or_wrapped_stream_statuses() {
+async fn context_errors_are_never_replayed() {
     for (status, body) in [
         (
             StatusCode::BAD_REQUEST,
@@ -1553,7 +1742,7 @@ async fn opt_in_does_not_replay_context_errors_or_wrapped_stream_statuses() {
         ),
         (
             StatusCode::OK,
-            "data: {\"type\":\"error\",\"status\":530,\"error\":{\"message\":\"private-input\"}}\n\n",
+            "data: {\"type\":\"error\",\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"private-input\"}}\n\n",
         ),
     ] {
         let (mut session, _, client) = observed(
@@ -1569,10 +1758,7 @@ async fn opt_in_does_not_replay_context_errors_or_wrapped_stream_statuses() {
             Ok(mut turn) => finish(&mut turn).await.unwrap_err(),
             Err(error) => error,
         };
-        assert_eq!(
-            error.is_context_length_exceeded(),
-            status == StatusCode::BAD_REQUEST
-        );
+        assert!(error.is_context_length_exceeded());
         assert!(!format!("{error:?}").contains("private-input"));
         assert_eq!(client.requests.lock().unwrap().len(), 1);
     }

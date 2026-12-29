@@ -214,7 +214,29 @@ impl AttemptHistory {
 
 type Replacement =
     BoxFuture<'static, Result<(BodyStream, TruncatedStreamDetector, AttemptHistory), LoopError>>;
-type StreamReplay = Box<dyn FnMut(RetryCause, Reason, AttemptHistory) -> Replacement + Send>;
+type StreamReplay = Box<
+    dyn FnMut(
+            RetryCause,
+            Reason,
+            AttemptHistory,
+            Option<agentkit_loop::ProviderClassification>,
+        ) -> Replacement
+        + Send,
+>;
+
+/// Sanitized classification of an error event, for failures reported after a retry.
+fn classify_error_event(data: &str) -> agentkit_loop::ProviderClassification {
+    let value = serde_json::from_str::<serde_json::Value>(data).unwrap_or_default();
+    let error_type = value
+        .pointer("/error/type")
+        .filter(|kind| kind.is_string())
+        .and_then(|kind| serde_json::from_value(kind.clone()).ok())
+        .unwrap_or_default();
+    agentkit_loop::ProviderClassification {
+        error_type,
+        ..Default::default()
+    }
+}
 
 // Only surface a retryable cause when the adapter has no policy of its own.
 fn transport_failure() -> LoopError {
@@ -239,6 +261,8 @@ struct StreamingState {
     visible_output: bool,
     allow_supersession: bool,
     has_retry_policy: bool,
+    /// Retry any upstream failure in the stream, whatever its classification.
+    retry_all: bool,
     idle_timeout: Option<Duration>,
     idle_timer: StreamIdleTimer,
     deadline: Option<LogicalDeadline>,
@@ -260,6 +284,7 @@ struct ReplayRequest {
     deadline: Option<LogicalDeadline>,
     started: Instant,
     retries_used: Arc<AtomicUsize>,
+    accounting: Arc<std::sync::Mutex<agentkit_loop::RetryAccounting>>,
 }
 
 // Keep the sanitized response through inspection, backoff, refresh and send
@@ -283,7 +308,9 @@ impl Drop for PendingRejection<'_> {
 
 impl ReplayRequest {
     fn retryable_status(&self, status: StatusCode) -> bool {
-        (self.client.retries_all_rejections() && self.resilience.is_some() && !status.is_success())
+        (self.client.retries_upstream_failures()
+            && self.resilience.is_some()
+            && !status.is_success())
             || is_retryable_status(status)
             || status.as_u16() == 529
     }
@@ -371,7 +398,7 @@ impl ReplayRequest {
         };
         if let Some(previous) = previous
             && self.resilience.is_some()
-            && self.client.retries_all_rejections()
+            && self.client.retries_upstream_failures()
             && previous.binding() != attempt.binding()
         {
             self.failures.stop(Reason::Authentication, last);
@@ -385,6 +412,22 @@ impl ReplayRequest {
             .map_err(|_| LoopError::Provider("authentication state lock poisoned".into()))? =
             Some(attempt.clone());
         Ok(attempt)
+    }
+
+    /// Exact sends and completed waits of this logical request so far.
+    fn retry_accounting(&self) -> agentkit_loop::RetryAccounting {
+        let accounting = *self.lock_accounting();
+        agentkit_loop::RetryAccounting {
+            elapsed: self.started.elapsed(),
+            ..accounting
+        }
+    }
+
+    fn lock_accounting(&self) -> std::sync::MutexGuard<'_, agentkit_loop::RetryAccounting> {
+        // Plain counters stay valid even if a holder panicked.
+        self.accounting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn reserve_retry(&self) -> Option<usize> {
@@ -440,7 +483,9 @@ impl ReplayRequest {
         )
         .await
         .inspect_err(|_| self.failures.stop(Reason::RetryBudget, last))
-        .map_err(|error| LoopError::Provider(format!("retry backoff failed: {error}")))
+        .map_err(|error| LoopError::Provider(format!("retry backoff failed: {error}")))?;
+        self.lock_accounting().completed_backoff += delay;
+        Ok(())
     }
 
     async fn execute_attempt(
@@ -458,6 +503,7 @@ impl ReplayRequest {
             async {
                 // run_bounded checks the logical deadline before polling us.
                 pending.rejection = None;
+                self.lock_accounting().attempts += 1;
                 self.client.execute(request).await
             },
             setup,
@@ -680,7 +726,7 @@ impl ReplayRequest {
                             }
                             continue;
                         }
-                        if self.client.retries_all_rejections() && self.resilience.is_some() {
+                        if self.client.retries_upstream_failures() && self.resilience.is_some() {
                             return Err(self.rejection_error(response).await);
                         }
                     }
@@ -717,10 +763,24 @@ impl ReplayRequest {
         cause: RetryCause,
         reason: Reason,
         mut history: AttemptHistory,
+        upstream: Option<agentkit_loop::ProviderClassification>,
     ) -> Result<(BodyStream, TruncatedStreamDetector, AttemptHistory), LoopError> {
         let retry_number = self.reserve_retry().ok_or_else(|| {
             self.retry_stopped(reason, history.last);
-            LoopError::Provider("Anthropic stream failed and retry budget is exhausted".into())
+            match upstream {
+                Some(upstream) => {
+                    LoopError::ProviderFailure(Box::new(agentkit_loop::ProviderFailure {
+                        route: Default::default(),
+                        reason: Reason::RetryExhausted,
+                        last_attempt_reason: Some(Reason::ResponseFailed),
+                        upstream,
+                        accounting: self.retry_accounting(),
+                    }))
+                }
+                None => LoopError::Provider(
+                    "Anthropic stream failed and retry budget is exhausted".into(),
+                ),
+            }
         })?;
         self.wait_before_retry(retry_number, cause, history.last)
             .await?;
@@ -788,6 +848,7 @@ impl ModelSession for AnthropicSession {
                 deadline: deadline.clone(),
                 started: Instant::now(),
                 retries_used: Arc::new(AtomicUsize::new(0)),
+                accounting: Arc::default(),
             };
 
             let mut history = AttemptHistory::default();
@@ -806,10 +867,12 @@ impl ModelSession for AnthropicSession {
                     let replay = self.resilience.as_ref().and_then(|resilience| {
                         (resilience.max_retries > 0).then(|| {
                             let replay_request = replay_request.clone();
-                            Box::new(move |cause, reason, history| {
+                            Box::new(move |cause, reason, history, upstream| {
                                 let replay_request = replay_request.clone();
                                 Box::pin(async move {
-                                    replay_request.replay_stream(cause, reason, history).await
+                                    replay_request
+                                        .replay_stream(cause, reason, history, upstream)
+                                        .await
                                 }) as BoxFuture<'static, _>
                             }) as StreamReplay
                         })
@@ -826,6 +889,8 @@ impl ModelSession for AnthropicSession {
                             visible_output: false,
                             allow_supersession: self.allow_supersession,
                             has_retry_policy: self.resilience.is_some(),
+                            retry_all: self.resilience.is_some()
+                                && self.client.retries_upstream_failures(),
                             idle_timeout,
                             idle_timer: StreamIdleTimer::new(),
                             deadline: deadline.clone(),
@@ -1011,6 +1076,7 @@ async fn next_streaming_event(
         visible_output,
         allow_supersession,
         has_retry_policy,
+        retry_all,
         idle_timeout,
         idle_timer,
         deadline,
@@ -1043,30 +1109,59 @@ async fn next_streaming_event(
         let chunk = idle_timer
             .next_chunk(body, *idle_timeout, deadline.as_ref())
             .await;
-        let reason = match &chunk {
+        let mut reason = match &chunk {
             Err(error) => http_reason(error, Reason::Transport),
             _ => Reason::Transport,
         };
-        let cause = match &chunk {
+        let mut cause = match &chunk {
             Ok(None) => RetryCause::TruncatedStream,
             Err(error) => RetryCause::from_stream_error(error),
             _ => RetryCause::StreamInterrupted,
         };
+        let mut upstream = None;
         let failure = match chunk {
             Ok(Some(bytes)) => {
                 integrity.observe(&bytes);
                 let records = decoder.feed_bytes(&bytes).map_err(|e| {
                     LoopError::Provider(format!("invalid UTF-8 in Anthropic stream: {e}"))
-                })?;
+                });
+                // The record limit is local; a resend cannot satisfy it.
                 decoder.check_pending_record()?;
-                for sse in records {
-                    translator.handle_into(&sse, pending).inspect_err(|error| {
-                        if sse.name == "error" && error.provider_failure().is_none() {
+                let mut error_event = false;
+                let result = records.and_then(|records| {
+                    records.iter().try_for_each(|sse| {
+                        error_event = sse.name == "error";
+                        translator
+                            .handle_into(sse, pending)
+                            .map(|_| ())
+                            .inspect_err(|_| {
+                                upstream = error_event.then(|| classify_error_event(&sse.data));
+                            })
+                    })
+                });
+                match result {
+                    Ok(()) => None,
+                    // Never repeat a completed response or a context overflow.
+                    Err(error)
+                        if !*retry_all
+                            || translator.is_done()
+                            || error.is_context_length_exceeded() =>
+                    {
+                        if error_event && error.provider_failure().is_none() {
                             failures.attempt(Reason::ResponseFailed);
                         }
-                    })?;
+                        return Err(error);
+                    }
+                    Err(error) => {
+                        reason = if error_event {
+                            Reason::ResponseFailed
+                        } else {
+                            Reason::Protocol
+                        };
+                        cause = RetryCause::ProviderFailure;
+                        Some(error)
+                    }
                 }
-                None
             }
             Ok(None) if !*has_retry_policy && !decoder.has_incomplete_utf8() => {
                 *eof = true;
@@ -1080,7 +1175,7 @@ async fn next_streaming_event(
                 };
                 Some(LoopError::Provider(message))
             }
-            Err(error) if !error.is_retryable_transport() => {
+            Err(error) if !error.is_retryable_transport() && !*retry_all => {
                 failures.attempt(Reason::Protocol);
                 return Err(LoopError::Provider(format!(
                     "Anthropic stream body error: {error}"
@@ -1113,7 +1208,7 @@ async fn next_streaming_event(
         }
         // Release the failed connection before waiting for another one.
         *body = Box::pin(futures_util::stream::empty());
-        *replacement = Some(reopen(cause, reason, *history));
+        *replacement = Some(reopen(cause, reason, *history, upstream));
     }
 }
 
@@ -1361,8 +1456,8 @@ mod tests {
             let (tx, rx) = std::sync::mpsc::channel();
             let mut http = Http::from_arc(client.clone())
                 .with_retry_observer(move |event| tx.send(event).unwrap());
-            if opt_in {
-                http = http.with_retry_policy(agentkit_http::HttpRetryPolicy::AllRejections);
+            if !opt_in {
+                http = http.with_retry_policy(agentkit_http::HttpRetryPolicy::Transient);
             }
             let config = AnthropicConfig::new("key", "model", 1024).unwrap();
             let mut adapter = AnthropicAdapter::with_client(config, http);
@@ -1528,6 +1623,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stream_failures_retry_whatever_they_report_except_context_overflow() {
+        let body = |bytes: &'static [u8]| -> BodyStream {
+            Box::pin(stream::iter([Ok(Bytes::from_static(bytes))]))
+        };
+        let failures: [&'static [u8]; 5] = [
+            b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n",
+            b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\"}}\n\n",
+            b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"permission_error\"}}\n\n",
+            b"event: message_start\ndata: not-json\n\n",
+            b"\xff",
+        ];
+        for (last, overflow) in [
+            (b"event: message_stop\ndata: {}\n\n".as_slice(), false),
+            (
+                br#"event: error
+data: {"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: x"}}
+
+"#,
+                true,
+            ),
+        ] {
+            let mut replies: Vec<_> = failures.iter().map(|f| Ok(reply(200, body(f)))).collect();
+            replies.push(Ok(reply(200, body(last))));
+            let (mut adapter, events) = observed_adapter(replies, true, usize::MAX);
+            adapter = adapter.with_resilience(ResilienceConfig {
+                initial_backoff: Duration::ZERO,
+                max_backoff: Duration::ZERO,
+                ..ResilienceConfig::unbounded()
+            });
+            let mut session = adapter
+                .start_session(SessionConfig::new("session"))
+                .await
+                .unwrap();
+            let mut turn = session.begin_turn(test_request(), None).await.unwrap();
+            let result = loop {
+                match turn.next_event(None).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break Ok(()),
+                    Err(error) => break Err(error),
+                }
+            };
+            match result {
+                Ok(()) => assert!(!overflow),
+                Err(error) => assert!(overflow && error.is_context_length_exceeded(), "{error}"),
+            }
+            assert_eq!(events.try_iter().count(), failures.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn exhausted_stream_retries_keep_the_last_error_type_and_sends() {
+        let error = || -> BodyStream {
+            Box::pin(stream::iter([Ok(Bytes::from_static(
+                b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"SECRET\"}}\n\n",
+            ))]))
+        };
+        let (adapter, _events) = observed_adapter(
+            vec![Ok(reply(200, error())), Ok(reply(200, error()))],
+            true,
+            1,
+        );
+        let mut session = adapter
+            .start_session(SessionConfig::new("session"))
+            .await
+            .unwrap();
+        let mut turn = session.begin_turn(test_request(), None).await.unwrap();
+        let error = turn.next_event(None).await.unwrap_err();
+        let failure = error.provider_failure().unwrap();
+        assert_eq!(failure.reason, Reason::RetryExhausted);
+        assert_eq!(
+            failure.upstream.error_type,
+            agentkit_loop::UpstreamErrorKind::RateLimitError
+        );
+        assert_eq!(failure.accounting.attempts, 2);
+        assert!(!error.to_string().contains("SECRET"));
+    }
+
+    #[tokio::test]
     async fn terminal_observer_reports_exhaustion_only_for_enabled_retryable_failures() {
         use Reason::*;
         for (resend, reason, last) in [
@@ -1562,6 +1735,10 @@ mod tests {
                 false,
                 1,
             );
+            let mut adapter = adapter;
+            adapter.client = adapter
+                .client
+                .with_retry_policy(agentkit_http::HttpRetryPolicy::Transient);
             let (tx, rx) = std::sync::mpsc::channel();
             let mut session = adapter
                 .with_terminal_failure_observer(move |session, reason, last| {
@@ -1681,6 +1858,10 @@ mod tests {
         for cancel in [false, true] {
             let (adapter, events) =
                 observed_adapter(vec![Ok(reply(401, Box::pin(stream::empty())))], false, 1);
+            let mut adapter = adapter;
+            adapter.client = adapter
+                .client
+                .with_retry_policy(agentkit_http::HttpRetryPolicy::Transient);
             let mut session = adapter
                 .with_authentication_provider(YieldRefresh)
                 .start_session(SessionConfig::new("session"))
@@ -1842,7 +2023,7 @@ mod tests {
             unreachable!()
         };
         state.has_retry_policy = true;
-        state.replay = Some(Box::new(|_, _, _| {
+        state.replay = Some(Box::new(|_, _, _, _| {
             Box::pin(async {
                 tokio::task::yield_now().await;
                 Err(LoopError::Provider("replacement failed".into()))
@@ -1887,6 +2068,7 @@ mod tests {
                 .unwrap()
                 .with_authentication_provider(SlowAuth(calls.clone())),
             Http::from_arc(client.clone())
+                .with_retry_policy(agentkit_http::HttpRetryPolicy::Transient)
                 .with_retry_observer(move |event| tx.send(event).unwrap()),
         )
         .with_resilience(ResilienceConfig {
@@ -2054,7 +2236,11 @@ mod tests {
             let error = turn.next_event(None).await.unwrap_err();
             assert_eq!(error.is_context_length_exceeded(), expected);
             assert!(!format!("{error:?} {error}").contains("SECRET-PROMPT"));
-            assert_eq!(client.calls.load(Ordering::SeqCst), 2);
+            // Only a confirmed overflow stops before the retry limit.
+            assert_eq!(
+                client.calls.load(Ordering::SeqCst),
+                if expected { 2 } else { 3 }
+            );
         }
     }
 
@@ -2277,6 +2463,7 @@ mod tests {
             deadline: None,
             started: Instant::now(),
             retries_used: Arc::new(AtomicUsize::new(0)),
+            accounting: Arc::default(),
         };
 
         let response = request
@@ -2314,6 +2501,7 @@ mod tests {
             deadline: Some(deadline),
             started: Instant::now(),
             retries_used: Arc::new(AtomicUsize::new(0)),
+            accounting: Arc::default(),
         };
 
         let error = request
@@ -2452,6 +2640,7 @@ mod tests {
                 visible_output: false,
                 allow_supersession: false,
                 has_retry_policy: false,
+                retry_all: false,
                 idle_timeout: None,
                 idle_timer: StreamIdleTimer::new(),
                 deadline: None,
@@ -2495,7 +2684,7 @@ mod tests {
         ]));
         let replay_count = Arc::new(AtomicUsize::new(0));
         let count = replay_count.clone();
-        let replay: StreamReplay = Box::new(move |_, _, _| {
+        let replay: StreamReplay = Box::new(move |_, _, _, _| {
             count.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Err(LoopError::Provider("unexpected replay".into())) })
         });
@@ -2511,6 +2700,7 @@ mod tests {
                 visible_output: false,
                 allow_supersession: false,
                 has_retry_policy: true,
+                retry_all: false,
                 idle_timeout: None,
                 idle_timer: StreamIdleTimer::new(),
                 deadline: None,
@@ -2539,7 +2729,7 @@ mod tests {
         ))]));
         let replay_count = Arc::new(AtomicUsize::new(0));
         let count = replay_count.clone();
-        let replay: StreamReplay = Box::new(move |_, _, _| {
+        let replay: StreamReplay = Box::new(move |_, _, _, _| {
             count.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { unreachable!("non-transient errors must not replay") })
         });
@@ -2555,6 +2745,7 @@ mod tests {
                 visible_output: false,
                 allow_supersession: false,
                 has_retry_policy: true,
+                retry_all: false,
                 idle_timeout: None,
                 idle_timer: StreamIdleTimer::new(),
                 deadline: None,

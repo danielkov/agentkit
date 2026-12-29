@@ -62,7 +62,7 @@ impl Lease {
     fn fallback(&mut self) -> Result<(), AttemptFailure> {
         self.session
             .lock()
-            .map_err(|_| protocol_failure("WebSocket session lock poisoned"))?
+            .map_err(|_| local_failure("WebSocket session lock poisoned"))?
             .http_only = true;
         self.http_only = true;
         Ok(())
@@ -532,6 +532,7 @@ impl Connection {
                 | WsError::AlreadyClosed
                 | WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake),
             )) => Err(HttpError::Body("WebSocket disconnected".into())),
+            Some(Err(WsError::Capacity(_))) => Ok(Some(LiveChunk::Oversized)),
             _ => Err(HttpError::Other(
                 "invalid or failed Responses WebSocket message".into(),
             )),
@@ -548,12 +549,12 @@ pub(super) async fn send(
     // checkpoint is only an optimization, never an alternative source of history.
     let mut value = ZeroizingValue(
         serde_json::from_slice(&context.body)
-            .map_err(|_| protocol_failure("invalid encoded Responses request"))?,
+            .map_err(|_| local_failure("invalid encoded Responses request"))?,
     );
     let fields = value
         .0
         .as_object_mut()
-        .ok_or_else(|| protocol_failure("invalid Responses request object"))?;
+        .ok_or_else(|| local_failure("invalid Responses request object"))?;
     fields.remove("stream");
     fields.remove("background");
     fields.insert("type".into(), json!("response.create"));
@@ -600,7 +601,7 @@ pub(super) async fn send(
         Checkpoint::from_request(&value.0, context.config.limits.max_request_bytes);
     drop(value);
     let request_text = std::str::from_utf8(&request)
-        .map_err(|_| protocol_failure("could not serialize WebSocket request"))?;
+        .map_err(|_| local_failure("could not serialize WebSocket request"))?;
     // Once send is polled, delivery is ambiguous. The caller checks replay policy.
     context.websocket_sent = true;
     run_bounded_http(
@@ -690,7 +691,7 @@ fn serialize_request(
         context
             .turn_state
             .lock()
-            .map_err(|_| protocol_failure("turn-state lock poisoned"))?
+            .map_err(|_| local_failure("turn-state lock poisoned"))?
             .as_ref()
             .and_then(|state| state.to_str().ok())
             .map(str::to_owned)
@@ -716,10 +717,10 @@ fn serialize_request(
     };
     match serde_json::to_writer(&mut writer, &envelope) {
         Ok(()) => Ok(writer.buf),
-        Err(_) if writer.exceeded => Err(protocol_failure(
+        Err(_) if writer.exceeded => Err(local_failure(
             "Responses WebSocket request exceeds byte limit",
         )),
-        Err(_) => Err(protocol_failure("could not serialize WebSocket request")),
+        Err(_) => Err(local_failure("could not serialize WebSocket request")),
     }
 }
 
@@ -756,7 +757,7 @@ fn websocket_upgrade_client(
     {
         let guard = slot
             .lock()
-            .map_err(|_| protocol_failure("WebSocket client lock poisoned"))?;
+            .map_err(|_| local_failure("WebSocket client lock poisoned"))?;
         if let Some(cached) = guard.as_ref()
             && cached.proxy_env == proxy_env
         {
@@ -777,10 +778,10 @@ fn websocket_upgrade_client(
     };
     let client = builder
         .build()
-        .map_err(|_| protocol_failure("could not build WebSocket upgrade client"))?;
+        .map_err(|_| local_failure("could not build WebSocket upgrade client"))?;
     let mut guard = slot
         .lock()
-        .map_err(|_| protocol_failure("WebSocket client lock poisoned"))?;
+        .map_err(|_| local_failure("WebSocket client lock poisoned"))?;
     *guard = Some(CachedUpgradeClient {
         proxy_env,
         client: client.clone(),
@@ -806,7 +807,7 @@ async fn connect(
     headers.insert("sec-websocket-version", HeaderValue::from_static("13"));
     headers.insert(
         "sec-websocket-key",
-        HeaderValue::from_str(&key).map_err(|_| protocol_failure("invalid WebSocket nonce"))?,
+        HeaderValue::from_str(&key).map_err(|_| local_failure("invalid WebSocket nonce"))?,
     );
     let client =
         websocket_upgrade_client(&context.websocket_client, context.config.websocket_no_proxy)?;
@@ -855,7 +856,7 @@ async fn connect(
         *context
             .turn_state
             .lock()
-            .map_err(|_| protocol_failure("turn-state lock poisoned"))? = Some(captured);
+            .map_err(|_| local_failure("turn-state lock poisoned"))? = Some(captured);
     }
     let socket = response
         .upgrade()

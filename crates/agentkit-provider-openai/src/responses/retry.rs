@@ -8,7 +8,7 @@ pub(super) fn rejection_headers(
     headers: &HeaderMap,
 ) -> Option<HeaderMap> {
     if context.config.profile != OpenAIResponsesProfile::ChatGptPrivate
-        || !context.client.retries_all_rejections()
+        || !context.client.retries_upstream_failures()
     {
         return retry_headers(headers);
     }

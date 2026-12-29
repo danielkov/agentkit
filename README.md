@@ -138,10 +138,11 @@ Provider resilience is also opt-in. Configs store
 `.with_resilience(...)` to enable retries and timeouts. Leaving it as `None`
 preserves the existing single-attempt behavior.
 
-By default, resilient adapters retry only failures they classify as transient.
-For unattended inference, pass an HTTP handle with a broader policy to the
-adapter’s `with_client` constructor. For example, replace the OpenRouter
-adapter setup in the quick start with:
+Resilient adapters retry every upstream failure, including quota and permission
+errors, until cancellation or a configured limit. To retry only failures the
+adapter classifies as transient, pass an HTTP handle with a narrower policy to its
+`with_client` constructor. For example, replace the OpenRouter adapter setup in the
+quick start with:
 
 ```rust
 use agentkit_http::{Http, HttpRetryPolicy, ResilienceConfig};
@@ -149,13 +150,12 @@ use agentkit_provider_openrouter::{OpenRouterAdapter, OpenRouterConfig};
 
 let config = OpenRouterConfig::from_env()?;
 let http = Http::new(reqwest::Client::new())
-    .with_retry_policy(HttpRetryPolicy::AllRejections);
+    .with_retry_policy(HttpRetryPolicy::Transient);
 let adapter = OpenRouterAdapter::with_client(config, http)
     .with_resilience(ResilienceConfig::unbounded());
 ```
 
-This retries rejected inference requests, including quota and permission errors,
-until cancellation or a configured limit. Each attempt may incur charges.
+Each attempt may incur charges.
 Use a finite retry budget or set `max_retries` to bound the retries. The policy
 does not retry raw HTTP calls, override stream replay safeguards, or turn
 credential acquisition failures into HTTP retries.

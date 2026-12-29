@@ -41,7 +41,7 @@ impl Default for ResilienceConfig {
 }
 
 impl ResilienceConfig {
-    /// Retry transient failures until cancellation. Only stream inactivity limits
+    /// Retry upstream failures until cancellation. Only stream inactivity limits
     /// established streams by default. Set max_retries to limit send count.
     pub fn unbounded() -> Self {
         Self {
@@ -71,7 +71,9 @@ impl ResilienceConfig {
     /// Computes capped exponential full-jitter backoff, honoring server hints.
     /// `retry_number` starts at zero for the first retry.
     pub fn retry_delay(&self, retry_number: usize, headers: Option<&HeaderMap>) -> Duration {
-        if let Some(hint) = headers.and_then(retry_hint) {
+        // A zero or past hint carries no wait. Back off instead, so a failure that
+        // never clears cannot be resent in a tight loop.
+        if let Some(hint) = headers.and_then(retry_hint).filter(|hint| !hint.is_zero()) {
             // Server-directed waits are not exponential backoff. The logical
             // request deadline remains authoritative and bounds this delay.
             return hint.min(self.retry_budget);

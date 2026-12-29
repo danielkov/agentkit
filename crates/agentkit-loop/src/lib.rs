@@ -2665,7 +2665,7 @@ where
                     record_inference_error(&chat_span, &error);
                     drop(chat_span);
                     let retry = if let Some(policy) =
-                        backoff.as_mut().filter(|_| retry::transient(&error))
+                        backoff.as_mut().filter(|_| retry::retryable(&error))
                     {
                         let retry_after = self
                             .session
@@ -2797,7 +2797,7 @@ where
                         }
                         let retry = if let Some(policy) = backoff
                             .as_mut()
-                            .filter(|_| premature_end || retry::transient(&error))
+                            .filter(|_| premature_end || retry::retryable(&error))
                         {
                             policy
                                 .wait(retry_after, recovery, cancellation.clone())

@@ -156,8 +156,13 @@ fn replay_request(
         deadline,
         started: Instant::now(),
         retries_used: Arc::new(AtomicUsize::new(0)),
+        accounting: Arc::default(),
         unknown_throttles: Arc::default(),
     }
+}
+
+fn transient_only(client: Http) -> Http {
+    client.with_retry_policy(agentkit_http::HttpRetryPolicy::Transient)
 }
 
 #[test]
@@ -253,7 +258,7 @@ fn observes_replay_rejection_retry_and_terminal_status_in_order() {
         let observations = observe(&mut request.client);
         assert!(
             request
-                .replay_stream(RetryCause::TruncatedStream)
+                .replay_stream(RetryCause::TruncatedStream, None)
                 .await
                 .is_err()
         );
@@ -316,6 +321,7 @@ fn logical_retry_budget_bounds_authentication_attempt_body_backoff_and_stream() 
             resilience: Some(attempt_config),
             started: Instant::now(),
             retries_used: Arc::new(AtomicUsize::new(0)),
+            accounting: Arc::default(),
             unknown_throttles: Arc::default(),
         };
         assert_budget(attempt_request.open_response().await.unwrap_err());
@@ -388,7 +394,7 @@ fn stream_does_not_retry_non_transient_body_errors() {
     block_on(async {
         let replay_calls = Arc::new(AtomicUsize::new(0));
         let replay_counter = replay_calls.clone();
-        let replay: StreamReplay = Box::new(move |_| {
+        let replay: StreamReplay = Box::new(move |_, _| {
             replay_counter.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { unreachable!("non-transient errors must not replay") })
         });
@@ -414,7 +420,7 @@ fn stream_retries_only_before_output_without_supersession() {
     block_on(async {
         let replay_calls = Arc::new(AtomicUsize::new(0));
         let replay_counter = replay_calls.clone();
-        let replay: StreamReplay = Box::new(move |_| {
+        let replay: StreamReplay = Box::new(move |_, _| {
             replay_counter.fetch_add(1, Ordering::SeqCst);
             let body: BodyStream =
                 Box::pin(stream::iter([Ok::<_, HttpError>(Bytes::from_static(
@@ -553,27 +559,46 @@ fn supersedes_partial_attempts_across_truncation_open_body_and_idle_failures() {
 }
 
 #[test]
-fn unbounded_replay_stops_on_permanent_errors() {
+fn stream_failures_retry_whatever_they_report() {
+    use futures_util::StreamExt;
+    const SUCCESS: &str = "data: {\"id\":\"fresh\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+    let body = |bytes: &'static [u8]| -> BodyStream {
+        Box::pin(stream::iter([Ok(Bytes::from_static(bytes))]))
+    };
     block_on(async {
-        let invalid = stream::iter([Ok(Bytes::from_static(b"\xff"))]);
-        for (fault, expected) in [
-            (Err(HttpError::Other("permanent".into())), "permanent"),
-            (Ok(Box::pin(invalid) as BodyStream), "invalid UTF-8"),
-        ] {
-            let mut turn = fault_turn(vec![Ok(Box::pin(stream::iter([Ok(PARTIAL)]))), fault]).await;
-            assert!(matches!(
-                turn.next_event(None).await,
-                Ok(Some(ModelTurnEvent::Delta(_)))
-            ));
-            let failure = loop {
-                match turn.next_event(None).await {
-                    Ok(Some(_)) => continue,
-                    Ok(None) => panic!("permanent error was swallowed"),
-                    Err(error) => break error,
-                }
-            };
-            assert!(failure.to_string().contains(expected), "{failure}");
+        // One turn sees every failure, so no hidden cap can stop it.
+        let mut turn = fault_turn(vec![
+            Ok(body(b"\xff")),
+            Ok(body(b"data: not-json\n\n")),
+            Ok(body(
+                b"event: error\ndata: {\"error\":{\"message\":\"x\"},\"status_code\":400}\n\n",
+            )),
+            Ok(body(
+                b"data: {\"error\":{\"code\":\"insufficient_quota\"},\"status_code\":402}\n\n",
+            )),
+            Ok(body(SUCCESS.as_bytes())),
+        ])
+        .await;
+        let mut finished = false;
+        while let Some(event) = turn.next_event(None).await.unwrap() {
+            finished |= matches!(event, ModelTurnEvent::Finished(_));
         }
+        assert!(finished);
+
+        // A client that refuses to send is not an upstream failure.
+        let mut turn = fault_turn(vec![
+            Ok(Box::pin(stream::iter([Ok(PARTIAL)]).chain(stream::empty()))),
+            Err(HttpError::Other("refused".into())),
+        ])
+        .await;
+        let failure = loop {
+            match turn.next_event(None).await {
+                Ok(Some(_)) => continue,
+                Ok(None) => panic!("local error was swallowed"),
+                Err(error) => break error,
+            }
+        };
+        assert!(failure.to_string().contains("refused"), "{failure}");
     });
 }
 
@@ -624,7 +649,7 @@ impl HttpClient for RateLimitClient {
 }
 
 #[test]
-fn unbounded_429_retries_only_transient_rejections() {
+fn transient_policy_retries_only_transient_429s() {
     use agentkit_loop::UpstreamErrorKind::*;
     block_on(async {
         for (rejection, expected) in [
@@ -658,7 +683,7 @@ fn unbounded_429_retries_only_transient_rejections() {
                 rejection,
                 calls: AtomicUsize::new(0),
             });
-            let request = replay_request(
+            let mut request = replay_request(
                 client.clone(),
                 None,
                 Some(ResilienceConfig {
@@ -667,6 +692,7 @@ fn unbounded_429_retries_only_transient_rejections() {
                     ..ResilienceConfig::unbounded()
                 }),
             );
+            request.client = transient_only(request.client);
             let result = request.open_response().await;
             if let Some(kind) = expected {
                 let error = result.unwrap_err();
@@ -752,14 +778,14 @@ fn previous_server_errors_do_not_exhaust_unknown_throttle_retries() {
 }
 
 #[test]
-fn unknown_gateway_rejection_does_not_replay_forever() {
+fn transient_policy_caps_unknown_gateway_rejections() {
     block_on(async {
         let client = Arc::new(RateLimitClient {
             rejections: usize::MAX,
             rejection: r#"{"error":{"code":429,"metadata":{"raw":"private"}}}"#,
             calls: AtomicUsize::new(0),
         });
-        let request = replay_request(
+        let mut request = replay_request(
             client.clone(),
             None,
             Some(ResilienceConfig {
@@ -768,6 +794,7 @@ fn unknown_gateway_rejection_does_not_replay_forever() {
                 ..ResilienceConfig::unbounded()
             }),
         );
+        request.client = transient_only(request.client);
         let error = request.open_response().await.unwrap_err();
         assert!(matches!(error, LoopError::Provider(_)));
         assert!(!error.to_string().contains("private"));
@@ -880,6 +907,7 @@ fn authentication_and_refresh_timeouts_share_retry_budget() {
                 ..ResilienceConfig::unbounded()
             }),
         );
+        request.client = transient_only(request.client);
         let observations = observe(&mut request.client);
         assert_eq!(
             request.open_response().await.unwrap().status(),
@@ -981,7 +1009,7 @@ fn comments_keep_stream_alive() {
 fn dropping_a_poll_resumes_the_same_replacement() {
     use futures_util::FutureExt;
     block_on(async {
-        let replay: StreamReplay = Box::new(move |_| {
+        let replay: StreamReplay = Box::new(move |_, _| {
             Box::pin(async move {
                 let mut first_poll = true;
                 std::future::poll_fn(|cx| {
@@ -1115,6 +1143,117 @@ impl CompletionsProvider for NamedProvider {
     }
 }
 
+fn stream_client(bodies: Vec<Vec<u8>>) -> (Http, Arc<FaultClient>) {
+    let attempts = bodies
+        .into_iter()
+        .map(|body| {
+            Ok(Box::pin(stream::iter([Ok::<_, HttpError>(Bytes::from(body))])) as BodyStream)
+        })
+        .collect();
+    let client = Arc::new(FaultClient(std::sync::Mutex::new(attempts)));
+    (Http::from_arc(client.clone()), client)
+}
+
+#[test]
+fn unsent_output_of_a_failed_attempt_is_discarded() {
+    block_on(async {
+        let (http, _) = stream_client(vec![
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"discard\"}}]}\n\ndata: {\"error\":{\"message\":\"x\"}}\n\n".to_vec(),
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"keep\"}}]}\n\ndata: [DONE]\n\n".to_vec(),
+        ]);
+        let mut turn = CompletionsAdapter::with_client(STREAMING, http)
+            .with_resilience(ResilienceConfig {
+                initial_backoff: Duration::ZERO,
+                ..ResilienceConfig::unbounded()
+            })
+            .start_session(SessionConfig::new("session"))
+            .await
+            .unwrap()
+            .begin_turn(turn_request(), None)
+            .await
+            .unwrap();
+        let mut events = Vec::new();
+        while let Some(event) = turn.next_event(None).await.unwrap() {
+            events.push(event);
+        }
+        let events = format!("{events:?}");
+        assert!(events.contains("keep") && !events.contains("discard"));
+    });
+}
+
+#[test]
+fn completed_overflowing_and_locally_limited_streams_are_never_repeated() {
+    block_on(async {
+        let refusal = |count: usize| {
+            let text = "x".repeat(8 * 1024 * 1024);
+            format!(
+                "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"refusal\":\"{text}\"}}}}]}}\n\n"
+            )
+            .repeat(count)
+            .into_bytes()
+        };
+        for (body, overflow) in [
+            (b"data: [DONE]\n\n\xff".to_vec(), false),
+            (
+                b"event: error\ndata: {\"code\":\"context_length_exceeded\",\"message\":\"x\"}\n\n"
+                    .to_vec(),
+                true,
+            ),
+            (refusal(3), false),
+        ] {
+            // A second request would find no scripted reply.
+            let (http, client) = stream_client(vec![body]);
+            let mut turn = CompletionsAdapter::with_client(NamedProvider("OpenAI"), http)
+                .with_resilience(ResilienceConfig::unbounded())
+                .start_session(SessionConfig::new("session"))
+                .await
+                .unwrap()
+                .begin_turn(turn_request(), None)
+                .await
+                .unwrap();
+            let result = loop {
+                match turn.next_event(None).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break Ok(()),
+                    Err(error) => break Err(error),
+                }
+            };
+            assert_eq!(
+                result.is_err_and(|error| error.is_context_length_exceeded()),
+                overflow
+            );
+            assert!(client.0.lock().unwrap().is_empty());
+        }
+    });
+}
+
+#[test]
+fn exhausted_stream_retries_keep_the_last_upstream_classification() {
+    block_on(async {
+        let body = b"data: {\"error\":{\"code\":\"insufficient_quota\",\"message\":\"SECRET\"},\"status_code\":402}\n\n";
+        let (http, _) = stream_client(vec![body.to_vec(); 2]);
+        let mut turn = CompletionsAdapter::with_client(STREAMING, http)
+            .with_resilience(ResilienceConfig {
+                max_retries: 1,
+                initial_backoff: Duration::ZERO,
+                ..ResilienceConfig::unbounded()
+            })
+            .start_session(SessionConfig::new("session"))
+            .await
+            .unwrap()
+            .begin_turn(turn_request(), None)
+            .await
+            .unwrap();
+        let error = turn.next_event(None).await.unwrap_err();
+        let failure = error.provider_failure().unwrap();
+        assert_eq!(failure.reason, ProviderFailureReason::RetryExhausted);
+        assert_eq!(failure.upstream.code, UpstreamErrorKind::InsufficientQuota);
+        assert_eq!(failure.upstream.http_status, Some(402));
+        assert_eq!(failure.accounting.attempts, 2);
+        assert!(!error.to_string().contains("SECRET"));
+    });
+}
+
 #[test]
 fn default_policy_observes_provider_classified_overflow_once() {
     block_on(async {
@@ -1170,10 +1309,8 @@ fn failed_refresh_preserves_terminal_401_with_or_without_backoff() {
                     ..ResilienceConfig::unbounded()
                 }),
             );
-            if budgeted {
-                request.client = request
-                    .client
-                    .with_retry_policy(agentkit_http::HttpRetryPolicy::AllRejections);
+            if !budgeted {
+                request.client = transient_only(request.client);
             }
             let observations = observe(&mut request.client);
             let error = request.open_response().await.unwrap_err();
@@ -1349,7 +1486,7 @@ fn proactive_authentication_cannot_change_account_on_retry_or_reopen() {
                 request.open_response().await.unwrap();
                 request
                     .clone()
-                    .replay_stream(RetryCause::StreamInterrupted)
+                    .replay_stream(RetryCause::StreamInterrupted, None)
                     .await
                     .err()
                     .unwrap()
