@@ -687,7 +687,7 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
                         && let Some(retry) = self.reserve_retry()
                     {
                         let delay = self.retry_delay(retry, None);
-                        self.tracker.scheduled(
+                        self.tracker.publish(
                             ProviderFailureReason::AttemptTimeout,
                             ProviderClassification::default(),
                             delay,
@@ -695,6 +695,13 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
                         self.wait_for_retry_delay(delay).await?;
                         continue;
                     }
+                    self.tracker.stop(match error {
+                        HttpError::Timeout {
+                            operation: "logical request retry budget",
+                            ..
+                        } => ProviderFailureReason::RetryBudget,
+                        _ => ProviderFailureReason::Authentication,
+                    });
                     return Err(LoopError::Provider(format!("{operation} failed: {error}")));
                 }
             }
@@ -703,11 +710,16 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
 
     fn reserve_retry(&self) -> Option<usize> {
         let maximum = self.resilience.as_ref()?.max_retries;
-        self.retries_used
+        let reserved = self
+            .retries_used
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
                 (used < maximum).then(|| used + 1)
             })
-            .ok()
+            .ok();
+        if reserved.is_none() {
+            self.tracker.stop(ProviderFailureReason::RetryExhausted);
+        }
+        reserved
     }
 
     fn retry_delay(
@@ -726,11 +738,9 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
         retry_number: usize,
         headers: Option<&agentkit_http::HeaderMap>,
         cause: RetryCause,
-        upstream: ProviderClassification,
     ) -> Result<(), LoopError> {
         let delay = self.retry_delay(retry_number, headers);
-        self.tracker
-            .scheduled(retry::failure_reason(&cause), upstream, delay);
+        self.tracker.scheduled(delay);
         self.client
             .observe_retry(self.started, retry_number, delay, cause);
         self.wait_for_retry_delay(delay).await
@@ -747,7 +757,10 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
             "retry backoff",
         )
         .await
-        .map_err(|error| LoopError::Provider(format!("retry backoff failed: {error}")))?;
+        .map_err(|error| {
+            self.tracker.failed_http(&error);
+            LoopError::Provider(format!("retry backoff failed: {error}"))
+        })?;
         self.tracker.completed_wait(delay);
         Ok(())
     }
@@ -876,6 +889,8 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
                 ..Default::default()
             },
         };
+        self.tracker
+            .failed(ProviderFailureReason::HttpStatus, upstream);
         rejection.error_type = upstream.error_type.diagnostic_label();
         rejection.classification = upstream.code.diagnostic_label();
         let Some(retry) = self.reserve_retry() else {
@@ -892,7 +907,6 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
             retry,
             Some(&headers),
             RetryCause::HttpRejection(rejection.clone()),
-            upstream,
         )
         .await?;
         Ok(rejection)
@@ -937,14 +951,6 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
             if all_rejections.is_none()
                 && let Some(rejection) = refresh_rejection
             {
-                self.tracker.scheduled(
-                    ProviderFailureReason::Authentication,
-                    ProviderClassification {
-                        http_status: Some(rejection.status.as_u16()),
-                        ..Default::default()
-                    },
-                    Duration::ZERO,
-                );
                 self.client.observe_retry(
                     self.started,
                     self.retries_used.load(Ordering::SeqCst),
@@ -973,6 +979,12 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
                     if status.is_success() {
                         return Ok(response);
                     }
+                    let upstream = ProviderClassification {
+                        http_status: Some(status.as_u16()),
+                        ..Default::default()
+                    };
+                    self.tracker
+                        .failed(ProviderFailureReason::HttpStatus, upstream);
                     let refresh = authentication.filter(|_| {
                         status == StatusCode::UNAUTHORIZED
                             && ((proactive && all_rejections.is_some())
@@ -983,6 +995,11 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
                     } else if refresh.is_some() {
                         let rejection = HttpRejection::from_response(&response);
                         drop(response);
+                        self.tracker.publish(
+                            ProviderFailureReason::Authentication,
+                            upstream,
+                            Duration::ZERO,
+                        );
                         rejection
                     } else if is_retryable_status(response.status())
                         && let Some(retry_number) = self.reserve_retry()
@@ -1007,14 +1024,7 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
                         } else {
                             drop(response);
                         }
-                        self.tracker.scheduled(
-                            ProviderFailureReason::HttpStatus,
-                            ProviderClassification {
-                                http_status: Some(status.as_u16()),
-                                ..Default::default()
-                            },
-                            delay,
-                        );
+                        self.tracker.scheduled(delay);
                         self.client.observe_retry(
                             self.started,
                             retry_number,
@@ -1038,14 +1048,10 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
                     }
                 }
                 Err(error) if error.is_retryable_transport() => {
+                    self.tracker.failed_http(&error);
                     if let Some(retry_number) = self.reserve_retry() {
-                        self.wait_before_retry(
-                            retry_number,
-                            None,
-                            RetryCause::Transport,
-                            ProviderClassification::default(),
-                        )
-                        .await?;
+                        self.wait_before_retry(retry_number, None, RetryCause::Transport)
+                            .await?;
                         continue;
                     }
                     if self.resilience.is_none() {
@@ -1056,6 +1062,7 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
                     )));
                 }
                 Err(error) => {
+                    self.tracker.failed_http(&error);
                     return Err(LoopError::Provider(format!(
                         "{provider_name} request failed: {error}"
                     )));
@@ -1079,8 +1086,7 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
             })),
             None => LoopError::Provider("completions stream retry budget is exhausted".into()),
         })?;
-        self.wait_before_retry(retry_number, None, cause, upstream.unwrap_or_default())
-            .await?;
+        self.wait_before_retry(retry_number, None, cause).await?;
         let response = self.open_response().await?;
         if !response.status().is_success() {
             self.client
@@ -1154,11 +1160,7 @@ impl<P: CompletionsProvider + 'static> ModelSession for CompletionsSession<P> {
             .resilience
             .as_ref()
             .and_then(ResilienceConfig::logical_deadline);
-        let tracker = Arc::new(RetryTracker::new(
-            self.retry_observer.clone(),
-            started,
-            deadline.clone(),
-        ));
+        let tracker = Arc::new(RetryTracker::new(self.retry_observer.clone(), started));
 
         let request_future = async {
             let body = request::build_request_bytes_cached(
@@ -1246,13 +1248,13 @@ impl<P: CompletionsProvider + 'static> ModelSession for CompletionsSession<P> {
                 let body = match body_result {
                     Ok(body) => body,
                     Err(error) if is_retryable_body_read(status, &error) => {
+                        tracker.failed_http(&error);
                         if let Some(retry_number) = replay_request.reserve_retry() {
                             replay_request
                                 .wait_before_retry(
                                     retry_number,
                                     None,
                                     RetryCause::from_stream_error(&error),
-                                    ProviderClassification::default(),
                                 )
                                 .await?;
                             continue;
@@ -1265,6 +1267,7 @@ impl<P: CompletionsProvider + 'static> ModelSession for CompletionsSession<P> {
                         )));
                     }
                     Err(error) => {
+                        tracker.failed_http(&error);
                         if let Some(rejection) = rejection {
                             self.client.observe_rejection(started, rejection);
                         }
@@ -1287,6 +1290,12 @@ impl<P: CompletionsProvider + 'static> ModelSession for CompletionsSession<P> {
                     }
                     self.client.observe_rejection(started, rejection);
                 }
+                if status.is_success() && inspected.is_err() {
+                    tracker.failed(
+                        ProviderFailureReason::ResponseFailed,
+                        ProviderClassification::default(),
+                    );
+                }
                 inspected?;
                 if !status.is_success() {
                     return Err(LoopError::Provider(format!(
@@ -1294,7 +1303,13 @@ impl<P: CompletionsProvider + 'static> ModelSession for CompletionsSession<P> {
                     )));
                 }
                 let (events, _raw) = response::build_turn_from_response(provider.as_ref(), &body)
-                    .map_err(|e| LoopError::Provider(e.to_string()))?;
+                    .map_err(|e| {
+                    tracker.failed(
+                        ProviderFailureReason::Protocol,
+                        ProviderClassification::default(),
+                    );
+                    LoopError::Provider(e.to_string())
+                })?;
                 return Ok(CompletionsTurn::buffered(events));
             }
         };
@@ -1331,7 +1346,11 @@ impl CompletionsTurn {
                     state.visible_output = true;
                     return Ok(Some(event));
                 }
-                cancellable(next_streaming_event(state, cancellation), cancellation).await
+                cancellable(
+                    next_streaming_event(state, self.tracker.as_deref(), cancellation),
+                    cancellation,
+                )
+                .await
             }
         }
     }
@@ -1352,8 +1371,10 @@ impl ModelTurn for CompletionsTurn {
         if let Some(tracker) = &self.tracker {
             match &result {
                 Ok(Some(ModelTurnEvent::Finished(_))) => tracker.succeeded(),
+                // The caller treats a missing terminal event as a premature end.
+                Ok(None) => tracker.stopped(&transport_failure()),
                 Err(error) => tracker.stopped(error),
-                Ok(_) => {}
+                Ok(Some(_)) => {}
             }
         }
         result
@@ -1410,6 +1431,7 @@ async fn cancellable<T>(
 
 async fn next_streaming_event(
     state: &mut StreamingState,
+    tracker: Option<&RetryTracker>,
     cancellation: Option<&TurnCancellation>,
 ) -> Result<Option<ModelTurnEvent>, LoopError> {
     let StreamingState {
@@ -1429,6 +1451,11 @@ async fn next_streaming_event(
         replacement,
         postprocess,
     } = state;
+    let failed = |reason, upstream: Option<ProviderClassification>| {
+        if let Some(tracker) = tracker {
+            tracker.failed(reason, upstream.unwrap_or_default());
+        }
+    };
     loop {
         if cancellation.is_some_and(TurnCancellation::is_cancelled) {
             return Err(LoopError::Cancelled);
@@ -1479,6 +1506,14 @@ async fn next_streaming_event(
                             })
                     })
                 });
+                if result.is_err() {
+                    let reason = if upstream.is_some() {
+                        ProviderFailureReason::ResponseFailed
+                    } else {
+                        ProviderFailureReason::Protocol
+                    };
+                    failed(reason, upstream);
+                }
                 match result {
                     Ok(()) => None,
                     // Never repeat a completed response or a context overflow.
@@ -1507,6 +1542,7 @@ async fn next_streaming_event(
             }
             Ok(None) => {
                 *eof = true;
+                failed(ProviderFailureReason::Transport, None);
                 let message = match integrity.finish() {
                     Ok(()) => "completions stream ended before its terminal event".to_owned(),
                     Err(error) => format!("completions stream body error: {error}"),
@@ -1514,15 +1550,23 @@ async fn next_streaming_event(
                 Some((LoopError::Provider(message), RetryCause::TruncatedStream))
             }
             Err(error) if !error.is_retryable_transport() && retry_all.is_none() => {
+                if let Some(tracker) = tracker {
+                    tracker.failed_http(&error);
+                }
                 return Err(LoopError::Provider(format!(
                     "completions stream body error: {error}"
                 )));
             }
             Err(_) if *recovery == StreamRecovery::Legacy => return Err(transport_failure()),
-            Err(error) => Some((
-                LoopError::Provider(format!("completions stream body error: {error}")),
-                RetryCause::from_stream_error(&error),
-            )),
+            Err(error) => {
+                if let Some(tracker) = tracker {
+                    tracker.failed_http(&error);
+                }
+                Some((
+                    LoopError::Provider(format!("completions stream body error: {error}")),
+                    RetryCause::from_stream_error(&error),
+                ))
+            }
         };
 
         let Some((failure, cause)) = failure else {
@@ -1532,6 +1576,9 @@ async fn next_streaming_event(
             return Err(failure);
         };
         if *visible_output && *recovery != StreamRecovery::Supersede {
+            if let Some(tracker) = tracker {
+                tracker.stop(ProviderFailureReason::ReplayUnsafe);
+            }
             return Err(failure);
         }
 

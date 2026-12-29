@@ -2,40 +2,38 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use agentkit_http::{LogicalDeadline, RetryCause};
+use agentkit_http::HttpError;
 use agentkit_loop::{
     LoopError, ProviderClassification, ProviderFailure, ProviderFailureReason, ProviderRetryEvent,
     ProviderRoute, RetryAccounting, RetryObserver, RetryProgress,
 };
 
-/// Backoff can be zero, so limit how often progress is published.
+/// Backoff can be close to zero, so limit how often short waits are published.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
 pub(crate) struct RetryTracker {
     observer: Option<Arc<dyn RetryObserver>>,
     started: Instant,
-    deadline: Option<LogicalDeadline>,
     state: Mutex<State>,
 }
 
 #[derive(Default)]
 struct State {
     accounting: RetryAccounting,
+    /// The latest failed request attempt. Credential failures are not attempts.
     last_failure: Option<(ProviderFailureReason, ProviderClassification)>,
+    /// Why the adapter itself gave up, if it did.
+    stop: Option<ProviderFailureReason>,
+    published: bool,
     last_published: Option<Instant>,
     finalized: bool,
 }
 
 impl RetryTracker {
-    pub(crate) fn new(
-        observer: Option<Arc<dyn RetryObserver>>,
-        started: Instant,
-        deadline: Option<LogicalDeadline>,
-    ) -> Self {
+    pub(crate) fn new(observer: Option<Arc<dyn RetryObserver>>, started: Instant) -> Self {
         Self {
             observer,
             started,
-            deadline,
             state: Mutex::default(),
         }
     }
@@ -63,8 +61,47 @@ impl RetryTracker {
             state.accounting.completed_backoff.saturating_add(delay);
     }
 
-    /// Call before waiting, so that a long backoff is visible while it runs.
-    pub(crate) fn scheduled(
+    /// Record a failed attempt, whether or not it will be retried.
+    pub(crate) fn failed(&self, reason: ProviderFailureReason, upstream: ProviderClassification) {
+        self.state().last_failure = Some((reason, upstream));
+    }
+
+    pub(crate) fn failed_http(&self, error: &HttpError) {
+        let reason = match error {
+            // The budget ended the request; it says nothing about the attempt.
+            HttpError::Timeout {
+                operation: "logical request retry budget",
+                ..
+            } => return self.stop(ProviderFailureReason::RetryBudget),
+            HttpError::Timeout {
+                operation: "response stream idle",
+                ..
+            } => ProviderFailureReason::IdleTimeout,
+            HttpError::Timeout { .. } => ProviderFailureReason::AttemptTimeout,
+            HttpError::Request(_) | HttpError::Body(_) | HttpError::TruncatedBody { .. } => {
+                ProviderFailureReason::Transport
+            }
+            _ => ProviderFailureReason::Protocol,
+        };
+        self.failed(reason, ProviderClassification::default());
+    }
+
+    /// Record why the adapter gives up, for errors that carry no typed reason.
+    /// The first reason wins: later ones only follow from it.
+    pub(crate) fn stop(&self, reason: ProviderFailureReason) {
+        self.state().stop.get_or_insert(reason);
+    }
+
+    /// Publish the wait that follows the last failed attempt, before it starts.
+    pub(crate) fn scheduled(&self, next_delay: Duration) {
+        let (reason, upstream) = self.state().last_failure.unwrap_or((
+            ProviderFailureReason::Transport,
+            ProviderClassification::default(),
+        ));
+        self.publish(reason, upstream, next_delay);
+    }
+
+    pub(crate) fn publish(
         &self,
         reason: ProviderFailureReason,
         upstream: ProviderClassification,
@@ -72,11 +109,14 @@ impl RetryTracker {
     ) {
         {
             let mut state = self.state();
-            state.last_failure = Some((reason, upstream));
+            state.published = true;
             let now = Instant::now();
-            if state
-                .last_published
-                .is_some_and(|last| now.duration_since(last) < PROGRESS_INTERVAL)
+            // A long wait is always published: it must not look like the
+            // short one before it, and it limits the rate by itself.
+            if next_delay < PROGRESS_INTERVAL
+                && state
+                    .last_published
+                    .is_some_and(|last| now.duration_since(last) < PROGRESS_INTERVAL)
             {
                 return;
             }
@@ -93,8 +133,12 @@ impl RetryTracker {
 
     /// Never carries the error text, which can hold raw provider output.
     pub(crate) fn stopped(&self, error: &LoopError) {
-        let Some(last) = self.finalize() else {
-            return;
+        let (last, stop) = {
+            let mut state = self.state();
+            if std::mem::replace(&mut state.finalized, true) {
+                return;
+            }
+            (state.last_failure, state.stop)
         };
         let accounting = self.accounting();
         let failure = if let Some(failure) = error.provider_failure() {
@@ -103,21 +147,16 @@ impl RetryTracker {
                 ..*failure
             }
         } else {
-            let reason = if matches!(error, LoopError::Cancelled) {
-                ProviderFailureReason::Cancelled
-            } else if self
-                .deadline
-                .as_ref()
-                .is_some_and(|deadline| deadline.remaining().is_err())
-            {
-                ProviderFailureReason::RetryBudget
-            } else {
-                ProviderFailureReason::Protocol
-            };
+            let last_attempt_reason = last.map(|(reason, _)| reason);
             ProviderFailure {
                 route: ProviderRoute::Unknown,
-                reason,
-                last_attempt_reason: last.map(|(reason, _)| reason),
+                reason: if matches!(error, LoopError::Cancelled) {
+                    ProviderFailureReason::Cancelled
+                } else {
+                    stop.or(last_attempt_reason)
+                        .unwrap_or(ProviderFailureReason::Protocol)
+                },
+                last_attempt_reason,
                 upstream: last.map(|(_, upstream)| upstream).unwrap_or_default(),
                 accounting,
             }
@@ -127,18 +166,16 @@ impl RetryTracker {
 
     /// Clears retry activity, if any was reported.
     pub(crate) fn succeeded(&self) {
-        if self.finalize().flatten().is_some() {
+        let clear = {
+            let mut state = self.state();
+            !std::mem::replace(&mut state.finalized, true) && state.published
+        };
+        if clear {
             self.emit(ProviderRetryEvent::Succeeded {
                 route: ProviderRoute::Unknown,
                 accounting: self.accounting(),
             });
         }
-    }
-
-    /// The last retried failure, or `None` if the request already ended.
-    fn finalize(&self) -> Option<Option<(ProviderFailureReason, ProviderClassification)>> {
-        let mut state = self.state();
-        (!std::mem::replace(&mut state.finalized, true)).then_some(state.last_failure)
     }
 
     fn emit(&self, event: ProviderRetryEvent) {
@@ -148,11 +185,26 @@ impl RetryTracker {
     }
 }
 
-pub(crate) fn failure_reason(cause: &RetryCause) -> ProviderFailureReason {
-    match cause {
-        RetryCause::HttpRejection(_) => ProviderFailureReason::HttpStatus,
-        RetryCause::ProviderFailure => ProviderFailureReason::ResponseFailed,
-        RetryCause::StreamIdle => ProviderFailureReason::IdleTimeout,
-        _ => ProviderFailureReason::Transport,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_waits_are_throttled_but_a_long_wait_is_always_published() {
+        let delays = Arc::new(Mutex::new(Vec::new()));
+        let captured = delays.clone();
+        let tracker = RetryTracker::new(
+            Some(Arc::new(move |event| {
+                if let ProviderRetryEvent::Scheduled(progress) = event {
+                    captured.lock().unwrap().push(progress.next_delay);
+                }
+            })),
+            Instant::now(),
+        );
+        let long = Duration::from_secs(30);
+        for delay in [Duration::ZERO, Duration::ZERO, long] {
+            tracker.scheduled(delay);
+        }
+        assert_eq!(*delays.lock().unwrap(), [Duration::ZERO, long]);
     }
 }

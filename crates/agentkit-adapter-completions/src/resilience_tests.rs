@@ -156,7 +156,7 @@ fn replay_request(
         deadline,
         started: Instant::now(),
         retries_used: Arc::new(AtomicUsize::new(0)),
-        tracker: Arc::new(RetryTracker::new(None, Instant::now(), None)),
+        tracker: Arc::new(RetryTracker::new(None, Instant::now())),
         unknown_throttles: Arc::default(),
     }
 }
@@ -321,7 +321,7 @@ fn logical_retry_budget_bounds_authentication_attempt_body_backoff_and_stream() 
             resilience: Some(attempt_config),
             started: Instant::now(),
             retries_used: Arc::new(AtomicUsize::new(0)),
-            tracker: Arc::new(RetryTracker::new(None, Instant::now(), None)),
+            tracker: Arc::new(RetryTracker::new(None, Instant::now())),
             unknown_throttles: Arc::default(),
         };
         assert_budget(attempt_request.open_response().await.unwrap_err());
@@ -1661,4 +1661,126 @@ fn rejected_opens_are_reported_before_their_wait() {
                     && failure.accounting.attempts == 2
         ));
     });
+}
+
+#[test]
+fn the_terminal_event_names_the_last_failure_not_the_last_retry() {
+    struct RejectThenHang(AtomicUsize);
+    #[async_trait]
+    impl HttpClient for RejectThenHang {
+        async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+            if self.0.fetch_add(1, Ordering::SeqCst) > 0 {
+                return futures_util::future::pending().await;
+            }
+            Ok(HttpResponse::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                HeaderMap::new(),
+                request.url,
+                Box::pin(stream::empty()),
+            ))
+        }
+    }
+    block_on(async {
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = events.clone();
+        let mut session = CompletionsAdapter::with_client(
+            STREAMING,
+            Http::new(RejectThenHang(AtomicUsize::new(0))),
+        )
+        .with_resilience(ResilienceConfig {
+            max_retries: 1,
+            attempt_timeout: Some(Duration::from_millis(20)),
+            initial_backoff: Duration::ZERO,
+            ..ResilienceConfig::unbounded()
+        })
+        .start_session(SessionConfig::new("session"))
+        .await
+        .unwrap();
+        session.set_retry_observer(Some(Arc::new(move |event| {
+            captured.lock().unwrap().push(event);
+        })));
+        assert!(session.begin_turn(turn_request(), None).await.is_err());
+        let events = events.lock().unwrap();
+        let [
+            ProviderRetryEvent::Scheduled(_),
+            ProviderRetryEvent::Stopped(failure),
+        ] = events.as_slice()
+        else {
+            panic!("unexpected events: {events:?}")
+        };
+        assert_eq!(failure.reason, ProviderFailureReason::RetryExhausted);
+        assert_eq!(
+            failure.last_attempt_reason,
+            Some(ProviderFailureReason::AttemptTimeout)
+        );
+        assert_eq!(failure.upstream.http_status, None);
+    });
+}
+
+#[test]
+fn a_reactive_refresh_is_reported_before_it_runs_and_always_closed() {
+    /// Refuses or completes the refresh, checking it was announced first.
+    struct Refresh {
+        succeeds: bool,
+        events: Arc<std::sync::Mutex<Vec<ProviderRetryEvent>>>,
+    }
+    #[async_trait]
+    impl AuthenticationProvider for Refresh {
+        async fn authenticate(
+            &self,
+            previous: Option<&AuthenticationAttempt>,
+        ) -> Result<AuthenticationAttempt, HttpError> {
+            if previous.is_some() {
+                assert!(matches!(
+                    self.events.lock().unwrap().as_slice(),
+                    [ProviderRetryEvent::Scheduled(progress)]
+                        if progress.reason == ProviderFailureReason::Authentication
+                            && progress.upstream.http_status == Some(401)
+                ));
+                if !self.succeeds {
+                    return Err(HttpError::Other("revoked".into()));
+                }
+            }
+            Ok(AuthenticationAttempt::stateless(HeaderMap::new()))
+        }
+    }
+    for succeeds in [false, true] {
+        block_on(async {
+            let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let captured = events.clone();
+            // The reopened stream closes without a terminal event.
+            let http = Http::new(SequenceClient {
+                statuses: std::sync::Mutex::new(VecDeque::from([
+                    StatusCode::UNAUTHORIZED,
+                    StatusCode::OK,
+                ])),
+                bodies: std::sync::Mutex::default(),
+            });
+            let mut session = CompletionsAdapter::with_client(STREAMING, http)
+                .with_authentication(Authentication::new(Refresh {
+                    succeeds,
+                    events: events.clone(),
+                }))
+                .start_session(SessionConfig::new("session"))
+                .await
+                .unwrap();
+            session.set_retry_observer(Some(Arc::new(move |event| {
+                captured.lock().unwrap().push(event);
+            })));
+            let reason = match session.begin_turn(turn_request(), None).await {
+                Ok(mut turn) => {
+                    assert!(turn.next_event(None).await.unwrap().is_none());
+                    ProviderFailureReason::Transport
+                }
+                Err(_) => ProviderFailureReason::Authentication,
+            };
+            assert_eq!(reason == ProviderFailureReason::Transport, succeeds);
+            let events = events.lock().unwrap();
+            assert!(
+                matches!(events.as_slice(), [_, ProviderRetryEvent::Stopped(failure)]
+                    if failure.reason == reason),
+                "{events:?}"
+            );
+        });
+    }
 }
