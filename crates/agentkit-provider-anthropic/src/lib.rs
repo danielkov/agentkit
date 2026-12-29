@@ -308,7 +308,9 @@ impl Drop for PendingRejection<'_> {
 
 impl ReplayRequest {
     fn retryable_status(&self, status: StatusCode) -> bool {
-        (self.client.retries_all_rejections() && self.resilience.is_some() && !status.is_success())
+        (self.client.retries_upstream_failures()
+            && self.resilience.is_some()
+            && !status.is_success())
             || is_retryable_status(status)
             || status.as_u16() == 529
     }
@@ -396,7 +398,7 @@ impl ReplayRequest {
         };
         if let Some(previous) = previous
             && self.resilience.is_some()
-            && self.client.retries_all_rejections()
+            && self.client.retries_upstream_failures()
             && previous.binding() != attempt.binding()
         {
             self.failures.stop(Reason::Authentication, last);
@@ -724,7 +726,7 @@ impl ReplayRequest {
                             }
                             continue;
                         }
-                        if self.client.retries_all_rejections() && self.resilience.is_some() {
+                        if self.client.retries_upstream_failures() && self.resilience.is_some() {
                             return Err(self.rejection_error(response).await);
                         }
                     }
@@ -888,7 +890,7 @@ impl ModelSession for AnthropicSession {
                             allow_supersession: self.allow_supersession,
                             has_retry_policy: self.resilience.is_some(),
                             retry_all: self.resilience.is_some()
-                                && self.client.retries_all_rejections(),
+                                && self.client.retries_upstream_failures(),
                             idle_timeout,
                             idle_timer: StreamIdleTimer::new(),
                             deadline: deadline.clone(),

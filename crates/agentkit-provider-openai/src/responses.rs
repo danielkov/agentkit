@@ -3639,7 +3639,7 @@ fn charge_wire_bytes(
 
 impl ResponsesRequestContext {
     fn retry_all(&self) -> bool {
-        self.config.resilience.is_some() && self.client.retries_all_rejections()
+        self.config.resilience.is_some() && self.client.retries_upstream_failures()
     }
 
     fn observe_retry(&self, delay: Duration, cause: RetryCause) {

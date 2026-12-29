@@ -353,7 +353,7 @@ impl RequestExecutor {
         if let Some(previous) = previous
             && self.inference
             && self.resilience.is_some()
-            && self.client.retries_all_rejections()
+            && self.client.retries_upstream_failures()
             && previous.binding() != attempt.binding()
         {
             return Err(HttpError::Other(
@@ -568,7 +568,7 @@ impl RequestExecutor {
                     }
                     let refresh = response.status() == StatusCode::UNAUTHORIZED
                         && self.inference
-                        && self.client.retries_all_rejections();
+                        && self.client.retries_upstream_failures();
                     if retry_safe
                         && (refresh || is_retryable_status(response.status()))
                         && let Some(retry_number) = self.reserve_retry()
@@ -762,7 +762,7 @@ impl InferenceRequest {
             let mut rejection = HttpRejection::from_response(&response);
             let client = &self.executor.client;
             let started = self.executor.started;
-            if self.executor.resilience.is_none() || !client.retries_all_rejections() {
+            if self.executor.resilience.is_none() || !client.retries_upstream_failures() {
                 client.observe_rejection(started, rejection);
                 return Ok(response);
             }
@@ -1054,7 +1054,7 @@ impl ModelSession for CerebrasSession {
                             allow_supersession: self.allow_supersession,
                             has_retry_policy: config.resilience.is_some(),
                             retry_all: config.resilience.is_some()
-                                && self.client.retries_all_rejections(),
+                                && self.client.retries_upstream_failures(),
                             idle_timeout,
                             idle_timer: StreamIdleTimer::new(),
                             reopening: None,

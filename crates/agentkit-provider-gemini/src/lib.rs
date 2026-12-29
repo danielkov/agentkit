@@ -172,7 +172,7 @@ impl StreamingState {
     fn may_retry(&self, error: &LoopError) -> bool {
         self.replay
             .as_ref()
-            .is_some_and(|request| request.client.retries_all_rejections())
+            .is_some_and(|request| request.client.retries_upstream_failures())
             && !self.translator.is_done()
             && !self.translator.saw_terminal_signal()
             && !error.is_context_length_exceeded()
@@ -260,7 +260,7 @@ impl ReplayRequest {
                 Ok(attempt) => {
                     if let Some(previous) = previous
                         && self.resilience.is_some()
-                        && self.client.retries_all_rejections()
+                        && self.client.retries_upstream_failures()
                         && previous.binding() != attempt.binding()
                     {
                         return Err(local_error(ProviderFailureReason::Authentication));
@@ -602,7 +602,7 @@ impl ReplayRequest {
                         continue;
                     }
                     let all_rejections =
-                        self.resilience.is_some() && self.client.retries_all_rejections();
+                        self.resilience.is_some() && self.client.retries_upstream_failures();
                     if is_retryable_status(status) || (all_rejections && !status.is_success()) {
                         let rejection = pending
                             .rejection

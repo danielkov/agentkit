@@ -28,11 +28,12 @@ pub trait HttpClient: Send + Sync + 'static {
 #[non_exhaustive]
 pub enum HttpRetryPolicy {
     /// Opt out: retry only what the adapter classifies as transient.
+    #[default]
     Transient,
     /// Retry every upstream failure, whatever its status, type or code, within the
     /// limits of the configured [`crate::ResilienceConfig`]. Recognized context
-    /// overflows and credential acquisition errors still surface.
-    #[default]
+    /// overflows and credential acquisition errors still surface. Adapters do this
+    /// unless the handle selects [`HttpRetryPolicy::Transient`].
     AllRejections,
 }
 
@@ -40,7 +41,8 @@ pub enum HttpRetryPolicy {
 #[derive(Clone)]
 pub struct Http {
     inner: Arc<dyn HttpClient>,
-    retry_policy: HttpRetryPolicy,
+    /// `None` leaves the choice to the adapter.
+    retry_policy: Option<HttpRetryPolicy>,
     observer: Option<Arc<dyn Fn(RetryObservation) + Send + Sync>>,
 }
 
@@ -52,7 +54,7 @@ impl Http {
     pub fn from_arc(inner: Arc<dyn HttpClient>) -> Self {
         Self {
             inner,
-            retry_policy: HttpRetryPolicy::default(),
+            retry_policy: None,
             observer: None,
         }
     }
@@ -103,13 +105,20 @@ impl Http {
     /// Select the failure policy for adapters using this handle. Configure a
     /// [`crate::ResilienceConfig`] on the adapter to enable retries.
     pub fn with_retry_policy(mut self, policy: HttpRetryPolicy) -> Self {
-        self.retry_policy = policy;
+        self.retry_policy = Some(policy);
         self
     }
 
-    /// Whether the adapter should ignore failure classification and retry within its limits.
+    /// Whether this handle explicitly selects [`HttpRetryPolicy::AllRejections`].
+    /// Adapters should use [`Self::retries_upstream_failures`].
     pub fn retries_all_rejections(&self) -> bool {
-        self.retry_policy == HttpRetryPolicy::AllRejections
+        self.retry_policy == Some(HttpRetryPolicy::AllRejections)
+    }
+
+    /// Whether a resilient adapter should ignore failure classification and retry
+    /// within its limits: true unless this handle selects [`HttpRetryPolicy::Transient`].
+    pub fn retries_upstream_failures(&self) -> bool {
+        self.retry_policy != Some(HttpRetryPolicy::Transient)
     }
 
     pub fn as_arc(&self) -> &Arc<dyn HttpClient> {

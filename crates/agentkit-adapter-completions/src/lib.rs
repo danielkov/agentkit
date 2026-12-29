@@ -903,7 +903,7 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
         let all_rejections = self
             .resilience
             .as_ref()
-            .filter(|_| self.client.retries_all_rejections());
+            .filter(|_| self.client.retries_upstream_failures());
         let mut refreshed = None;
         loop {
             let (authentication, refresh_rejection) = match refreshed.take() {
@@ -1173,7 +1173,7 @@ impl<P: CompletionsProvider + 'static> ModelSession for CompletionsSession<P> {
                         })
                     });
                     let retry_all = (self.resilience.is_some()
-                        && self.client.retries_all_rejections())
+                        && self.client.retries_upstream_failures())
                     .then(|| {
                         let provider = provider.clone();
                         Arc::new(move |sse: &sse::SseEvent| {

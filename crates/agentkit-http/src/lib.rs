@@ -304,8 +304,14 @@ mod tests {
         let stub = Arc::new(stub);
         let http = Http::from_arc(stub.clone());
         let transient = http.clone().with_retry_policy(HttpRetryPolicy::Transient);
-        assert!(http.retries_all_rejections());
-        assert!(!transient.retries_all_rejections());
+        let all = http
+            .clone()
+            .with_retry_policy(HttpRetryPolicy::AllRejections);
+        assert!(http.retries_upstream_failures() && all.retries_upstream_failures());
+        assert!(!transient.retries_upstream_failures());
+        // Adapters released before the broader default keep their classifications.
+        assert!(!http.retries_all_rejections() && !transient.retries_all_rejections());
+        assert!(all.retries_all_rejections());
 
         // A raw request never replays, whatever the policy.
         let resp = http.get("https://example.test").send().await.unwrap();
