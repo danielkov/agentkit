@@ -87,9 +87,15 @@ impl RetryTracker {
     }
 
     /// Record why the adapter gives up, for errors that carry no typed reason.
-    /// The first reason wins: later ones only follow from it.
+    /// The first reason wins, because later ones follow from it. Only the budget
+    /// can still interrupt a request that has used its last retry.
     pub(crate) fn stop(&self, reason: ProviderFailureReason) {
-        self.state().stop.get_or_insert(reason);
+        let mut state = self.state();
+        if reason == ProviderFailureReason::RetryBudget {
+            state.stop = Some(reason);
+        } else {
+            state.stop.get_or_insert(reason);
+        }
     }
 
     /// Publish the wait that follows the last failed attempt, before it starts.
@@ -112,8 +118,10 @@ impl RetryTracker {
             state.published = true;
             let now = Instant::now();
             // A long wait is always published: it must not look like the
-            // short one before it, and it limits the rate by itself.
+            // short one before it, and it limits the rate by itself. So is a
+            // credential refresh, which has no delay but can be slow.
             if next_delay < PROGRESS_INTERVAL
+                && reason != ProviderFailureReason::Authentication
                 && state
                     .last_published
                     .is_some_and(|last| now.duration_since(last) < PROGRESS_INTERVAL)
@@ -206,5 +214,42 @@ mod tests {
             tracker.scheduled(delay);
         }
         assert_eq!(*delays.lock().unwrap(), [Duration::ZERO, long]);
+        tracker.publish(
+            ProviderFailureReason::Authentication,
+            ProviderClassification::default(),
+            Duration::ZERO,
+        );
+        assert_eq!(delays.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn budget_expiry_overrides_an_earlier_exhausted_allowance() {
+        let stopped = Arc::new(Mutex::new(None));
+        let captured = stopped.clone();
+        let tracker = RetryTracker::new(
+            Some(Arc::new(move |event| {
+                *captured.lock().unwrap() = Some(event);
+            })),
+            Instant::now(),
+        );
+        let upstream = ProviderClassification {
+            http_status: Some(503),
+            ..Default::default()
+        };
+        tracker.failed(ProviderFailureReason::HttpStatus, upstream);
+        tracker.stop(ProviderFailureReason::RetryExhausted);
+        tracker.failed_http(&HttpError::Timeout {
+            operation: "logical request retry budget",
+            timeout: Duration::ZERO,
+        });
+        tracker.stopped(&LoopError::Provider("private".into()));
+        let event = *stopped.lock().unwrap();
+        assert!(
+            matches!(event, Some(ProviderRetryEvent::Stopped(failure))
+                if failure.reason == ProviderFailureReason::RetryBudget
+                    && failure.last_attempt_reason == Some(ProviderFailureReason::HttpStatus)
+                    && failure.upstream == upstream),
+            "{event:?}"
+        );
     }
 }
