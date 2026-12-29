@@ -257,7 +257,7 @@ fn observes_replay_rejection_retry_and_terminal_status_in_order() {
         let observations = observe(&mut request.client);
         assert!(
             request
-                .replay_stream(RetryCause::TruncatedStream)
+                .replay_stream(RetryCause::TruncatedStream, None)
                 .await
                 .is_err()
         );
@@ -392,7 +392,7 @@ fn stream_does_not_retry_non_transient_body_errors() {
     block_on(async {
         let replay_calls = Arc::new(AtomicUsize::new(0));
         let replay_counter = replay_calls.clone();
-        let replay: StreamReplay = Box::new(move |_| {
+        let replay: StreamReplay = Box::new(move |_, _| {
             replay_counter.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { unreachable!("non-transient errors must not replay") })
         });
@@ -418,7 +418,7 @@ fn stream_retries_only_before_output_without_supersession() {
     block_on(async {
         let replay_calls = Arc::new(AtomicUsize::new(0));
         let replay_counter = replay_calls.clone();
-        let replay: StreamReplay = Box::new(move |_| {
+        let replay: StreamReplay = Box::new(move |_, _| {
             replay_counter.fetch_add(1, Ordering::SeqCst);
             let body: BodyStream =
                 Box::pin(stream::iter([Ok::<_, HttpError>(Bytes::from_static(
@@ -1007,7 +1007,7 @@ fn comments_keep_stream_alive() {
 fn dropping_a_poll_resumes_the_same_replacement() {
     use futures_util::FutureExt;
     block_on(async {
-        let replay: StreamReplay = Box::new(move |_| {
+        let replay: StreamReplay = Box::new(move |_, _| {
             Box::pin(async move {
                 let mut first_poll = true;
                 std::future::poll_fn(|cx| {
@@ -1139,6 +1139,116 @@ impl CompletionsProvider for NamedProvider {
         }
         Err(LoopError::Provider(body.to_owned()))
     }
+}
+
+fn stream_client(bodies: Vec<Vec<u8>>) -> (Http, Arc<FaultClient>) {
+    let attempts = bodies
+        .into_iter()
+        .map(|body| {
+            Ok(Box::pin(stream::iter([Ok::<_, HttpError>(Bytes::from(body))])) as BodyStream)
+        })
+        .collect();
+    let client = Arc::new(FaultClient(std::sync::Mutex::new(attempts)));
+    (Http::from_arc(client.clone()), client)
+}
+
+#[test]
+fn unsent_output_of_a_failed_attempt_is_discarded() {
+    block_on(async {
+        let (http, _) = stream_client(vec![
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"discard\"}}]}\n\ndata: {\"error\":{\"message\":\"x\"}}\n\n".to_vec(),
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"keep\"}}]}\n\ndata: [DONE]\n\n".to_vec(),
+        ]);
+        let mut turn = CompletionsAdapter::with_client(STREAMING, http)
+            .with_resilience(ResilienceConfig {
+                initial_backoff: Duration::ZERO,
+                ..ResilienceConfig::unbounded()
+            })
+            .start_session(SessionConfig::new("session"))
+            .await
+            .unwrap()
+            .begin_turn(turn_request(), None)
+            .await
+            .unwrap();
+        let mut events = Vec::new();
+        while let Some(event) = turn.next_event(None).await.unwrap() {
+            events.push(event);
+        }
+        let events = format!("{events:?}");
+        assert!(events.contains("keep") && !events.contains("discard"));
+    });
+}
+
+#[test]
+fn completed_overflowing_and_locally_limited_streams_are_never_repeated() {
+    block_on(async {
+        let refusal = |count: usize| {
+            let text = "x".repeat(8 * 1024 * 1024);
+            format!(
+                "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"refusal\":\"{text}\"}}}}]}}\n\n"
+            )
+            .repeat(count)
+            .into_bytes()
+        };
+        for (body, overflow) in [
+            (b"data: [DONE]\n\n\xff".to_vec(), false),
+            (
+                b"event: error\ndata: {\"code\":\"context_length_exceeded\",\"message\":\"x\"}\n\n"
+                    .to_vec(),
+                true,
+            ),
+            (refusal(3), false),
+        ] {
+            // A second request would find no scripted reply.
+            let (http, client) = stream_client(vec![body]);
+            let mut turn = CompletionsAdapter::with_client(NamedProvider("OpenAI"), http)
+                .with_resilience(ResilienceConfig::unbounded())
+                .start_session(SessionConfig::new("session"))
+                .await
+                .unwrap()
+                .begin_turn(turn_request(), None)
+                .await
+                .unwrap();
+            let result = loop {
+                match turn.next_event(None).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break Ok(()),
+                    Err(error) => break Err(error),
+                }
+            };
+            assert_eq!(
+                result.is_err_and(|error| error.is_context_length_exceeded()),
+                overflow
+            );
+            assert!(client.0.lock().unwrap().is_empty());
+        }
+    });
+}
+
+#[test]
+fn exhausted_stream_retries_keep_the_last_upstream_classification() {
+    block_on(async {
+        let body = b"data: {\"error\":{\"code\":\"insufficient_quota\",\"message\":\"SECRET\"},\"status_code\":402}\n\n";
+        let (http, _) = stream_client(vec![body.to_vec(); 2]);
+        let mut turn = CompletionsAdapter::with_client(STREAMING, http)
+            .with_resilience(ResilienceConfig {
+                max_retries: 1,
+                initial_backoff: Duration::ZERO,
+                ..ResilienceConfig::unbounded()
+            })
+            .start_session(SessionConfig::new("session"))
+            .await
+            .unwrap()
+            .begin_turn(turn_request(), None)
+            .await
+            .unwrap();
+        let error = turn.next_event(None).await.unwrap_err();
+        let failure = error.provider_failure().unwrap();
+        assert_eq!(failure.reason, ProviderFailureReason::RetryExhausted);
+        assert_eq!(failure.upstream.code, UpstreamErrorKind::InsufficientQuota);
+        assert_eq!(failure.upstream.http_status, Some(402));
+        assert!(!error.to_string().contains("SECRET"));
+    });
 }
 
 #[test]
@@ -1373,7 +1483,7 @@ fn proactive_authentication_cannot_change_account_on_retry_or_reopen() {
                 request.open_response().await.unwrap();
                 request
                     .clone()
-                    .replay_stream(RetryCause::StreamInterrupted)
+                    .replay_stream(RetryCause::StreamInterrupted, None)
                     .await
                     .err()
                     .unwrap()

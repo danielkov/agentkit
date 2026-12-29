@@ -177,7 +177,9 @@ pub struct InferenceRecoveryPolicy {
 impl InferenceRecoveryPolicy {
     /// Retry without an attempt limit, backing off from 250 ms to 30 seconds.
     /// Longer provider retry delays take precedence over local backoff.
-    /// Cancellation, adapter stop decisions and context recovery deadlines still apply.
+    /// Cancellation, exhausted adapter retries and context recovery deadlines still apply.
+    /// This policy is independent of the adapter's HTTP retry policy: it also repeats
+    /// rejections that an adapter limited to transient failures returned without retrying.
     pub fn unbounded() -> Self {
         Self {
             delay: Duration::from_millis(250),

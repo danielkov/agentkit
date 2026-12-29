@@ -963,7 +963,7 @@ impl OpenAIResponsesTurn {
                 // including on truncation or an explicit attempt deadline.
                 if failure.retryable
                     && self.attempt.as_ref().is_some_and(|attempt| {
-                        attempt.decoder.state.terminal && matches!(attempt.body, LiveBody::Http(_))
+                        attempt.decoder.state.completed && matches!(attempt.body, LiveBody::Http(_))
                     })
                 {
                     return Err(local_error(ProviderFailureReason::ReplayUnsafe));
@@ -1030,10 +1030,18 @@ impl OpenAIResponsesTurn {
                     .is_some_and(|f| f.upstream.http_status == Some(401));
                 // An uncorrelated 401 on a reused socket may be stale. Resend it
                 // on a fresh socket before spending a credential refresh.
-                let correlated = self.attempt.as_ref().is_some_and(|attempt| {
-                    matches!(&attempt.body, LiveBody::WebSocket(connection)
-                        if attempt.decoder.request_rejected && connection.can_retry_rejection())
-                });
+                let attributable =
+                    self.attempt
+                        .as_ref()
+                        .is_some_and(|attempt| match &attempt.body {
+                            LiveBody::Http(_) => true,
+                            LiveBody::WebSocket(connection) => connection.can_retry_rejection(),
+                        });
+                let correlated = attributable
+                    && self.attempt.as_ref().is_some_and(|attempt| {
+                        matches!(attempt.body, LiveBody::WebSocket(_))
+                            && attempt.decoder.request_rejected
+                    });
                 if correlated && unauthorized && !self.context.refreshed {
                     self.context
                         .tracker
@@ -1099,7 +1107,7 @@ impl OpenAIResponsesTurn {
                 self.attempt = None;
                 self.pending_reopen = true;
                 self.pending_delay = delay;
-                self.pending_refresh = correlated && unauthorized;
+                self.pending_refresh = attributable && unauthorized;
                 if self.attempt_output_emitted {
                     self.attempt_output_emitted = false;
                     return Ok(Some(ModelTurnEvent::ResponseAttemptSuperseded));
@@ -4098,7 +4106,10 @@ async fn send_live_attempt(
         .headers()
         .get("content-type")
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.split(';').next().unwrap_or("").trim() != "text/event-stream")
+        .is_some_and(|value| {
+            let media_type = value.split(';').next().unwrap_or("").trim();
+            !media_type.eq_ignore_ascii_case("text/event-stream")
+        })
     {
         return Err(protocol_failure("OpenAI Responses response is not text/event-stream").into());
     }
@@ -4906,6 +4917,8 @@ struct ResponsesState {
     require_encrypted_reasoning: bool,
     sequence: Option<u64>,
     created: bool,
+    /// The provider ended this response, whether or not its output is valid.
+    completed: bool,
     terminal: bool,
     response_id: Option<String>,
     response_model: Option<String>,
@@ -4942,6 +4955,7 @@ impl ResponsesState {
             require_encrypted_reasoning,
             sequence: None,
             created: false,
+            completed: false,
             terminal: false,
             response_id: None,
             response_model: None,
@@ -5013,9 +5027,11 @@ impl ResponsesState {
                 "Responses text delta preceded content-part add",
             ));
         }
-        let delta = delta
-            .filter(|text| text.len() <= limits.max_text_bytes)
-            .ok_or_else(|| protocol_failure("Responses text field is missing or too large"))?;
+        let delta = bounded_text(
+            delta,
+            limits.max_text_bytes,
+            "Responses text delta is missing",
+        )?;
         let target = if reasoning {
             &mut item.reasoning
         } else {
@@ -5059,9 +5075,11 @@ impl ResponsesState {
                 "function arguments referred to a non-call item",
             ));
         }
-        let delta = delta
-            .filter(|text| text.len() <= limits.max_text_bytes)
-            .ok_or_else(|| protocol_failure("Responses text field is missing or too large"))?;
+        let delta = bounded_text(
+            delta,
+            limits.max_text_bytes,
+            "Responses text delta is missing",
+        )?;
         let entry = item.function_arguments.get_or_insert_with(String::new);
         if entry.len().saturating_add(delta.len()) > limits.max_text_bytes {
             return Err(local_failure(
@@ -5414,12 +5432,11 @@ impl ResponsesState {
             ));
         }
         if let Some(completed) = value.get("text").or_else(|| value.get("refusal")) {
-            let completed = completed
-                .as_str()
-                .filter(|completed| completed.len() <= self.limits.max_text_bytes)
-                .ok_or_else(|| {
-                    protocol_failure("Responses completed text is outside configured bounds")
-                })?;
+            let completed = bounded_text(
+                completed.as_str(),
+                self.limits.max_text_bytes,
+                "Responses completed text is not a string",
+            )?;
             let target = if reasoning {
                 &item.reasoning
             } else {
@@ -5457,12 +5474,11 @@ impl ResponsesState {
         }
         item.argument_done = true;
         if let Some(arguments) = value.get("arguments") {
-            let arguments = arguments
-                .as_str()
-                .filter(|arguments| arguments.len() <= self.limits.max_text_bytes)
-                .ok_or_else(|| {
-                    protocol_failure("Responses function arguments are outside configured bounds")
-                })?;
+            let arguments = bounded_text(
+                arguments.as_str(),
+                self.limits.max_text_bytes,
+                "Responses function arguments are not a string",
+            )?;
             if item
                 .function_arguments
                 .as_deref()
@@ -5611,15 +5627,7 @@ impl ResponsesState {
                 if status != "completed" {
                     return Err(protocol_failure("image generation did not complete"));
                 }
-                let result = item
-                    .get("result")
-                    .and_then(Value::as_str)
-                    .filter(|result| {
-                        !result.is_empty() && result.len() <= self.limits.max_text_bytes
-                    })
-                    .ok_or_else(|| {
-                        protocol_failure("generated image result is outside configured byte bounds")
-                    })?;
+                let result = bounded_nonempty_field(item, "result", self.limits.max_text_bytes)?;
                 let bytes = STANDARD
                     .decode(result)
                     .map_err(|_| protocol_failure("generated image result is not valid base64"))?;
@@ -5692,19 +5700,24 @@ impl ResponsesState {
                     .and_then(Value::as_array)
                     .ok_or_else(|| protocol_failure("reasoning summary is malformed"))?;
                 if summaries.len() > self.limits.max_items {
-                    return Err(protocol_failure(
-                        "reasoning output has too many summary parts",
-                    ));
+                    return Err(local_failure("reasoning output has too many summary parts"));
                 }
                 let encrypted = item
                     .get("encrypted_content")
                     .and_then(Value::as_str)
-                    .filter(|value| !value.is_empty() && value.len() <= self.limits.max_text_bytes);
-                if self.require_encrypted_reasoning && encrypted.is_none() {
-                    return Err(protocol_failure(
-                        "encrypted reasoning is missing or outside bounds",
-                    ));
+                    .filter(|value| !value.is_empty());
+                let fits = encrypted.is_none_or(|value| value.len() <= self.limits.max_text_bytes);
+                if self.require_encrypted_reasoning {
+                    if encrypted.is_none() {
+                        return Err(protocol_failure("encrypted reasoning is missing"));
+                    }
+                    if !fits {
+                        return Err(local_failure(
+                            "encrypted reasoning exceeds configured text bounds",
+                        ));
+                    }
                 }
+                let encrypted = encrypted.filter(|_| fits);
                 let mut summary_texts = Vec::new();
                 for (index, raw) in summaries.iter().enumerate() {
                     let sub_index = index as u64;
@@ -5770,6 +5783,7 @@ impl ResponsesState {
     fn complete(&mut self, value: &Value, default: FinishReason) -> Result<(), AttemptFailure> {
         self.require_created()?;
         self.observe_response(value.get("response"), "response.completed")?;
+        self.completed = true;
         if self.items.values().any(|item| {
             !item.done
                 || item.content_added != item.content_done
@@ -5804,6 +5818,7 @@ impl ResponsesState {
     fn incomplete(&mut self, value: &Value) -> Result<(), AttemptFailure> {
         self.require_created()?;
         self.observe_response(value.get("response"), "response.incomplete")?;
+        self.completed = true;
         let response = value.get("response").expect("observed response");
         let reason = response
             .pointer("/incomplete_details/reason")
@@ -5981,11 +5996,35 @@ fn append_part(
 }
 
 fn nonnegative(value: &Value, field: &str, max_items: usize) -> Result<u64, AttemptFailure> {
-    value
+    let index = value
         .get(field)
         .and_then(Value::as_u64)
-        .filter(|value| *value < max_items as u64)
-        .ok_or_else(|| protocol_failure("Responses index is missing or outside bounds"))
+        .ok_or_else(|| protocol_failure("Responses index is missing"))?;
+    bounded_index(index, max_items)
+}
+
+fn bounded_index(index: u64, max_items: usize) -> Result<u64, AttemptFailure> {
+    if index >= max_items as u64 {
+        return Err(local_failure(
+            "Responses output exceeds configured item bounds",
+        ));
+    }
+    Ok(index)
+}
+
+/// Missing text is an upstream failure; oversized text is a configured limit.
+fn bounded_text<'a>(
+    value: Option<&'a str>,
+    max_text_bytes: usize,
+    missing: &str,
+) -> Result<&'a str, AttemptFailure> {
+    let value = value.ok_or_else(|| protocol_failure(missing))?;
+    if value.len() > max_text_bytes {
+        return Err(local_failure(
+            "Responses output exceeds configured text bounds",
+        ));
+    }
+    Ok(value)
 }
 
 fn bounded_id(value: Option<&Value>) -> Result<&str, AttemptFailure> {
@@ -6143,11 +6182,11 @@ fn bounded_field<'a>(
     field: &str,
     max_text_bytes: usize,
 ) -> Result<&'a str, AttemptFailure> {
-    value
-        .get(field)
-        .and_then(Value::as_str)
-        .filter(|value| value.len() <= max_text_bytes)
-        .ok_or_else(|| protocol_failure("Responses text field is missing or too large"))
+    bounded_text(
+        value.get(field).and_then(Value::as_str),
+        max_text_bytes,
+        "Responses text field is missing",
+    )
 }
 
 fn validated_item_mut<'a>(
@@ -6168,22 +6207,14 @@ fn validated_item_mut<'a>(
             "Responses ID is missing or outside bounds",
         ));
     }
-    if output_index >= limits.max_items as u64 {
-        return Err(protocol_failure(
-            "Responses index is missing or outside bounds",
-        ));
-    }
+    bounded_index(output_index, limits.max_items)?;
     let item = items
         .get_mut(id)
         .filter(|item| item.output_index == output_index)
         .ok_or_else(|| {
             protocol_failure("content event refers to an unknown or inconsistent output item")
         })?;
-    if sub_index >= limits.max_items as u64 {
-        return Err(protocol_failure(
-            "Responses index is missing or outside bounds",
-        ));
-    }
+    bounded_index(sub_index, limits.max_items)?;
     Ok(item)
 }
 

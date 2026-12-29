@@ -22,6 +22,8 @@ pub(crate) struct SseDecoder {
     buffer: String,
     read_pos: usize,
     scan_pos: usize,
+    /// Malformed bytes followed the last returned records.
+    invalid_utf8: bool,
 }
 
 impl SseDecoder {
@@ -97,16 +99,27 @@ impl SseDecoder {
                     self.utf8_tail[..suffix.len()].copy_from_slice(suffix);
                     self.utf8_tail_len = suffix.len() as u8;
                 } else {
-                    return Err(utf8_error_with_tail(
-                        &saved_tail[..saved_tail_len],
-                        bytes,
-                        error,
-                    ));
+                    // Deliver complete records first: one may end the response.
+                    let events = self.drain_records();
+                    if events.is_empty() {
+                        return Err(utf8_error_with_tail(
+                            &saved_tail[..saved_tail_len],
+                            bytes,
+                            error,
+                        ));
+                    }
+                    self.invalid_utf8 = true;
+                    return Ok(events);
                 }
             }
         }
 
         Ok(self.drain_records())
+    }
+
+    /// Whether malformed bytes followed the records just returned by `feed_bytes`.
+    pub(crate) fn has_invalid_utf8(&self) -> bool {
+        self.invalid_utf8
     }
 
     fn push_str(&mut self, text: &str) {

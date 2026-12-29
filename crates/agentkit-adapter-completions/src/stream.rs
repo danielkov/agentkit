@@ -549,7 +549,8 @@ fn append_refusal(
     bytes: &mut usize,
     fragment: &str,
 ) -> Result<(), CompletionsError> {
-    if fragment.len() > MAX_REFUSAL_BYTES - *bytes {
+    if fragment.len() > MAX_REFUSAL_BYTES.saturating_sub(*bytes) {
+        *bytes = MAX_REFUSAL_BYTES + 1;
         return Err(CompletionsError::Protocol(
             "streamed refusal exceeds 16 MiB".into(),
         ));
@@ -936,6 +937,11 @@ impl EventTranslator {
 
     pub(crate) fn is_done(&self) -> bool {
         self.finished
+    }
+
+    /// Whether the local refusal limit stopped the stream. A resend cannot satisfy it.
+    pub(crate) fn exceeded_refusal_limit(&self) -> bool {
+        self.refusal_bytes > MAX_REFUSAL_BYTES
     }
 
     fn finalize_into(

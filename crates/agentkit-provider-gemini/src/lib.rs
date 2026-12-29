@@ -707,17 +707,27 @@ impl ReplayRequest {
         &self,
         cause: LoopError,
         retry_cause: RetryCause,
+        hint: Option<Duration>,
     ) -> Result<(BodyStream, TruncatedStreamDetector), LoopError> {
         let Some(retry_number) = self.reserve_retry() else {
             if let Ok(mut tracker) = self.tracker.lock() {
                 tracker.note_failure(&cause);
+                tracker.retry_after = hint;
             }
             return Err(local_error(ProviderFailureReason::RetryExhausted));
         };
-        let delay = self.retry_delay(retry_number, None);
+        let delay = self.retry_delay(retry_number, hint);
         self.client
             .observe_retry(self.started, retry_number, delay, retry_cause);
         self.wait_for_retry_delay(&cause, delay).await?;
+        if cause
+            .provider_failure()
+            .is_some_and(|failure| failure.upstream.http_status == Some(401))
+        {
+            // The stream rejected the cached grant, so replace it before resending.
+            let rejected = self.authentication_attempt().await?;
+            self.authenticate(Some(&rejected)).await?;
+        }
         let response = self.open_response().await?;
         if !response.status().is_success() {
             return Err(self.rejection_error(response).await);
@@ -1126,6 +1136,7 @@ async fn next_streaming_event(
             cancellation,
         )
         .await?;
+        let mut hint = None;
         let failure = match chunk {
             Ok(Some(bytes)) => {
                 state.attempt_bytes = state.attempt_bytes.saturating_add(bytes.len());
@@ -1145,8 +1156,14 @@ async fn next_streaming_event(
                             state
                                 .translator
                                 .handle_into(sse, &mut state.pending)
-                                .map(|_| ())
+                                .inspect_err(|_| hint = gemini_retry_hint(&sse.data))
                         })
+                    })
+                    .and_then(|()| {
+                        if state.decoder.has_invalid_utf8() {
+                            return Err(local_error(ProviderFailureReason::Protocol));
+                        }
+                        Ok(())
                     });
                 match result {
                     Ok(()) => None,
@@ -1168,6 +1185,7 @@ async fn next_streaming_event(
                     }
                     Err(_) => return Err(local_error(ProviderFailureReason::Protocol)),
                 };
+                let mut tail_error = None;
                 for sse in tail_events {
                     let trimmed = sse.data.trim();
                     if !trimmed.is_empty()
@@ -1178,14 +1196,23 @@ async fn next_streaming_event(
                         truncated_tail = true;
                         break;
                     }
-                    state.translator.handle_into(&sse, &mut state.pending)?;
+                    if let Err(error) = state.translator.handle_into(&sse, &mut state.pending) {
+                        if !state.may_retry(&error) {
+                            return Err(error);
+                        }
+                        hint = gemini_retry_hint(&sse.data);
+                        tail_error = Some(error);
+                        break;
+                    }
                 }
 
                 let integrity_ok = state.integrity.finish();
                 let complete = !truncated_tail
                     && state.translator.saw_terminal_signal()
                     && integrity_ok.is_ok();
-                if complete {
+                if let Some(error) = tail_error {
+                    Some((error, RetryCause::ProviderFailure))
+                } else if complete {
                     state.translator.finalize_into(&mut state.pending);
                     None
                 } else {
@@ -1238,7 +1265,7 @@ async fn next_streaming_event(
         state.body = Box::pin(futures_util::stream::empty());
         let request = replay.clone();
         state.pending_replay = Some(Box::pin(async move {
-            request.replay_stream(failure, retry_cause).await
+            request.replay_stream(failure, retry_cause, hint).await
         }));
     }
 }
@@ -1556,6 +1583,64 @@ mod tests {
             .start_session(SessionConfig::new("s1").with_response_attempt_supersession())
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn completed_stream_with_trailing_invalid_utf8_is_never_repeated() {
+        let mut body = COMPLETE.to_vec();
+        body.push(0xff);
+        let client = Arc::new(SequenceClient::new(vec![ok_response(body.leak())]));
+        let mut session = resilient_session(client.clone(), true).await;
+        let mut turn = session
+            .begin_turn(sample_turn_request(), None)
+            .await
+            .unwrap();
+        while let Ok(Some(_)) = turn.next_event(None).await {}
+        assert_eq!(client.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn stream_errors_at_eof_and_in_records_keep_the_retry_hint() {
+        let error = r#"data: {"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"0.3s"}]}}"#;
+        for ending in ["", "\n\n"] {
+            let client = Arc::new(SequenceClient::new(vec![
+                ok_response(format!("{error}{ending}").leak().as_bytes()),
+                ok_response(COMPLETE),
+            ]));
+            let mut session = resilient_session(client.clone(), true).await;
+            let delays = Arc::new(Mutex::new(Vec::new()));
+            let captured = delays.clone();
+            session.set_retry_observer(Some(Arc::new(move |event| {
+                if let ProviderRetryEvent::Scheduled(progress) = event {
+                    captured.lock().unwrap().push(progress.next_delay);
+                }
+            })));
+            let mut turn = session
+                .begin_turn(sample_turn_request(), None)
+                .await
+                .unwrap();
+            while turn.next_event(None).await.unwrap().is_some() {}
+            assert_eq!(client.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(*delays.lock().unwrap(), [Duration::from_millis(300)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn in_stream_unauthorized_refreshes_the_rejected_grant() {
+        let client = Arc::new(SequenceClient::new(vec![
+            ok_response(b"data: {\"error\":{\"code\":401,\"status\":\"UNAUTHENTICATED\"}}\n\n"),
+            ok_response(COMPLETE),
+        ]));
+        let mut session = resilient_session(client.clone(), true).await;
+        session.authentication = Authentication::new(RefreshAuth(AtomicUsize::new(0)));
+        let mut turn = session
+            .begin_turn(sample_turn_request(), None)
+            .await
+            .unwrap();
+        while turn.next_event(None).await.unwrap().is_some() {}
+        let headers = client.captured_headers.lock().unwrap();
+        assert_eq!(headers.len(), 2);
+        assert_ne!(headers[0], headers[1]);
     }
 
     #[tokio::test]

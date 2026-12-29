@@ -174,7 +174,8 @@ enum TurnInner {
 }
 
 type ReplayFuture = BoxFuture<'static, Result<(BodyStream, TruncatedStreamDetector), LoopError>>;
-type StreamReplay = Box<dyn FnMut(RetryCause) -> ReplayFuture + Send>;
+type StreamReplay =
+    Box<dyn FnMut(RetryCause, Option<ProviderClassification>) -> ReplayFuture + Send>;
 
 struct StreamingState {
     body: BodyStream,
@@ -674,6 +675,30 @@ fn is_context_overflow(body: &[u8]) -> bool {
     })
 }
 
+/// Sanitized classification of an error frame, for failures reported after a retry.
+fn classify_error_frame(event: &sse::SseEvent) -> Option<ProviderClassification> {
+    let value: serde_json::Value = serde_json::from_str(&event.data).ok()?;
+    if event.name.as_deref() != Some("error") && value.get("error").is_none() {
+        return None;
+    }
+    let error = value.get("error").unwrap_or(&value);
+    let kind = |field: &str| {
+        error
+            .get(field)
+            .filter(|kind| kind.is_string())
+            .and_then(|kind| serde_json::from_value(kind.clone()).ok())
+            .unwrap_or_default()
+    };
+    Some(ProviderClassification {
+        code: kind("code"),
+        error_type: kind("type"),
+        http_status: value
+            .get("status_code")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|status| u16::try_from(status).ok()),
+    })
+}
+
 fn context_overflow(attempt: ProviderFailureReason, http_status: Option<u16>) -> LoopError {
     LoopError::ProviderFailure(Box::new(ProviderFailure {
         route: Default::default(),
@@ -852,10 +877,23 @@ impl InferenceRequest {
     async fn replay_stream(
         &self,
         cause: RetryCause,
+        upstream: Option<ProviderClassification>,
     ) -> Result<(BodyStream, TruncatedStreamDetector), LoopError> {
-        let retry_number = self.executor.reserve_retry().ok_or_else(|| {
-            LoopError::Provider("Cerebras stream failed and retry budget is exhausted".into())
-        })?;
+        let retry_number = self
+            .executor
+            .reserve_retry()
+            .ok_or_else(|| match upstream {
+                Some(upstream) => LoopError::ProviderFailure(Box::new(ProviderFailure {
+                    route: Default::default(),
+                    reason: ProviderFailureReason::RetryExhausted,
+                    last_attempt_reason: Some(ProviderFailureReason::ResponseFailed),
+                    upstream,
+                    accounting: Default::default(),
+                })),
+                None => LoopError::Provider(
+                    "Cerebras stream failed and retry budget is exhausted".into(),
+                ),
+            })?;
         self.executor
             .wait_before_retry(retry_number, cause)
             .await
@@ -974,11 +1012,11 @@ impl ModelSession for CerebrasSession {
                     let replay = config.resilience.as_ref().and_then(|resilience| {
                         (resilience.max_retries > 0).then(|| {
                             let inference_request = inference_request.clone();
-                            Box::new(move |cause| {
+                            Box::new(move |cause, upstream| {
                                 let inference_request = inference_request.clone();
-                                Box::pin(
-                                    async move { inference_request.replay_stream(cause).await },
-                                ) as BoxFuture<'static, _>
+                                Box::pin(async move {
+                                    inference_request.replay_stream(cause, upstream).await
+                                }) as BoxFuture<'static, _>
                             }) as StreamReplay
                         })
                     });
@@ -1203,6 +1241,7 @@ async fn next_streaming_event(
             cancellation,
         )
         .await?;
+        let mut upstream = None;
         let failure = match chunk {
             Ok(Some(bytes)) => {
                 integrity.observe(&bytes);
@@ -1217,6 +1256,7 @@ async fn next_streaming_event(
                             .handle_into(sse, pending)
                             .map(|_| ())
                             .map_err(|e| {
+                                upstream = classify_error_frame(sse);
                                 if is_context_overflow(sse.data.as_bytes()) {
                                     context_overflow(ProviderFailureReason::ResponseFailed, None)
                                 } else {
@@ -1276,7 +1316,7 @@ async fn next_streaming_event(
         };
         // Release the failed connection before waiting for another one.
         *body = Box::pin(futures_util::stream::empty());
-        *reopening = Some(reopen(cause));
+        *reopening = Some(reopen(cause, upstream));
     }
 }
 
@@ -2070,7 +2110,7 @@ mod tests {
         state.visible_output = true;
         state.allow_supersession = true;
         let mut started = false;
-        state.replay = Some(Box::new(move |_| {
+        state.replay = Some(Box::new(move |_, _| {
             assert!(!std::mem::replace(&mut started, true));
             Box::pin(async {
                 tokio::task::yield_now().await;
@@ -2193,7 +2233,7 @@ mod tests {
         ]));
         let replay_count = Arc::new(AtomicUsize::new(0));
         let count = replay_count.clone();
-        let replay: StreamReplay = Box::new(move |_| {
+        let replay: StreamReplay = Box::new(move |_, _| {
             count.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Err(LoopError::Provider("unexpected replay".into())) })
         });
@@ -2236,7 +2276,7 @@ mod tests {
         ))]));
         let replay_count = Arc::new(AtomicUsize::new(0));
         let count = replay_count.clone();
-        let replay: StreamReplay = Box::new(move |_| {
+        let replay: StreamReplay = Box::new(move |_, _| {
             count.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { unreachable!("non-transient errors must not replay") })
         });

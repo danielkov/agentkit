@@ -361,8 +361,9 @@ enum TurnInner {
 
 type Replacement = BoxFuture<'static, Result<(BodyStream, TruncatedStreamDetector), LoopError>>;
 /// Returns the typed error when an error frame reports a context overflow.
-type ContextOverflow = Arc<dyn Fn(&str) -> Option<LoopError> + Send + Sync>;
-type StreamReplay = Box<dyn FnMut(RetryCause) -> Replacement + Send>;
+type ContextOverflow = Arc<dyn Fn(&sse::SseEvent) -> Option<LoopError> + Send + Sync>;
+type StreamReplay =
+    Box<dyn FnMut(RetryCause, Option<ProviderClassification>) -> Replacement + Send>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StreamRecovery {
@@ -467,6 +468,26 @@ fn transport_failure() -> LoopError {
         ProviderFailureReason::Transport,
         ProviderClassification::default(),
     )
+}
+
+/// Sanitized classification of an error frame, for failures reported after a retry.
+fn classify_error_frame(sse: &sse::SseEvent) -> Option<ProviderClassification> {
+    let value: Value = serde_json::from_str(&sse.data).ok()?;
+    if sse.name.as_deref() != Some("error") && value.get("error").is_none() {
+        return None;
+    }
+    let mut upstream = classify_rejection(&value, StatusCode::OK);
+    upstream.http_status = value
+        .get("status_code")
+        .and_then(Value::as_u64)
+        .and_then(|status| u16::try_from(status).ok());
+    // Only the provider hook may report a context overflow.
+    for kind in [&mut upstream.code, &mut upstream.error_type] {
+        if *kind == UpstreamErrorKind::ContextLengthExceeded {
+            *kind = UpstreamErrorKind::Unknown;
+        }
+    }
+    Some(upstream)
 }
 
 fn classify_rejection(value: &Value, status: StatusCode) -> ProviderClassification {
@@ -999,9 +1020,17 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
     async fn replay_stream(
         &self,
         cause: RetryCause,
+        upstream: Option<ProviderClassification>,
     ) -> Result<(BodyStream, TruncatedStreamDetector), LoopError> {
-        let retry_number = self.reserve_retry().ok_or_else(|| {
-            LoopError::Provider("completions stream retry budget is exhausted".into())
+        let retry_number = self.reserve_retry().ok_or_else(|| match upstream {
+            Some(upstream) => LoopError::ProviderFailure(Box::new(ProviderFailure {
+                route: ProviderRoute::Unknown,
+                reason: ProviderFailureReason::RetryExhausted,
+                last_attempt_reason: Some(ProviderFailureReason::ResponseFailed),
+                upstream,
+                accounting: RetryAccounting::default(),
+            })),
+            None => LoopError::Provider("completions stream retry budget is exhausted".into()),
         })?;
         self.wait_before_retry(retry_number, None, cause).await?;
         let response = self.open_response().await?;
@@ -1112,10 +1141,11 @@ impl<P: CompletionsProvider + 'static> ModelSession for CompletionsSession<P> {
                     let replay = self.resilience.as_ref().and_then(|config| {
                         (config.max_retries > 0).then(|| {
                             let replay_request = replay_request.clone();
-                            Box::new(move |cause| {
+                            Box::new(move |cause, upstream| {
                                 let replay_request = replay_request.clone();
-                                Box::pin(async move { replay_request.replay_stream(cause).await })
-                                    as BoxFuture<'static, _>
+                                Box::pin(async move {
+                                    replay_request.replay_stream(cause, upstream).await
+                                }) as BoxFuture<'static, _>
                             }) as StreamReplay
                         })
                     });
@@ -1123,12 +1153,20 @@ impl<P: CompletionsProvider + 'static> ModelSession for CompletionsSession<P> {
                         && self.client.retries_all_rejections())
                     .then(|| {
                         let provider = provider.clone();
-                        Arc::new(move |body: &str| {
+                        Arc::new(move |sse: &sse::SseEvent| {
                             // Provider hooks identify context overflows on 400s.
-                            provider
-                                .preprocess_response(StatusCode::BAD_REQUEST, body)
-                                .err()
-                                .filter(LoopError::is_context_length_exceeded)
+                            let inspect = |body: &str| {
+                                provider
+                                    .preprocess_response(StatusCode::BAD_REQUEST, body)
+                                    .err()
+                                    .filter(LoopError::is_context_length_exceeded)
+                            };
+                            // They expect an envelope, which a named error frame may omit.
+                            inspect(&sse.data).or_else(|| {
+                                (sse.name.as_deref() == Some("error"))
+                                    .then(|| inspect(&format!(r#"{{"error":{}}}"#, sse.data)))
+                                    .flatten()
+                            })
                         }) as ContextOverflow
                     });
                     return Ok(CompletionsTurn::streaming(
@@ -1315,6 +1353,7 @@ async fn next_streaming_event(
             (*body, *integrity) = result?;
             *decoder = SseDecoder::new();
             *translator = EventTranslator::new();
+            pending.clear();
             *eof = false;
             if std::mem::take(visible_output) {
                 return Ok(Some(ModelTurnEvent::ResponseAttemptSuperseded));
@@ -1331,6 +1370,7 @@ async fn next_streaming_event(
         let chunk = idle_timer
             .next_chunk(body, *idle_timeout, deadline.as_ref())
             .await;
+        let mut upstream = None;
         let failure = match chunk {
             Ok(Some(bytes)) => {
                 integrity.observe(&bytes);
@@ -1345,9 +1385,10 @@ async fn next_streaming_event(
                             .handle_into(sse, postprocess, pending)
                             .map(|_| ())
                             .map_err(|e| {
+                                upstream = classify_error_frame(sse);
                                 retry_all
                                     .as_ref()
-                                    .and_then(|context_overflow| context_overflow(&sse.data))
+                                    .and_then(|context_overflow| context_overflow(sse))
                                     .unwrap_or_else(|| LoopError::Provider(e.to_string()))
                             })
                     })
@@ -1358,6 +1399,7 @@ async fn next_streaming_event(
                     Err(error)
                         if retry_all.is_none()
                             || translator.is_done()
+                            || translator.exceeded_refusal_limit()
                             || error.is_context_length_exceeded() =>
                     {
                         return Err(error);
@@ -1410,6 +1452,6 @@ async fn next_streaming_event(
         // Release a stalled connection before opening the replacement.
         *body = Box::pin(futures_util::stream::empty());
         // Keep the reservation and backoff alive if next_event is dropped.
-        *replacement = Some(replay(cause));
+        *replacement = Some(replay(cause, upstream));
     }
 }

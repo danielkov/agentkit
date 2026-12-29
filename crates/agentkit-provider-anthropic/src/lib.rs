@@ -214,7 +214,29 @@ impl AttemptHistory {
 
 type Replacement =
     BoxFuture<'static, Result<(BodyStream, TruncatedStreamDetector, AttemptHistory), LoopError>>;
-type StreamReplay = Box<dyn FnMut(RetryCause, Reason, AttemptHistory) -> Replacement + Send>;
+type StreamReplay = Box<
+    dyn FnMut(
+            RetryCause,
+            Reason,
+            AttemptHistory,
+            Option<agentkit_loop::ProviderClassification>,
+        ) -> Replacement
+        + Send,
+>;
+
+/// Sanitized classification of an error event, for failures reported after a retry.
+fn classify_error_event(data: &str) -> agentkit_loop::ProviderClassification {
+    let value = serde_json::from_str::<serde_json::Value>(data).unwrap_or_default();
+    let error_type = value
+        .pointer("/error/type")
+        .filter(|kind| kind.is_string())
+        .and_then(|kind| serde_json::from_value(kind.clone()).ok())
+        .unwrap_or_default();
+    agentkit_loop::ProviderClassification {
+        error_type,
+        ..Default::default()
+    }
+}
 
 // Only surface a retryable cause when the adapter has no policy of its own.
 fn transport_failure() -> LoopError {
@@ -719,10 +741,24 @@ impl ReplayRequest {
         cause: RetryCause,
         reason: Reason,
         mut history: AttemptHistory,
+        upstream: Option<agentkit_loop::ProviderClassification>,
     ) -> Result<(BodyStream, TruncatedStreamDetector, AttemptHistory), LoopError> {
         let retry_number = self.reserve_retry().ok_or_else(|| {
             self.retry_stopped(reason, history.last);
-            LoopError::Provider("Anthropic stream failed and retry budget is exhausted".into())
+            match upstream {
+                Some(upstream) => {
+                    LoopError::ProviderFailure(Box::new(agentkit_loop::ProviderFailure {
+                        route: Default::default(),
+                        reason: Reason::RetryExhausted,
+                        last_attempt_reason: Some(Reason::ResponseFailed),
+                        upstream,
+                        accounting: Default::default(),
+                    }))
+                }
+                None => LoopError::Provider(
+                    "Anthropic stream failed and retry budget is exhausted".into(),
+                ),
+            }
         })?;
         self.wait_before_retry(retry_number, cause, history.last)
             .await?;
@@ -808,10 +844,12 @@ impl ModelSession for AnthropicSession {
                     let replay = self.resilience.as_ref().and_then(|resilience| {
                         (resilience.max_retries > 0).then(|| {
                             let replay_request = replay_request.clone();
-                            Box::new(move |cause, reason, history| {
+                            Box::new(move |cause, reason, history, upstream| {
                                 let replay_request = replay_request.clone();
                                 Box::pin(async move {
-                                    replay_request.replay_stream(cause, reason, history).await
+                                    replay_request
+                                        .replay_stream(cause, reason, history, upstream)
+                                        .await
                                 }) as BoxFuture<'static, _>
                             }) as StreamReplay
                         })
@@ -1057,6 +1095,7 @@ async fn next_streaming_event(
             Err(error) => RetryCause::from_stream_error(error),
             _ => RetryCause::StreamInterrupted,
         };
+        let mut upstream = None;
         let failure = match chunk {
             Ok(Some(bytes)) => {
                 integrity.observe(&bytes);
@@ -1069,7 +1108,12 @@ async fn next_streaming_event(
                 let result = records.and_then(|records| {
                     records.iter().try_for_each(|sse| {
                         error_event = sse.name == "error";
-                        translator.handle_into(sse, pending).map(|_| ())
+                        translator
+                            .handle_into(sse, pending)
+                            .map(|_| ())
+                            .inspect_err(|_| {
+                                upstream = error_event.then(|| classify_error_event(&sse.data));
+                            })
                     })
                 });
                 match result {
@@ -1141,7 +1185,7 @@ async fn next_streaming_event(
         }
         // Release the failed connection before waiting for another one.
         *body = Box::pin(futures_util::stream::empty());
-        *replacement = Some(reopen(cause, reason, *history));
+        *replacement = Some(reopen(cause, reason, *history, upstream));
     }
 }
 
@@ -1928,7 +1972,7 @@ data: {"type":"error","error":{"type":"invalid_request_error","message":"prompt 
             unreachable!()
         };
         state.has_retry_policy = true;
-        state.replay = Some(Box::new(|_, _, _| {
+        state.replay = Some(Box::new(|_, _, _, _| {
             Box::pin(async {
                 tokio::task::yield_now().await;
                 Err(LoopError::Provider("replacement failed".into()))
@@ -2587,7 +2631,7 @@ data: {"type":"error","error":{"type":"invalid_request_error","message":"prompt 
         ]));
         let replay_count = Arc::new(AtomicUsize::new(0));
         let count = replay_count.clone();
-        let replay: StreamReplay = Box::new(move |_, _, _| {
+        let replay: StreamReplay = Box::new(move |_, _, _, _| {
             count.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Err(LoopError::Provider("unexpected replay".into())) })
         });
@@ -2632,7 +2676,7 @@ data: {"type":"error","error":{"type":"invalid_request_error","message":"prompt 
         ))]));
         let replay_count = Arc::new(AtomicUsize::new(0));
         let count = replay_count.clone();
-        let replay: StreamReplay = Box::new(move |_, _, _| {
+        let replay: StreamReplay = Box::new(move |_, _, _, _| {
             count.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { unreachable!("non-transient errors must not replay") })
         });
