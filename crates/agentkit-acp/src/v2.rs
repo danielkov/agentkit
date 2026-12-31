@@ -3387,6 +3387,15 @@ mod tests {
     }
 
     #[test]
+    fn five_pngs_fit_in_one_tool_update() {
+        let update = tool_result_update(
+            &crate::tests::five_png_result(),
+            wire::ToolCallStatus::Completed,
+        );
+        crate::tests::assert_png_update(&serde_json::to_vec(&update).unwrap());
+    }
+
+    #[test]
     fn v2_tool_updates_include_visible_text_structured_parts_and_files() {
         let outputs = [
             ToolOutput::text("plain text"),

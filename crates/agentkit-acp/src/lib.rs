@@ -1582,12 +1582,53 @@ fn tool_input_update(call_id: &agentkit_core::ToolCallId, input: Value) -> acp::
     )
 }
 
-fn tool_output_raw(output: &ToolOutput) -> Option<Value> {
+/// Builds ACP `rawOutput` for live or replayed tool updates. Inline bytes and
+/// unescaped base64 data URLs already carried by `content` are omitted. When
+/// media has metadata, keep typed references in the original slots. Each
+/// `acp-media:N` URI refers to the part at zero-based index N in this result.
+pub fn tool_output_raw(output: &ToolOutput) -> Option<Value> {
     match output {
         ToolOutput::Text(text) => Some(json!({ "text": text })),
         ToolOutput::Structured(value) => Some(value.clone()),
-        ToolOutput::Parts(parts) => serde_json::to_value(parts).ok(),
+        ToolOutput::Parts(parts) => {
+            let preserve_positions = parts
+                .iter()
+                .any(|part| matches!(part, Part::Media(media) if !media.metadata.is_empty()));
+            let mut raw = Vec::new();
+            for (index, part) in parts.iter().enumerate() {
+                if let Part::Media(media) = part
+                    && media_payload_in_content(&media.data)
+                {
+                    if !preserve_positions {
+                        continue;
+                    }
+                    let reference = MediaPart::new(
+                        media.modality,
+                        &media.mime_type,
+                        DataRef::uri(format!("acp-media:{index}")),
+                    )
+                    .with_metadata(media.metadata.clone());
+                    raw.push(serde_json::to_value(Part::Media(reference)).ok()?);
+                } else {
+                    raw.push(serde_json::to_value(part).ok()?);
+                }
+            }
+            // Even an empty array must replace any preceding progress output.
+            Some(Value::Array(raw))
+        }
         ToolOutput::Files(files) => serde_json::to_value(files).ok(),
+    }
+}
+
+fn media_payload_in_content(data: &DataRef) -> bool {
+    match data {
+        DataRef::InlineBytes(_) => true,
+        // Bare text may already be base64 (e.g. MCP). Keep it and escaped
+        // URLs unless the encoder forwards the encoded payload verbatim.
+        DataRef::InlineText(text) => data_url_parts(text).is_some_and(|(base64, payload)| {
+            base64 && !text.contains('#') && !payload.contains('%')
+        }),
+        DataRef::Uri(_) | DataRef::Handle(_) => false,
     }
 }
 
@@ -1752,13 +1793,18 @@ fn data_ref_base64_payload(data: &DataRef) -> String {
     }
 }
 
-fn data_url_base64_payload(text: &str) -> Option<String> {
+fn data_url_parts(text: &str) -> Option<(bool, &str)> {
     let data_url = text.strip_prefix("data:")?;
     let (metadata, payload) = data_url.split_once(',')?;
-    if metadata
+    let base64 = metadata
         .split(';')
-        .any(|segment| segment.eq_ignore_ascii_case("base64"))
-    {
+        .any(|segment| segment.eq_ignore_ascii_case("base64"));
+    Some((base64, payload))
+}
+
+fn data_url_base64_payload(text: &str) -> Option<String> {
+    let (base64, payload) = data_url_parts(text)?;
+    if base64 {
         Some(payload.to_string())
     } else {
         percent_decode(payload)
@@ -3176,6 +3222,122 @@ mod tests {
             finish_reason_to_stop_reason(&FinishReason::Error),
             Err(AcpRuntimeError::Loop(_))
         ));
+    }
+
+    #[test]
+    fn raw_output_omits_only_inline_media() {
+        let retained = vec![
+            Part::text("caption"),
+            Part::media(Modality::Image, "image/png", DataRef::inline_text("AQID")),
+            Part::media(
+                Modality::Image,
+                "image/png",
+                DataRef::inline_text("data:image/png;base64,AQID#fragment"),
+            ),
+            Part::media(
+                Modality::Binary,
+                "application/octet-stream",
+                DataRef::inline_text("data:application/octet-stream,%FF"),
+            ),
+            Part::media(
+                Modality::Binary,
+                "application/octet-stream",
+                DataRef::inline_text("data:application/octet-stream;base64,%2Fw%3D%3D"),
+            ),
+            Part::structured(json!({"width": 640, "data": "keep"})),
+            Part::media(
+                Modality::Image,
+                "image/png",
+                DataRef::uri("file:///image.png"),
+            ),
+            Part::file(DataRef::inline_text("file contents")),
+        ];
+        let audio = Part::media(Modality::Audio, "audio/wav", DataRef::inline_bytes([1, 2]));
+        assert_eq!(
+            tool_output_raw(&ToolOutput::parts(vec![audio.clone()])),
+            Some(json!([]))
+        );
+        let mut mixed = retained.clone();
+        mixed.insert(1, audio);
+        assert_eq!(
+            tool_output_raw(&ToolOutput::parts(mixed)),
+            Some(json!(retained))
+        );
+    }
+
+    #[test]
+    fn media_completion_replaces_progress_raw_output() {
+        let result = ToolResultPart::success(
+            agentkit_core::ToolCallId::new("call"),
+            ToolOutput::parts(vec![Part::media(
+                Modality::Image,
+                "image/png",
+                data_url_ref("image/png", "AQID"),
+            )]),
+        );
+        let update = serde_json::to_value(tool_result_update(&result)).unwrap();
+        assert_eq!(update["rawOutput"], json!([]));
+    }
+
+    #[test]
+    fn media_metadata_stays_in_its_original_slot_without_payloads() {
+        let mut second = MediaPart::new(Modality::Image, "image/png", DataRef::inline_bytes([2]));
+        second.metadata.insert("source".into(), json!("page-2"));
+        let output = ToolOutput::parts(vec![
+            Part::media(Modality::Image, "image/png", DataRef::inline_bytes([1])),
+            Part::Media(second),
+            Part::structured(json!({"count": 2})),
+        ]);
+        let raw = tool_output_raw(&output).unwrap();
+        assert_eq!(raw[1]["Media"]["metadata"]["source"], "page-2");
+        let parts: Vec<Part> = serde_json::from_value(raw).unwrap();
+        for (index, part) in parts[..2].iter().enumerate() {
+            assert!(
+                matches!(part, Part::Media(media) if media.data == DataRef::uri(format!("acp-media:{index}")))
+            );
+        }
+        assert_eq!(parts[2], Part::structured(json!({"count": 2})));
+    }
+
+    pub(crate) fn five_png_result() -> ToolResultPart {
+        // Five 8 MiB base64 payloads fit in one 64 MiB frame only once.
+        let payload = "A".repeat(8 * 1024 * 1024);
+        let mut parts = vec![Part::structured(json!({"count": 5}))];
+        parts.extend((0..5).map(|_| {
+            Part::media(
+                Modality::Image,
+                "image/png",
+                data_url_ref("image/png", &payload),
+            )
+        }));
+        ToolResultPart::success(
+            agentkit_core::ToolCallId::new("call"),
+            ToolOutput::parts(parts),
+        )
+    }
+
+    pub(crate) fn assert_png_update(bytes: &[u8]) {
+        assert!(bytes.len() < 64 * 1024 * 1024);
+        let update: Value = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(
+            update["rawOutput"],
+            json!([Part::structured(json!({"count": 5}))])
+        );
+        let content = update["content"].as_array().unwrap();
+        assert_eq!(content.len(), 6);
+        for item in &content[1..] {
+            assert_eq!(item["content"]["mimeType"], "image/png");
+            assert_eq!(
+                item["content"]["data"].as_str().unwrap().len(),
+                8 * 1024 * 1024
+            );
+        }
+    }
+
+    #[test]
+    fn five_pngs_fit_in_one_tool_update() {
+        let update = tool_result_update(&five_png_result());
+        assert_png_update(&serde_json::to_vec(&update).unwrap());
     }
 
     #[test]
