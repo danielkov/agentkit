@@ -1584,7 +1584,8 @@ fn tool_input_update(call_id: &agentkit_core::ToolCallId, input: Value) -> acp::
 
 /// Builds ACP `rawOutput` for live or replayed tool updates. Inline bytes and
 /// unescaped base64 data URLs already carried by `content` are omitted. When
-/// media has metadata, keep payload-free descriptors in their original slots.
+/// media has metadata, keep typed references in the original slots. Each
+/// `acp-media:N` URI refers to the part at zero-based index N in this result.
 pub fn tool_output_raw(output: &ToolOutput) -> Option<Value> {
     match output {
         ToolOutput::Text(text) => Some(json!({ "text": text })),
@@ -1594,17 +1595,20 @@ pub fn tool_output_raw(output: &ToolOutput) -> Option<Value> {
                 .iter()
                 .any(|part| matches!(part, Part::Media(media) if !media.metadata.is_empty()));
             let mut raw = Vec::new();
-            for part in parts {
+            for (index, part) in parts.iter().enumerate() {
                 if let Part::Media(media) = part
                     && media_payload_in_content(&media.data)
                 {
-                    if preserve_positions {
-                        raw.push(json!({ "Media": {
-                            "modality": media.modality,
-                            "mime_type": media.mime_type,
-                            "metadata": media.metadata,
-                        }}));
+                    if !preserve_positions {
+                        continue;
                     }
+                    let reference = MediaPart::new(
+                        media.modality,
+                        &media.mime_type,
+                        DataRef::uri(format!("acp-media:{index}")),
+                    )
+                    .with_metadata(media.metadata.clone());
+                    raw.push(serde_json::to_value(Part::Media(reference)).ok()?);
                 } else {
                     raw.push(serde_json::to_value(part).ok()?);
                 }
@@ -1621,9 +1625,9 @@ fn media_payload_in_content(data: &DataRef) -> bool {
         DataRef::InlineBytes(_) => true,
         // Bare text may already be base64 (e.g. MCP). Keep it and escaped
         // URLs unless the encoder forwards the encoded payload verbatim.
-        DataRef::InlineText(text) => {
-            data_url_parts(text).is_some_and(|(base64, payload)| base64 && !payload.contains('%'))
-        }
+        DataRef::InlineText(text) => data_url_parts(text).is_some_and(|(base64, payload)| {
+            base64 && !text.contains('#') && !payload.contains('%')
+        }),
         DataRef::Uri(_) | DataRef::Handle(_) => false,
     }
 }
@@ -3226,6 +3230,11 @@ mod tests {
             Part::text("caption"),
             Part::media(Modality::Image, "image/png", DataRef::inline_text("AQID")),
             Part::media(
+                Modality::Image,
+                "image/png",
+                DataRef::inline_text("data:image/png;base64,AQID#fragment"),
+            ),
+            Part::media(
                 Modality::Binary,
                 "application/octet-stream",
                 DataRef::inline_text("data:application/octet-stream,%FF"),
@@ -3277,12 +3286,17 @@ mod tests {
         let output = ToolOutput::parts(vec![
             Part::media(Modality::Image, "image/png", DataRef::inline_bytes([1])),
             Part::Media(second),
+            Part::structured(json!({"count": 2})),
         ]);
         let raw = tool_output_raw(&output).unwrap();
         assert_eq!(raw[1]["Media"]["metadata"]["source"], "page-2");
-        for part in raw.as_array().unwrap() {
-            assert!(part["Media"].get("data").is_none());
+        let parts: Vec<Part> = serde_json::from_value(raw).unwrap();
+        for (index, part) in parts[..2].iter().enumerate() {
+            assert!(
+                matches!(part, Part::Media(media) if media.data == DataRef::uri(format!("acp-media:{index}")))
+            );
         }
+        assert_eq!(parts[2], Part::structured(json!({"count": 2})));
     }
 
     pub(crate) fn five_png_result() -> ToolResultPart {
