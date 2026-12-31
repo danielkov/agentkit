@@ -3627,3 +3627,55 @@ async fn abandoned_copy_upgrade_is_still_counted() {
     assert_eq!(turn.context.tracker.snapshot().attempts, 2);
     peer.join().unwrap();
 }
+
+#[tokio::test]
+async fn expired_copy_leaves_the_retry_to_a_fresh_request() {
+    let (endpoint, peer) = server(|listener| {
+        let mut first = socket(&listener);
+        receive(&mut first);
+        let mut second = socket(&listener);
+        receive(&mut second);
+        let mut third = socket(&listener);
+        receive(&mut third);
+        answer(&mut third, "resp-1", "retry");
+    });
+    let cfg =
+        retryable_hedge_config(&endpoint).with_progress_timeouts(Some(HEDGE * 4), Some(HEDGE * 4));
+    let mut session = hedge_session(cfg).await;
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    assert!(
+        tokio::time::timeout(HEDGE * 2, turn.next_event(None))
+            .await
+            .is_err()
+    );
+    // Both limits pass while nobody polls.
+    tokio::time::sleep(HEDGE * 5).await;
+    answered_by(&drain(&mut turn).await.unwrap(), "retry");
+    assert_eq!(turn.context.retries, 1);
+    peer.join().unwrap();
+}
+
+#[tokio::test]
+async fn dropped_polls_do_not_restart_the_originals_idle_window() {
+    const IDLE: Duration = Duration::from_millis(600);
+    let (endpoint, peer) = server(|listener| {
+        let mut first = socket(&listener);
+        receive(&mut first);
+        let mut second = socket(&listener);
+        receive(&mut second);
+        closed_by_client(&mut first);
+    });
+    let mut cfg = hedge_config(&endpoint);
+    cfg.resilience.as_mut().unwrap().stream_idle_timeout = Some(IDLE);
+    let mut session = hedge_session(cfg).await;
+    let start = Instant::now();
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    // The first poll lasts until the copy is open. Later ones are dropped early.
+    let mut poll = HEDGE * 2;
+    while let Err(_dropped) = tokio::time::timeout(poll, turn.next_event(None)).await {
+        assert!(start.elapsed() < IDLE * 2, "idle window restarted");
+        poll = HEDGE / 2;
+    }
+    assert!(start.elapsed() >= IDLE);
+    peer.join().unwrap();
+}

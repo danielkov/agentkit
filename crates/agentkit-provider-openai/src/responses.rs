@@ -795,7 +795,13 @@ impl OpenAIResponsesTurn {
             self.interrupted_operation = None;
             self.advance_hedge(step)?;
         }
-        if self.hedge.is_none() {
+        // Both can run out before a poll. Spend the retry on a fresh request then.
+        if self
+            .hedge
+            .as_mut()
+            .is_none_or(|hedge| hedge.is_expired(&self.context.config))
+        {
+            self.hedge = None;
             return Ok(false);
         }
         self.context
@@ -954,8 +960,12 @@ impl OpenAIResponsesTurn {
                         self.hedge = Some(Hedge::open(&self.context)?);
                     }
                 }
-                // Hedging interrupts this read. That must not extend its idle window.
-                let idle_from = attempt.idle_from.take().unwrap_or_else(Instant::now);
+                // Hedging interrupts this read, and the caller may drop it. Once a copy is
+                // open, neither may extend the idle window: only a frame starts a new one.
+                let idle_from = attempt.idle_from.unwrap_or_else(Instant::now);
+                if self.hedge.is_some() {
+                    attempt.idle_from = Some(idle_from);
+                }
                 let idle_timeout =
                     idle_timeout.map(|limit| limit.saturating_sub(idle_from.elapsed()));
                 let timeout = [idle_timeout, remaining, attempt_remaining, stall_remaining]
@@ -990,7 +1000,10 @@ impl OpenAIResponsesTurn {
                     };
                     match cancellable(raced, cancellation).await {
                         Err(error) => Err(error),
-                        Ok(Either::Left(chunk)) => Ok(chunk),
+                        Ok(Either::Left(chunk)) => {
+                            attempt.idle_from = None;
+                            Ok(chunk)
+                        }
                         Ok(Either::Right(step)) => {
                             attempt.idle_from = Some(idle_from);
                             if let Some(step) = step {

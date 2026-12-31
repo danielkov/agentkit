@@ -110,20 +110,7 @@ impl Hedge {
         match &mut self.stage {
             Stage::Opening(opening) => HedgeStep::Opened(opening.await),
             Stage::Live(attempt) => {
-                let idle_from = attempt.idle_from.unwrap_or_else(Instant::now);
-                let timeout = [
-                    config
-                        .idle_timeout()
-                        .map(|limit| limit.saturating_sub(idle_from.elapsed())),
-                    attempt
-                        .deadline
-                        .as_ref()
-                        .map(|limit| limit.budget.saturating_sub(limit.started_at.elapsed())),
-                    attempt.stall_remaining(config),
-                ]
-                .into_iter()
-                .flatten()
-                .min();
+                let timeout = time_left(attempt, config);
                 HedgeStep::Read(
                     attempt
                         .body
@@ -159,6 +146,14 @@ impl Hedge {
         matches!(self.stage, Stage::Opening(_))
     }
 
+    /// Whether an open copy has run out of its own time, noticed or not.
+    pub(super) fn is_expired(&mut self, config: &OpenAIResponsesConfig) -> bool {
+        match &mut self.stage {
+            Stage::Opening(_) => false,
+            Stage::Live(attempt) => time_left(attempt, config).is_some_and(|left| left.is_zero()),
+        }
+    }
+
     pub(super) fn has_advanced(&self) -> bool {
         matches!(&self.stage, Stage::Live(attempt) if attempt.decoder.state.progress > ACCEPTED)
     }
@@ -183,4 +178,21 @@ impl Hedge {
 /// The original answered, so its copy is no longer needed.
 pub(super) fn original_advanced(attempt: &LiveAttempt) -> bool {
     attempt.progress > ACCEPTED
+}
+
+fn time_left(attempt: &mut LiveAttempt, config: &OpenAIResponsesConfig) -> Option<Duration> {
+    let idle_from = attempt.idle_from.unwrap_or_else(Instant::now);
+    [
+        config
+            .idle_timeout()
+            .map(|limit| limit.saturating_sub(idle_from.elapsed())),
+        attempt
+            .deadline
+            .as_ref()
+            .map(|limit| limit.budget.saturating_sub(limit.started_at.elapsed())),
+        attempt.stall_remaining(config),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
 }
