@@ -3168,3 +3168,514 @@ fn zeroizing_value_scrubs_full_payload_tree() {
     zeroize_value(&mut value);
     assert!(value.is_null());
 }
+
+const HEDGE: Duration = Duration::from_millis(100);
+
+fn hedge_config(endpoint: &str) -> OpenAIResponsesConfig {
+    let mut cfg = stall_config(endpoint)
+        .with_progress_timeouts(Some(WAIT), Some(WAIT))
+        .with_hedge_delay(Some(HEDGE));
+    cfg.resilience.as_mut().unwrap().max_retries = 0;
+    cfg
+}
+async fn hedge_session(cfg: OpenAIResponsesConfig) -> OpenAIResponsesSession {
+    OpenAIResponsesAdapter::new(cfg)
+        .unwrap()
+        .start_session(SessionConfig::new("session"))
+        .await
+        .unwrap()
+}
+// What a stuck response sends: accepted, in progress, then nothing but pings.
+fn stuck(ws: &mut Socket) {
+    created(ws);
+    ws.send(Message::Text(
+        r#"{"type":"response.in_progress","sequence_number":2,"response":{"id":"stalled"}}"#.into(),
+    ))
+    .unwrap();
+}
+fn ping_for(ws: &mut Socket, wait: Duration) {
+    let start = Instant::now();
+    while start.elapsed() < wait {
+        ws.send(Message::Ping(vec![1].into())).unwrap();
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+fn closed_by_client(ws: &mut Socket) {
+    let start = Instant::now();
+    while let Ok(message) = ws.read() {
+        assert!(!message.is_text(), "client reused a losing socket");
+    }
+    // A read timeout also ends the loop.
+    assert!(start.elapsed() < WAIT / 2, "client kept a losing socket");
+}
+fn retryable_hedge_config(endpoint: &str) -> OpenAIResponsesConfig {
+    let mut cfg = hedge_config(endpoint);
+    cfg.resilience.as_mut().unwrap().max_retries = 1;
+    cfg
+}
+fn answered_by(events: &[ModelTurnEvent], text: &str) {
+    let chunks: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            ModelTurnEvent::Delta(Delta::AppendText { chunk, .. }) if chunk != "brief" => {
+                Some(chunk.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(chunks, [text]);
+}
+fn answer(ws: &mut Socket, id: &str, text: &str) {
+    for line in SUCCESS
+        .replace("resp-1", id)
+        .replace("hello", text)
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+    {
+        ws.send(Message::Text(line.into())).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn stuck_response_is_answered_by_a_concurrent_copy_whose_socket_is_reused() {
+    for accepted in [true, false] {
+        let (endpoint, peer) = server(move |listener| {
+            let mut first = socket(&listener);
+            let original = receive(&mut first);
+            if accepted {
+                stuck(&mut first);
+            }
+            ping_for(&mut first, HEDGE / 2);
+            let mut second = socket(&listener);
+            assert_eq!(receive(&mut second), original);
+            // Both requests are open here: the original is still being read.
+            ping_for(&mut first, HEDGE);
+            answer(&mut second, "resp-copy", "copy");
+            closed_by_client(&mut first);
+            receive(&mut second);
+            answer(&mut second, "resp-next", "next");
+            no_connection_within(&listener, HEDGE * 3);
+        });
+        let mut session = hedge_session(hedge_config(&endpoint)).await;
+        let start = Instant::now();
+        let mut turn = session.begin_turn(request(), None).await.unwrap();
+        answered_by(&drain(&mut turn).await.unwrap(), "copy");
+        assert!(start.elapsed() >= HEDGE);
+        assert_eq!(turn.context.tracker.snapshot().attempts, 2);
+        assert_eq!(turn.context.retries, 0);
+        let mut next = session.begin_turn(request(), None).await.unwrap();
+        answered_by(&drain(&mut next).await.unwrap(), "next");
+        peer.join().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn quiet_original_that_answers_first_wins_and_closes_the_copy() {
+    let (endpoint, peer) = server(|listener| {
+        let mut first = socket(&listener);
+        receive(&mut first);
+        stuck(&mut first);
+        let mut second = socket(&listener);
+        receive(&mut second);
+        // Being accepted is not an answer.
+        stuck(&mut second);
+        thread::sleep(HEDGE);
+        for line in SUCCESS
+            .replace("resp-1", "stalled")
+            .replace("hello", "original")
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .skip(1)
+        {
+            let mut event: Value = serde_json::from_str(line).unwrap();
+            event["sequence_number"] = json!(event["sequence_number"].as_u64().unwrap() + 1);
+            first.send(Message::Text(event.to_string().into())).unwrap();
+        }
+        closed_by_client(&mut second);
+        no_connection_within(&listener, HEDGE * 2);
+    });
+    let mut session = hedge_session(hedge_config(&endpoint)).await;
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    answered_by(&drain(&mut turn).await.unwrap(), "original");
+    peer.join().unwrap();
+}
+
+#[tokio::test]
+async fn failed_copy_leaves_the_original_running() {
+    for failure in ["rejected", "closed", "error"] {
+        let (endpoint, peer) = server(move |listener| {
+            let mut first = socket(&listener);
+            receive(&mut first);
+            if failure == "rejected" {
+                let (headers, _) = http(&listener, "403 Forbidden", "");
+                assert!(headers.starts_with("GET "));
+            } else {
+                let mut second = socket(&listener);
+                receive(&mut second);
+                if failure == "error" {
+                    second
+                        .send(Message::Text(
+                            r#"{"type":"error","status":429,"error":{"type":"rate_limit_error"}}"#
+                                .into(),
+                        ))
+                        .unwrap();
+                    closed_by_client(&mut second);
+                }
+            }
+            // One copy per response, even after it failed.
+            no_connection_within(&listener, HEDGE * 3);
+            answer(&mut first, "resp-1", "original");
+        });
+        let mut session = hedge_session(hedge_config(&endpoint)).await;
+        let mut turn = session.begin_turn(request(), None).await.unwrap();
+        answered_by(&drain(&mut turn).await.unwrap(), "original");
+        peer.join().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn original_that_stalls_out_hands_over_to_its_waiting_copy() {
+    let (endpoint, peer) = server(|listener| {
+        let mut first = socket(&listener);
+        receive(&mut first);
+        stuck(&mut first);
+        let mut second = socket(&listener);
+        receive(&mut second);
+        stuck(&mut second);
+        // Only the original has reached its limit when the client closes it.
+        closed_by_client(&mut first);
+        for line in SUCCESS
+            .replace("resp-1", "stalled")
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .skip(1)
+        {
+            let mut event: Value = serde_json::from_str(line).unwrap();
+            event["sequence_number"] = json!(event["sequence_number"].as_u64().unwrap() + 1);
+            second
+                .send(Message::Text(event.to_string().into()))
+                .unwrap();
+        }
+    });
+    let mut cfg = hedge_config(&endpoint)
+        .with_progress_timeouts(Some(STALL), Some(STALL))
+        .with_hedge_delay(Some(STALL - Duration::from_millis(50)));
+    cfg.resilience.as_mut().unwrap().max_retries = 1;
+    let mut session = hedge_session(cfg).await;
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    finished(&drain(&mut turn).await.unwrap());
+    assert_eq!(turn.context.retries, 1);
+    assert_eq!(turn.context.tracker.snapshot().attempts, 2);
+    peer.join().unwrap();
+}
+
+#[tokio::test]
+async fn copies_are_opt_in_and_skip_visible_output_and_stored_requests() {
+    for case in ["default", "visible", "stored"] {
+        let (endpoint, peer) = server(move |listener| {
+            let mut ws = socket(&listener);
+            receive(&mut ws);
+            let mut lines: Vec<_> = SUCCESS
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .collect();
+            if case == "visible" {
+                for line in lines.drain(..4) {
+                    ws.send(Message::Text(line.into())).unwrap();
+                }
+            }
+            no_connection_within(&listener, HEDGE * 3);
+            for line in lines {
+                ws.send(Message::Text(line.into())).unwrap();
+            }
+        });
+        let mut cfg = hedge_config(&endpoint);
+        match case {
+            "default" => cfg.hedge_delay = private_config(&endpoint).hedge_delay,
+            "stored" => cfg.request_policy.store = Some(true),
+            _ => {}
+        }
+        let mut session = hedge_session(cfg).await;
+        let mut turn = session.begin_turn(request(), None).await.unwrap();
+        finished(&drain(&mut turn).await.unwrap());
+        peer.join().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn cancelling_closes_both_copies() {
+    let (endpoint, peer) = server(|listener| {
+        let mut first = socket(&listener);
+        receive(&mut first);
+        let mut second = socket(&listener);
+        receive(&mut second);
+        closed_by_client(&mut first);
+        closed_by_client(&mut second);
+    });
+    let mut session = hedge_session(hedge_config(&endpoint)).await;
+    let controller = agentkit_core::CancellationController::new();
+    let cancellation = TurnCancellation::new(controller.handle());
+    let mut turn = session
+        .begin_turn(request(), Some(&cancellation))
+        .await
+        .unwrap();
+    let stop = thread::spawn(move || {
+        thread::sleep(HEDGE * 3);
+        controller.interrupt();
+    });
+    let error = turn.next_event(Some(&cancellation)).await.unwrap_err();
+    assert!(matches!(error, LoopError::Cancelled));
+    stop.join().unwrap();
+    peer.join().unwrap();
+}
+
+#[tokio::test]
+async fn copy_past_its_own_limits_is_closed_while_the_original_runs() {
+    for limit in ["progress", "idle"] {
+        let (endpoint, peer) = server(move |listener| {
+            let mut first = socket(&listener);
+            receive(&mut first);
+            stuck(&mut first);
+            let mut second = socket(&listener);
+            receive(&mut second);
+            // Frames on the original must not extend the copy's idle window.
+            let mut pinging = first;
+            let pings = thread::spawn(move || {
+                ping_for(&mut pinging, HEDGE * 6);
+                pinging
+            });
+            closed_by_client(&mut second);
+            let mut first = pings.join().unwrap();
+            first
+                .send(Message::Text(
+                    json!({"type":"response.failed","sequence_number":3,"response":{"id":"stalled","error":{"code":"content_policy_violation"}}})
+                        .to_string()
+                        .into(),
+                ))
+                .unwrap();
+        });
+        let mut cfg = hedge_config(&endpoint);
+        if limit == "progress" {
+            cfg = cfg.with_progress_timeouts(Some(HEDGE * 3), Some(WAIT));
+        } else {
+            cfg.resilience.as_mut().unwrap().stream_idle_timeout = Some(HEDGE * 3);
+        }
+        let mut session = hedge_session(cfg).await;
+        let mut turn = session.begin_turn(request(), None).await.unwrap();
+        // The original's own ending proves that it outlived the copy.
+        let error = drain(&mut turn).await.unwrap_err();
+        assert_eq!(
+            error.provider_failure().unwrap().upstream.code,
+            UpstreamErrorKind::ContentPolicyViolation,
+            "{limit}"
+        );
+        peer.join().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn copy_takes_over_from_a_broken_original_without_a_third_request_or_backoff() {
+    for pending in [false, true] {
+        let (endpoint, peer) = server(move |listener| {
+            let mut first = socket(&listener);
+            receive(&mut first);
+            let stream = accept(&listener);
+            let mut second = if pending {
+                first.send(Message::Text("{malformed".into())).unwrap();
+                wait_for_close(&mut first, HEDGE);
+                let mut second = tungstenite::accept(stream).unwrap();
+                receive(&mut second);
+                second
+            } else {
+                let mut second = tungstenite::accept(stream).unwrap();
+                receive(&mut second);
+                created(&mut second);
+                thread::sleep(HEDGE / 2);
+                first.send(Message::Text("{malformed".into())).unwrap();
+                second
+            };
+            // A copy that took over is not copied again.
+            no_connection_within(&listener, HEDGE * 3);
+            if pending {
+                answer(&mut second, "resp-copy", "copy");
+            } else {
+                for line in SUCCESS
+                    .replace("resp-1", "stalled")
+                    .replace("hello", "copy")
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .skip(1)
+                {
+                    second.send(Message::Text(line.into())).unwrap();
+                }
+            }
+        });
+        let mut cfg = retryable_hedge_config(&endpoint);
+        let resilience = cfg.resilience.as_mut().unwrap();
+        resilience.initial_backoff = WAIT;
+        resilience.max_backoff = WAIT;
+        let mut session = hedge_session(cfg).await;
+        let delays = Arc::new(Mutex::new(Vec::new()));
+        let seen = delays.clone();
+        session.set_retry_observer(Some(Arc::new(move |event: ProviderRetryEvent| {
+            if let ProviderRetryEvent::Scheduled(progress) = event {
+                seen.lock().unwrap().push(progress.next_delay);
+            }
+        })));
+        let mut turn = session.begin_turn(request(), None).await.unwrap();
+        answered_by(&drain(&mut turn).await.unwrap(), "copy");
+        assert_eq!(*delays.lock().unwrap(), [Duration::ZERO]);
+        assert_eq!(turn.context.retries, 1);
+        peer.join().unwrap();
+    }
+}
+// The client may keep the socket while it waits for a pending copy to open.
+fn wait_for_close(ws: &mut Socket, wait: Duration) {
+    ws.get_ref().set_read_timeout(Some(wait)).unwrap();
+    let _ = ws.read();
+}
+
+#[tokio::test]
+async fn failed_copy_does_not_restart_the_originals_idle_window() {
+    const IDLE: Duration = Duration::from_secs(1);
+    let (endpoint, peer) = server(|listener| {
+        let mut first = socket(&listener);
+        receive(&mut first);
+        let copy = accept(&listener);
+        thread::sleep(IDLE - HEDGE * 3);
+        drop(copy);
+        closed_by_client(&mut first);
+    });
+    let mut cfg = hedge_config(&endpoint);
+    cfg.resilience.as_mut().unwrap().stream_idle_timeout = Some(IDLE);
+    let mut session = hedge_session(cfg).await;
+    let start = Instant::now();
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    drain(&mut turn).await.unwrap_err();
+    assert!(start.elapsed() >= IDLE);
+    assert!(start.elapsed() < IDLE + IDLE / 2, "{:?}", start.elapsed());
+    peer.join().unwrap();
+}
+
+#[tokio::test]
+async fn discarded_copy_does_not_spend_the_originals_wire_budget() {
+    let (endpoint, peer) = server(|listener| {
+        let mut first = socket(&listener);
+        receive(&mut first);
+        let mut second = socket(&listener);
+        receive(&mut second);
+        // Each frame fits, but together they exceed the turn's budget.
+        for size in [SUCCESS.len() / 2, SUCCESS.len() * 19 / 10] {
+            let padding = "x".repeat(size);
+            second
+                .send(Message::Text(
+                    json!({"type":"keepalive","padding":padding})
+                        .to_string()
+                        .into(),
+                ))
+                .unwrap();
+        }
+        closed_by_client(&mut second);
+        answer(&mut first, "resp-1", "original");
+    });
+    let mut cfg = hedge_config(&endpoint);
+    cfg.limits.max_wire_bytes = SUCCESS.len() * 2;
+    cfg.limits.max_attempt_bytes = SUCCESS.len() * 2;
+    cfg.limits.max_text_bytes = SUCCESS.len() * 2;
+    let mut session = hedge_session(cfg).await;
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    answered_by(&drain(&mut turn).await.unwrap(), "original");
+    peer.join().unwrap();
+}
+
+#[tokio::test]
+async fn credential_refresh_closes_the_copy_with_the_old_credentials() {
+    let (endpoint, peer) = server(|listener| {
+        let mut first = socket(&listener);
+        receive(&mut first);
+        let mut second = socket(&listener);
+        receive(&mut second);
+        first
+            .send(Message::Text(
+                r#"{"type":"error","status":401,"error":{"type":"authentication_error","code":"invalid_api_key"}}"#.into(),
+            ))
+            .unwrap();
+        closed_by_client(&mut second);
+        let mut refreshed = socket(&listener);
+        receive(&mut refreshed);
+        answer(&mut refreshed, "resp-1", "refreshed");
+    });
+    let cfg = retryable_hedge_config(&endpoint).with_authentication_provider(RefreshAuth);
+    let mut session = hedge_session(cfg).await;
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    answered_by(&drain(&mut turn).await.unwrap(), "refreshed");
+    peer.join().unwrap();
+}
+
+#[tokio::test]
+async fn abandoned_copy_upgrade_is_still_counted() {
+    let (endpoint, peer) = server(|listener| {
+        let mut first = socket(&listener);
+        receive(&mut first);
+        let _copy = accept(&listener);
+        thread::sleep(HEDGE);
+        answer(&mut first, "resp-1", "original");
+    });
+    let mut session = hedge_session(hedge_config(&endpoint)).await;
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    answered_by(&drain(&mut turn).await.unwrap(), "original");
+    assert_eq!(turn.context.tracker.snapshot().attempts, 2);
+    peer.join().unwrap();
+}
+
+#[tokio::test]
+async fn expired_copy_leaves_the_retry_to_a_fresh_request() {
+    let (endpoint, peer) = server(|listener| {
+        let mut first = socket(&listener);
+        receive(&mut first);
+        let mut second = socket(&listener);
+        receive(&mut second);
+        let mut third = socket(&listener);
+        receive(&mut third);
+        answer(&mut third, "resp-1", "retry");
+    });
+    let cfg =
+        retryable_hedge_config(&endpoint).with_progress_timeouts(Some(HEDGE * 4), Some(HEDGE * 4));
+    let mut session = hedge_session(cfg).await;
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    assert!(
+        tokio::time::timeout(HEDGE * 2, turn.next_event(None))
+            .await
+            .is_err()
+    );
+    // Both limits pass while nobody polls.
+    tokio::time::sleep(HEDGE * 5).await;
+    answered_by(&drain(&mut turn).await.unwrap(), "retry");
+    assert_eq!(turn.context.retries, 1);
+    peer.join().unwrap();
+}
+
+#[tokio::test]
+async fn dropped_polls_do_not_restart_the_originals_idle_window() {
+    const IDLE: Duration = Duration::from_millis(600);
+    let (endpoint, peer) = server(|listener| {
+        let mut first = socket(&listener);
+        receive(&mut first);
+        let mut second = socket(&listener);
+        receive(&mut second);
+        closed_by_client(&mut first);
+    });
+    let mut cfg = hedge_config(&endpoint);
+    cfg.resilience.as_mut().unwrap().stream_idle_timeout = Some(IDLE);
+    let mut session = hedge_session(cfg).await;
+    let start = Instant::now();
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    // The first poll lasts until the copy is open. Later ones are dropped early.
+    let mut poll = HEDGE * 2;
+    while let Err(_dropped) = tokio::time::timeout(poll, turn.next_event(None)).await {
+        assert!(start.elapsed() < IDLE * 2, "idle window restarted");
+        poll = HEDGE / 2;
+    }
+    assert!(start.elapsed() >= IDLE);
+    peer.join().unwrap();
+}

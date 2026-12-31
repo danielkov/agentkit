@@ -32,8 +32,10 @@ use serde_json::{Map, Value, json};
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
+mod hedge;
 mod retry;
 mod websocket;
+use hedge::{Hedge, HedgeStep};
 use retry::{RetryTracker, local_error, provider_error, stream_classification};
 
 const PUBLIC_ENDPOINT: &str = "https://api.openai.com/v1/responses";
@@ -152,6 +154,7 @@ pub struct OpenAIResponsesConfig {
     websocket_no_proxy: bool,
     first_progress_timeout: Option<Duration>,
     progress_gap_timeout: Option<Duration>,
+    hedge_delay: Option<Duration>,
 }
 
 impl fmt::Debug for OpenAIResponsesConfig {
@@ -165,6 +168,7 @@ impl fmt::Debug for OpenAIResponsesConfig {
             .field("websocket_no_proxy", &self.websocket_no_proxy)
             .field("first_progress_timeout", &self.first_progress_timeout)
             .field("progress_gap_timeout", &self.progress_gap_timeout)
+            .field("hedge_delay", &self.hedge_delay)
             .field("header_names", &self.headers.keys().collect::<Vec<_>>())
             .field("request_policy", &self.request_policy)
             .field("reasoning_effort", &self.reasoning_effort)
@@ -210,6 +214,7 @@ impl OpenAIResponsesConfig {
             websocket_no_proxy: false,
             first_progress_timeout: None,
             progress_gap_timeout: None,
+            hedge_delay: None,
         }
     }
 
@@ -239,6 +244,7 @@ impl OpenAIResponsesConfig {
             websocket_no_proxy: false,
             first_progress_timeout: None,
             progress_gap_timeout: None,
+            hedge_delay: None,
         }
     }
 
@@ -274,6 +280,14 @@ impl OpenAIResponsesConfig {
             .unwrap_or(DEFAULT_SETUP_TIMEOUT)
     }
 
+    /// The first-progress bound covers opening the attempt too (connecting, sending,
+    /// and waiting for response headers), not only the stream after it.
+    fn open_timeout(&self) -> Duration {
+        let setup = self.setup_timeout();
+        self.first_progress_timeout
+            .map_or(setup, |first| first.min(setup))
+    }
+
     /// Bounds an attempt by response progress rather than by raw traffic.
     ///
     /// `first` limits the wait from opening an attempt to its first progress event
@@ -293,6 +307,22 @@ impl OpenAIResponsesConfig {
     ) -> Self {
         self.first_progress_timeout = first;
         self.progress_gap_timeout = gap;
+        self
+    }
+
+    /// Sends a second copy of a WebSocket request that has produced nothing for `delay`.
+    ///
+    /// The copy uses its own connection while the original keeps running, because a
+    /// stuck response cannot be told apart from a model that is reasoning quietly.
+    /// The first one to advance answers the turn and the other is closed, so choose a
+    /// delay above the longest quiet period the model normally needs. Each response is
+    /// copied at most once, only before it has any output and only with `store: false`.
+    ///
+    /// Both copies may count against usage limits, and only the winner's usage is
+    /// reported. A failed copy is ignored. Disabled by default; use a delay below the
+    /// bounds of [`Self::with_progress_timeouts`], which still apply to each attempt.
+    pub fn with_hedge_delay(mut self, delay: Option<Duration>) -> Self {
+        self.hedge_delay = delay;
         self
     }
 
@@ -604,6 +634,7 @@ impl ModelSession for OpenAIResponsesSession {
 pub struct OpenAIResponsesTurn {
     context: ResponsesRequestContext,
     attempt: Option<LiveAttempt>,
+    hedge: Option<Hedge>,
     supersession_enabled: bool,
     attempt_output_emitted: bool,
     unclassified_retries: usize,
@@ -619,6 +650,7 @@ impl ModelTurn for OpenAIResponsesTurn {
         if !self.finished {
             self.finished = true;
             self.attempt = None;
+            self.hedge = None;
             self.context.websocket = None;
             let _ = self.context.tracker.finish(LoopError::Cancelled);
         }
@@ -647,6 +679,7 @@ impl ModelTurn for OpenAIResponsesTurn {
             Err(error) => {
                 self.finished = true;
                 self.attempt = None;
+                self.hedge = None;
                 self.context.websocket = None;
                 Err(self.context.tracker.finish(error))
             }
@@ -700,6 +733,7 @@ impl OpenAIResponsesTurn {
         let mut turn = Self {
             context,
             attempt: None,
+            hedge: None,
             supersession_enabled,
             attempt_output_emitted: false,
             unclassified_retries: 0,
@@ -713,6 +747,80 @@ impl OpenAIResponsesTurn {
             return Err(turn.context.tracker.finish(error));
         }
         Ok(turn)
+    }
+
+    fn advance_hedge(&mut self, step: HedgeStep) -> Result<(), LoopError> {
+        self.hedge = self
+            .hedge
+            .take()
+            .and_then(|hedge| hedge.apply(step, &mut self.context));
+        if self.hedge.as_ref().is_some_and(Hedge::has_advanced) {
+            self.promote_hedge()?;
+        }
+        Ok(())
+    }
+
+    /// Lets an open copy take over from a failed original, in place of a retry.
+    async fn hand_over(
+        &mut self,
+        failure: &AttemptFailure,
+        cancellation: Option<&TurnCancellation>,
+    ) -> Result<bool, LoopError> {
+        if self.hedge.is_none() {
+            return Ok(false);
+        }
+        let max_retries = self
+            .context
+            .config
+            .resilience
+            .as_ref()
+            .map_or(0, |config| config.max_retries);
+        // The copy carries the same credentials, so it cannot replace a rejected one.
+        let rejected = failure
+            .error
+            .provider_failure()
+            .is_some_and(|provider| rejects_credential(provider.upstream));
+        if rejected
+            || matches!(*failure.error, LoopError::Cancelled)
+            || self.context.retries >= max_retries
+            || deadline_remaining(self.context.deadline.as_ref()).is_err()
+        {
+            self.hedge = None;
+            return Ok(false);
+        }
+        if let Some(hedge) = self.hedge.as_mut().filter(|hedge| hedge.is_opening()) {
+            // As in `reopen`: a poll dropped here cannot resume the failed original.
+            self.interrupted_operation = Some(ProviderFailureReason::ReplayUnsafe);
+            let step = cancellable(hedge.step(&self.context.config), cancellation).await?;
+            self.interrupted_operation = None;
+            self.advance_hedge(step)?;
+        }
+        // Both can run out before a poll. Spend the retry on a fresh request then.
+        if self
+            .hedge
+            .as_mut()
+            .is_none_or(|hedge| hedge.is_expired(&self.context.config))
+        {
+            self.hedge = None;
+            return Ok(false);
+        }
+        self.context
+            .tracker
+            .scheduled(&failure.error, Duration::ZERO);
+        // Observers may request cancellation without re-entering this turn.
+        if cancelled(cancellation) {
+            return Err(LoopError::Cancelled);
+        }
+        self.context.retries += 1;
+        self.promote_hedge()?;
+        Ok(true)
+    }
+
+    fn promote_hedge(&mut self) -> Result<(), LoopError> {
+        if let Some(hedge) = self.hedge.take() {
+            self.attempt = Some(hedge.promote(&mut self.context)?);
+        }
+        Ok(())
     }
 
     async fn reopen(&mut self, cancellation: Option<&TurnCancellation>) -> Result<(), LoopError> {
@@ -785,6 +893,7 @@ impl OpenAIResponsesTurn {
                 && let Some(event) = self.attempt.as_mut().and_then(LiveAttempt::pop_event)
             {
                 self.attempt_output_emitted = true;
+                self.hedge = None;
                 if matches!(event, ModelTurnEvent::Finished(_)) {
                     self.finished = true;
                 }
@@ -839,6 +948,26 @@ impl OpenAIResponsesTurn {
                     .as_mut()
                     .expect("live attempt is open")
                     .stall_remaining(&self.context.config);
+                let attempt = self.attempt.as_mut().expect("live attempt is open");
+                let mut hedge_due = None;
+                if hedge::original_advanced(attempt) {
+                    self.hedge = None;
+                } else if self.hedge.is_none() {
+                    hedge_due = Hedge::due(&self.context, attempt);
+                    if hedge_due.is_some_and(|due| due.is_zero()) {
+                        hedge_due = None;
+                        attempt.hedged = true;
+                        self.hedge = Some(Hedge::open(&self.context)?);
+                    }
+                }
+                // Hedging interrupts this read, and the caller may drop it. Once a copy is
+                // open, neither may extend the idle window: only a frame starts a new one.
+                let idle_from = attempt.idle_from.unwrap_or_else(Instant::now);
+                if self.hedge.is_some() {
+                    attempt.idle_from = Some(idle_from);
+                }
+                let idle_timeout =
+                    idle_timeout.map(|limit| limit.saturating_sub(idle_from.elapsed()));
                 let timeout = [idle_timeout, remaining, attempt_remaining, stall_remaining]
                     .into_iter()
                     .flatten()
@@ -849,12 +978,40 @@ impl OpenAIResponsesTurn {
                         timeout: Duration::ZERO,
                     }))
                 } else {
-                    let attempt = self.attempt.as_mut().expect("live attempt is open");
-                    cancellable(
-                        attempt.body.next_chunk(timeout, &mut attempt.idle_timer),
-                        cancellation,
-                    )
-                    .await
+                    let hedge = &mut self.hedge;
+                    let side = async {
+                        match (hedge, hedge_due) {
+                            (Some(hedge), _) => Some(hedge.step(&self.context.config).await),
+                            (None, Some(due)) => {
+                                sleep(due).await;
+                                None
+                            }
+                            (None, None) => std::future::pending().await,
+                        }
+                    };
+                    let read = attempt.body.next_chunk(timeout, &mut attempt.idle_timer);
+                    let raced = async {
+                        futures_util::pin_mut!(read, side);
+                        // Polled first, the original wins a tie.
+                        match select(read, side).await {
+                            Either::Left((chunk, _)) => Either::Left(chunk),
+                            Either::Right((step, _)) => Either::Right(step),
+                        }
+                    };
+                    match cancellable(raced, cancellation).await {
+                        Err(error) => Err(error),
+                        Ok(Either::Left(chunk)) => {
+                            attempt.idle_from = None;
+                            Ok(chunk)
+                        }
+                        Ok(Either::Right(step)) => {
+                            attempt.idle_from = Some(idle_from);
+                            if let Some(step) = step {
+                                self.advance_hedge(step)?;
+                            }
+                            continue;
+                        }
+                    }
                 };
                 match chunk {
                     Err(error) => Err(nonretryable(error)),
@@ -911,44 +1068,11 @@ impl OpenAIResponsesTurn {
                             }
                         }
                     }
-                    Ok(Ok(Some(LiveChunk::Oversized))) => Err(local_failure(
-                        "Responses WebSocket message exceeds byte limit",
-                    )),
-                    // Receiving a control frame starts a new idle window, but does not
-                    // advance the decoder or reset an explicitly configured progress gap.
-                    Ok(Ok(Some(LiveChunk::Heartbeat(bytes)))) => charge_wire_bytes(
-                        &mut self.context.wire_bytes,
-                        bytes,
-                        self.context.config.limits.max_wire_bytes,
-                    )
-                    .and_then(|()| {
-                        let attempt = self.attempt.as_mut().expect("live attempt is open");
-                        attempt.decoder.charge_websocket_bytes(bytes)
-                    }),
-                    Ok(Ok(Some(LiveChunk::Data(chunk)))) => charge_wire_bytes(
-                        &mut self.context.wire_bytes,
-                        chunk.len(),
-                        self.context.config.limits.max_wire_bytes,
-                    )
-                    .and_then(|()| {
-                        let attempt = self.attempt.as_mut().expect("live attempt is open");
-                        attempt.truncated.observe(&chunk);
-                        match &mut attempt.body {
-                            LiveBody::Http(_) => attempt.decoder.push(&chunk),
-                            LiveBody::WebSocket(connection) => {
-                                let result = attempt.decoder.push_json_with_observer(
-                                    &chunk,
-                                    |kind, value, state| {
-                                        connection.observe_event(kind, value, state, &self.context);
-                                    },
-                                );
-                                if result.is_ok() && attempt.decoder.state.terminal {
-                                    attempt.eof = true;
-                                }
-                                result
-                            }
-                        }
-                    }),
+                    Ok(Ok(Some(chunk))) => self
+                        .attempt
+                        .as_mut()
+                        .expect("live attempt is open")
+                        .receive(chunk, &mut self.context),
                     Ok(Ok(None)) => {
                         let attempt = self.attempt.as_mut().expect("live attempt is open");
                         attempt.eof = true;
@@ -969,6 +1093,9 @@ impl OpenAIResponsesTurn {
                     return Err(local_error(ProviderFailureReason::ReplayUnsafe));
                 }
                 self.context.note_failure(&failure)?;
+                if self.hand_over(&failure, cancellation).await? {
+                    continue;
+                }
                 let websocket = self
                     .attempt
                     .as_ref()
@@ -3626,14 +3753,16 @@ fn charge_wire_bytes(
     count: usize,
     limit: usize,
 ) -> Result<(), AttemptFailure> {
-    *wire_bytes = wire_bytes
+    let total = wire_bytes
         .checked_add(count)
         .ok_or_else(|| local_failure("Responses wire-byte count overflowed"))?;
-    if *wire_bytes > limit {
+    if total > limit {
         return Err(local_failure(
             "Responses logical turn exceeds configured wire-byte limit",
         ));
     }
+    // A rejected frame is not charged: a discarded copy must not spend the original's budget.
+    *wire_bytes = total;
     Ok(())
 }
 
@@ -3709,6 +3838,9 @@ struct LiveAttempt {
     closed: bool,
     progress: u64,
     progress_at: Instant,
+    /// Start of the current idle window, when reading was interrupted within it.
+    idle_from: Option<Instant>,
+    hedged: bool,
 }
 
 impl LiveAttempt {
@@ -3727,6 +3859,45 @@ impl LiveAttempt {
             closed: false,
             progress: 0,
             progress_at: Instant::now(),
+            idle_from: None,
+            hedged: false,
+        }
+    }
+
+    fn receive(
+        &mut self,
+        chunk: LiveChunk,
+        context: &mut ResponsesRequestContext,
+    ) -> Result<(), AttemptFailure> {
+        let max_wire_bytes = context.config.limits.max_wire_bytes;
+        match chunk {
+            LiveChunk::Oversized => Err(local_failure(
+                "Responses WebSocket message exceeds byte limit",
+            )),
+            // Receiving a control frame starts a new idle window, but does not
+            // advance the decoder or reset an explicitly configured progress gap.
+            LiveChunk::Heartbeat(bytes) => {
+                charge_wire_bytes(&mut context.wire_bytes, bytes, max_wire_bytes)?;
+                self.decoder.charge_websocket_bytes(bytes)
+            }
+            LiveChunk::Data(chunk) => {
+                charge_wire_bytes(&mut context.wire_bytes, chunk.len(), max_wire_bytes)?;
+                self.truncated.observe(&chunk);
+                match &mut self.body {
+                    LiveBody::Http(_) => self.decoder.push(&chunk),
+                    LiveBody::WebSocket(connection) => {
+                        let result =
+                            self.decoder
+                                .push_json_with_observer(&chunk, |kind, value, state| {
+                                    connection.observe_event(kind, value, state, context);
+                                });
+                        if result.is_ok() && self.decoder.state.terminal {
+                            self.eof = true;
+                        }
+                        result
+                    }
+                }
+            }
         }
     }
 
@@ -3854,16 +4025,8 @@ async fn open_live_attempt(
         let attempt_deadline = attempt_timeout.map(LogicalDeadline::new);
         let logical_deadline = context.deadline.clone();
         context.websocket_sent = false;
-        // The first-progress bound covers opening the attempt too (connecting,
-        // sending, and waiting for response headers), not only the stream after it.
         let opened_at = Instant::now();
-        let setup = context.config.setup_timeout();
-        let open_timeout = Some(
-            context
-                .config
-                .first_progress_timeout
-                .map_or(setup, |first| first.min(setup)),
-        );
+        let open_timeout = Some(context.config.open_timeout());
         let opened = attempt_with_timeout(
             send_live_attempt(context, cancellation, &mut pending.cause),
             open_timeout,
@@ -4070,8 +4233,7 @@ async fn send_live_attempt(
     let response = cancellable(
         async {
             // Count only a polled send, after preflight and cancellation checks.
-            context.tracker.accounting.attempts =
-                context.tracker.accounting.attempts.saturating_add(1);
+            context.tracker.count_send();
             *http_cause = Some(RetryCause::Transport);
             let response = context.client.execute(request).await?;
             // Capture headers before cancellation can win the response race.

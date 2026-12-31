@@ -165,6 +165,14 @@ between events, opt into `with_progress_timeouts`. Only `response.*` events othe
 than `response.queued`, `response.in_progress` and `response.metadata` count as
 progress for those optional bounds.
 
+A stuck response and a model that reasons quietly look alike, so a progress bound has
+to be generous. `with_hedge_delay` recovers sooner: when a WebSocket response has
+produced nothing for the given delay, the adapter sends the same request on a second
+connection and keeps the first one open. The first to advance past `response.created`
+answers the turn and the other is closed. Each response is copied at most once, only
+with `store: false`. Both copies may count against usage limits, but only the winner's
+usage is reported.
+
 After an HTTP terminal event, the adapter validates trailing frames and waits for
 EOF for at most 30 seconds, subject to any shorter configured deadlines. Comments
 cannot extend this drain. If the drain times out after a completed response, the

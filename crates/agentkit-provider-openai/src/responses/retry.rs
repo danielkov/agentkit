@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The private endpoint sends independent reset windows, sometimes as
 /// compound durations. Normalize before dropping the HTTP or upgrade headers.
@@ -111,6 +112,9 @@ fn parse_chatgpt_reset(value: &str) -> Option<Duration> {
 pub(super) struct RetryTracker {
     pub(super) started_at: Instant,
     pub(super) accounting: RetryAccounting,
+    /// Sends made by concurrent copies, counted as they start.
+    copies: Arc<AtomicU64>,
+    is_copy: bool,
     route: ProviderRoute,
     upstream: ProviderClassification,
     last_attempt_reason: Option<ProviderFailureReason>,
@@ -127,6 +131,8 @@ impl RetryTracker {
         Self {
             started_at: Instant::now(),
             accounting: RetryAccounting::default(),
+            copies: Arc::default(),
+            is_copy: false,
             route: match profile {
                 OpenAIResponsesProfile::Public => ProviderRoute::OpenAiResponses,
                 OpenAIResponsesProfile::ChatGptPrivate => ProviderRoute::OpenAiChatGptResponses,
@@ -139,6 +145,30 @@ impl RetryTracker {
         }
     }
 
+    /// A silent tracker whose sends count towards this request.
+    pub(super) fn for_copy(&self) -> Self {
+        Self {
+            started_at: self.started_at,
+            accounting: RetryAccounting::default(),
+            copies: self.copies.clone(),
+            is_copy: true,
+            route: self.route,
+            upstream: ProviderClassification::default(),
+            last_attempt_reason: None,
+            observer: None,
+            last_progress: None,
+            finalized: true,
+        }
+    }
+
+    pub(super) fn count_send(&mut self) {
+        if self.is_copy {
+            self.copies.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.accounting.attempts = self.accounting.attempts.saturating_add(1);
+        }
+    }
+
     pub(super) fn snapshot(&self) -> RetryAccounting {
         self.snapshot_at(self.started_at.elapsed())
     }
@@ -146,6 +176,10 @@ impl RetryTracker {
     fn snapshot_at(&self, elapsed: Duration) -> RetryAccounting {
         RetryAccounting {
             elapsed,
+            attempts: self
+                .accounting
+                .attempts
+                .saturating_add(self.copies.load(Ordering::Relaxed)),
             ..self.accounting
         }
     }
