@@ -280,6 +280,14 @@ impl OpenAIResponsesConfig {
             .unwrap_or(DEFAULT_SETUP_TIMEOUT)
     }
 
+    /// The first-progress bound covers opening the attempt too (connecting, sending,
+    /// and waiting for response headers), not only the stream after it.
+    fn open_timeout(&self) -> Duration {
+        let setup = self.setup_timeout();
+        self.first_progress_timeout
+            .map_or(setup, |first| first.min(setup))
+    }
+
     /// Bounds an attempt by response progress rather than by raw traffic.
     ///
     /// `first` limits the wait from opening an attempt to its first progress event
@@ -752,6 +760,56 @@ impl OpenAIResponsesTurn {
         Ok(())
     }
 
+    /// Lets an open copy take over from a failed original, in place of a retry.
+    async fn hand_over(
+        &mut self,
+        failure: &AttemptFailure,
+        cancellation: Option<&TurnCancellation>,
+    ) -> Result<bool, LoopError> {
+        if self.hedge.is_none() {
+            return Ok(false);
+        }
+        let max_retries = self
+            .context
+            .config
+            .resilience
+            .as_ref()
+            .map_or(0, |config| config.max_retries);
+        // The copy carries the same credentials, so it cannot replace a rejected one.
+        let rejected = failure
+            .error
+            .provider_failure()
+            .is_some_and(|provider| rejects_credential(provider.upstream));
+        if rejected
+            || matches!(*failure.error, LoopError::Cancelled)
+            || self.context.retries >= max_retries
+            || deadline_remaining(self.context.deadline.as_ref()).is_err()
+        {
+            self.hedge = None;
+            return Ok(false);
+        }
+        if let Some(hedge) = self.hedge.as_mut().filter(|hedge| hedge.is_opening()) {
+            // As in `reopen`: a poll dropped here cannot resume the failed original.
+            self.interrupted_operation = Some(ProviderFailureReason::ReplayUnsafe);
+            let step = cancellable(hedge.step(&self.context.config), cancellation).await?;
+            self.interrupted_operation = None;
+            self.advance_hedge(step)?;
+        }
+        if self.hedge.is_none() {
+            return Ok(false);
+        }
+        self.context
+            .tracker
+            .scheduled(&failure.error, Duration::ZERO);
+        // Observers may request cancellation without re-entering this turn.
+        if cancelled(cancellation) {
+            return Err(LoopError::Cancelled);
+        }
+        self.context.retries += 1;
+        self.promote_hedge()?;
+        Ok(true)
+    }
+
     fn promote_hedge(&mut self) -> Result<(), LoopError> {
         if let Some(hedge) = self.hedge.take() {
             self.attempt = Some(hedge.promote(&mut self.context)?);
@@ -896,11 +954,10 @@ impl OpenAIResponsesTurn {
                         self.hedge = Some(Hedge::open(&self.context)?);
                     }
                 }
-                // Steps of the copy interrupt this read. They must not extend its idle window.
-                let idle_timeout = idle_timeout.map(|limit| match &self.hedge {
-                    Some(_) => limit.saturating_sub(attempt.read_at.elapsed()),
-                    None => limit,
-                });
+                // Hedging interrupts this read. That must not extend its idle window.
+                let idle_from = attempt.idle_from.take().unwrap_or_else(Instant::now);
+                let idle_timeout =
+                    idle_timeout.map(|limit| limit.saturating_sub(idle_from.elapsed()));
                 let timeout = [idle_timeout, remaining, attempt_remaining, stall_remaining]
                     .into_iter()
                     .flatten()
@@ -914,7 +971,7 @@ impl OpenAIResponsesTurn {
                     let hedge = &mut self.hedge;
                     let side = async {
                         match (hedge, hedge_due) {
-                            (Some(hedge), _) => Some(hedge.step().await),
+                            (Some(hedge), _) => Some(hedge.step(&self.context.config).await),
                             (None, Some(due)) => {
                                 sleep(due).await;
                                 None
@@ -933,11 +990,9 @@ impl OpenAIResponsesTurn {
                     };
                     match cancellable(raced, cancellation).await {
                         Err(error) => Err(error),
-                        Ok(Either::Left(chunk)) => {
-                            attempt.read_at = Instant::now();
-                            Ok(chunk)
-                        }
+                        Ok(Either::Left(chunk)) => Ok(chunk),
                         Ok(Either::Right(step)) => {
+                            attempt.idle_from = Some(idle_from);
                             if let Some(step) = step {
                                 self.advance_hedge(step)?;
                             }
@@ -1025,6 +1080,9 @@ impl OpenAIResponsesTurn {
                     return Err(local_error(ProviderFailureReason::ReplayUnsafe));
                 }
                 self.context.note_failure(&failure)?;
+                if self.hand_over(&failure, cancellation).await? {
+                    continue;
+                }
                 let websocket = self
                     .attempt
                     .as_ref()
@@ -1161,12 +1219,6 @@ impl OpenAIResponsesTurn {
                 }
                 self.context.retries += 1;
                 self.attempt = None;
-                // The copy already is the retry this failure asks for.
-                if self.hedge.as_ref().is_some_and(Hedge::is_live) {
-                    self.promote_hedge()?;
-                    continue;
-                }
-                self.hedge = None;
                 self.pending_reopen = true;
                 self.pending_delay = delay;
                 self.pending_refresh = attributable && unauthorized;
@@ -3688,14 +3740,16 @@ fn charge_wire_bytes(
     count: usize,
     limit: usize,
 ) -> Result<(), AttemptFailure> {
-    *wire_bytes = wire_bytes
+    let total = wire_bytes
         .checked_add(count)
         .ok_or_else(|| local_failure("Responses wire-byte count overflowed"))?;
-    if *wire_bytes > limit {
+    if total > limit {
         return Err(local_failure(
             "Responses logical turn exceeds configured wire-byte limit",
         ));
     }
+    // A rejected frame is not charged: a discarded copy must not spend the original's budget.
+    *wire_bytes = total;
     Ok(())
 }
 
@@ -3771,7 +3825,8 @@ struct LiveAttempt {
     closed: bool,
     progress: u64,
     progress_at: Instant,
-    read_at: Instant,
+    /// Start of the current idle window, when reading was interrupted within it.
+    idle_from: Option<Instant>,
     hedged: bool,
 }
 
@@ -3791,7 +3846,7 @@ impl LiveAttempt {
             closed: false,
             progress: 0,
             progress_at: Instant::now(),
-            read_at: Instant::now(),
+            idle_from: None,
             hedged: false,
         }
     }
@@ -3957,16 +4012,8 @@ async fn open_live_attempt(
         let attempt_deadline = attempt_timeout.map(LogicalDeadline::new);
         let logical_deadline = context.deadline.clone();
         context.websocket_sent = false;
-        // The first-progress bound covers opening the attempt too (connecting,
-        // sending, and waiting for response headers), not only the stream after it.
         let opened_at = Instant::now();
-        let setup = context.config.setup_timeout();
-        let open_timeout = Some(
-            context
-                .config
-                .first_progress_timeout
-                .map_or(setup, |first| first.min(setup)),
-        );
+        let open_timeout = Some(context.config.open_timeout());
         let opened = attempt_with_timeout(
             send_live_attempt(context, cancellation, &mut pending.cause),
             open_timeout,
@@ -4173,8 +4220,7 @@ async fn send_live_attempt(
     let response = cancellable(
         async {
             // Count only a polled send, after preflight and cancellation checks.
-            context.tracker.accounting.attempts =
-                context.tracker.accounting.attempts.saturating_add(1);
+            context.tracker.count_send();
             *http_cause = Some(RetryCause::Transport);
             let response = context.client.execute(request).await?;
             // Capture headers before cancellation can win the response race.

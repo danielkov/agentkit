@@ -4,7 +4,7 @@
 //! the original keeps running and the first copy to advance answers the turn.
 use super::*;
 
-type Opening = std::pin::Pin<Box<dyn Future<Output = (u64, Option<Box<LiveAttempt>>)> + Send>>;
+type Opening = std::pin::Pin<Box<dyn Future<Output = Option<Box<LiveAttempt>>> + Send>>;
 
 /// `response.created` alone says nothing: stuck responses send it too.
 const ACCEPTED: u64 = 1;
@@ -21,7 +21,7 @@ enum Stage {
 }
 
 pub(super) enum HedgeStep {
-    Opened(u64, Option<Box<LiveAttempt>>),
+    Opened(Option<Box<LiveAttempt>>),
     Read(Result<Option<LiveChunk>, HttpError>),
 }
 
@@ -67,7 +67,7 @@ impl Hedge {
             retries: context.retries,
             refreshed: context.refreshed,
             wire_bytes: 0,
-            tracker: RetryTracker::new(context.config.profile, None),
+            tracker: context.tracker.for_copy(),
             websocket: Some(websocket::Lease::checkout(Arc::default())?),
             websocket_sent: false,
         };
@@ -79,11 +79,11 @@ impl Hedge {
                 .as_ref()
                 .and_then(|config| config.attempt_timeout)
                 .map(LogicalDeadline::new);
-            let setup = copy.config.setup_timeout();
+            let open_timeout = copy.config.open_timeout();
             let logical = copy.deadline.clone();
-            let opened = attempt_with_timeout(
+            attempt_with_timeout(
                 send_live_attempt(&mut copy, None, &mut None),
-                Some(setup),
+                Some(open_timeout),
                 logical.as_ref(),
                 None,
             )
@@ -92,9 +92,11 @@ impl Hedge {
             .map(|mut attempt| {
                 attempt.deadline = deadline;
                 attempt.progress_at = opened_at;
+                attempt.idle_from = Some(Instant::now());
+                // Neither response of a race gets another copy.
+                attempt.hedged = true;
                 Box::new(attempt)
-            });
-            (copy.tracker.accounting.attempts, opened)
+            })
         };
         Ok(Self {
             turn_state,
@@ -102,15 +104,32 @@ impl Hedge {
         })
     }
 
-    /// Waits for the copy to open or receive a frame. Dropping this future loses nothing.
-    pub(super) async fn step(&mut self) -> HedgeStep {
+    /// Waits for the copy to open or receive a frame, within the copy's own time limits.
+    /// Dropping this future loses nothing.
+    pub(super) async fn step(&mut self, config: &OpenAIResponsesConfig) -> HedgeStep {
         match &mut self.stage {
-            Stage::Opening(opening) => {
-                let (attempts, opened) = opening.await;
-                HedgeStep::Opened(attempts, opened)
-            }
+            Stage::Opening(opening) => HedgeStep::Opened(opening.await),
             Stage::Live(attempt) => {
-                HedgeStep::Read(attempt.body.next_chunk(None, &mut attempt.idle_timer).await)
+                let idle_from = attempt.idle_from.unwrap_or_else(Instant::now);
+                let timeout = [
+                    config
+                        .idle_timeout()
+                        .map(|limit| limit.saturating_sub(idle_from.elapsed())),
+                    attempt
+                        .deadline
+                        .as_ref()
+                        .map(|limit| limit.budget.saturating_sub(limit.started_at.elapsed())),
+                    attempt.stall_remaining(config),
+                ]
+                .into_iter()
+                .flatten()
+                .min();
+                HedgeStep::Read(
+                    attempt
+                        .body
+                        .next_chunk(timeout, &mut attempt.idle_timer)
+                        .await,
+                )
             }
         }
     }
@@ -122,23 +141,22 @@ impl Hedge {
         context: &mut ResponsesRequestContext,
     ) -> Option<Self> {
         match step {
-            HedgeStep::Opened(attempts, opened) => {
-                let sent = &mut context.tracker.accounting.attempts;
-                *sent = sent.saturating_add(attempts);
-                self.stage = Stage::Live(opened?);
-            }
+            HedgeStep::Opened(opened) => self.stage = Stage::Live(opened?),
             HedgeStep::Read(read) => {
                 let Stage::Live(attempt) = &mut self.stage else {
                     return None;
                 };
                 attempt.receive(read.ok()??, context).ok()?;
+                attempt.idle_from = Some(Instant::now());
+                // Date any progress now, not when the winner is next read.
+                attempt.stall_remaining(&context.config);
             }
         }
         Some(self)
     }
 
-    pub(super) fn is_live(&self) -> bool {
-        matches!(self.stage, Stage::Live(_))
+    pub(super) fn is_opening(&self) -> bool {
+        matches!(self.stage, Stage::Opening(_))
     }
 
     pub(super) fn has_advanced(&self) -> bool {

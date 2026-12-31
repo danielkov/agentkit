@@ -574,7 +574,7 @@ pub(super) async fn send(
         connection.auth_headers == *context.auth.headers()
             && connection.binding.as_deref() == context.auth.binding()
     }) {
-        context.tracker.accounting.attempts = context.tracker.accounting.attempts.saturating_add(1);
+        context.tracker.count_send();
         connection
     } else {
         let Some(connection) = connect(context, headers, http_cause).await? else {
@@ -814,7 +814,7 @@ async fn connect(
     deadline_remaining(context.deadline.as_ref())
         .map_err(|error| nonretryable(http_loop_error(error)))?;
     *http_cause = None;
-    context.tracker.accounting.attempts = context.tracker.accounting.attempts.saturating_add(1);
+    context.tracker.count_send();
     // HTTP/1 upgrade on https uses reqwest's existing rustls trust/proxy stack;
     // it is the same wire operation as connecting to the corresponding wss URL.
     let response = client
