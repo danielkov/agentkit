@@ -10,22 +10,7 @@ data: {"type":"response.failed","sequence_number":2,"response":{"error":{"type":
 "#;
 
 fn policy(retries: usize) -> ResilienceConfig {
-    ResilienceConfig {
-        max_retries: retries,
-        retry_budget: Duration::from_secs(120),
-        attempt_timeout: None,
-        stream_idle_timeout: None,
-        initial_backoff: Duration::ZERO,
-        max_backoff: Duration::ZERO,
-    }
-}
-
-fn wire(status: StatusCode, body: &'static str) -> WireResponse {
-    WireResponse {
-        status,
-        headers: sse_headers(),
-        body,
-    }
+    instant_retries(retries, 120)
 }
 
 async fn observed(
@@ -1221,15 +1206,12 @@ async fn unbounded_sse_recovers_empty_partial_and_accepted_disconnects() {
 async fn stream_failures_retry_unless_they_prove_a_stop() {
     let mut frames = Vec::new();
     for status in 300..=599 {
+        if matches!(status, 404 | 405 | 413 | 415 | 422) {
+            continue;
+        }
         frames.push(json!({"type":"error","status":status,"error":{"message":"x"}}));
     }
-    for code in [
-        "websocket_connection_limit_reached",
-        "invalid_request_error",
-        "image_too_large",
-        "data_residency_mismatch",
-        "never_seen_before",
-    ] {
+    for code in ["websocket_connection_limit_reached", "never_seen_before"] {
         frames.push(json!({"type":"error","error":{"code":code}}));
         frames.push(json!({"type":"error","status":400,"error":{"type":code,"code":code}}));
     }
@@ -1563,6 +1545,27 @@ async fn controller_honors_wrapped_policy_codes_over_status() {
 }
 
 #[tokio::test]
+async fn stored_http_generation_is_not_replayed_on_ambiguous_delivery() {
+    for store in [Some(true), None] {
+        for status in [StatusCode::BAD_GATEWAY, StatusCode::OK] {
+            let mut cfg = OpenAIResponsesConfig::new("secret", "gpt-test");
+            cfg.request_policy.store = store;
+            let (mut session, _, client) =
+                observed(cfg, vec![wire(status, ""), wire(StatusCode::OK, SUCCESS)]).await;
+            let error = match session.begin_turn(request(), None).await {
+                Ok(mut turn) => finish(&mut turn).await.unwrap_err(),
+                Err(error) => error,
+            };
+            assert_eq!(
+                error.provider_failure().unwrap().reason,
+                ProviderFailureReason::ReplayUnsafe
+            );
+            assert_eq!(client.requests.lock().unwrap().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
 async fn structured_proof_required_to_stop_rejections() {
     for (status, body) in [
         (
@@ -1595,6 +1598,10 @@ data: {"type":"response.failed","sequence_number":2,"response":{"error":{"code":
         ),
         (StatusCode::NOT_FOUND, ""),
         (
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"type":"invalid_request_error"}}"#,
+        ),
+        (
             StatusCode::OK,
             "data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_custom_input\"}}\n\n",
         ),
@@ -1610,19 +1617,16 @@ data: {"type":"response.failed","sequence_number":2,"response":{"error":{"code":
         )
         .await;
 
-        if !body.contains("policy") && !body.contains("insufficient_quota") {
-            let mut turn = session.begin_turn(request(), None).await.unwrap();
-            finish(&mut turn).await.unwrap();
-            assert_eq!(client.requests.lock().unwrap().len(), 2);
-            continue;
-        }
         let error = match session.begin_turn(request(), None).await {
             Ok(mut turn) => finish(&mut turn).await.unwrap_err(),
             Err(error) => error,
         };
         assert!(matches!(
             error.provider_failure().unwrap().reason,
-            ProviderFailureReason::Stopped(StopReason::AccessDenied | StopReason::QuotaUnavailable)
+            ProviderFailureReason::InvalidRequest
+                | ProviderFailureReason::Stopped(
+                    StopReason::AccessDenied | StopReason::QuotaUnavailable
+                )
         ));
         assert_eq!(client.requests.lock().unwrap().len(), 1);
     }
@@ -1755,12 +1759,12 @@ async fn recovery_retries_rejected_opens_after_refresh_and_on_stream_reopen() {
             wire(StatusCode::UNAUTHORIZED, ""),
             wire(StatusCode::FORBIDDEN, ""),
             wire(
-                StatusCode::BAD_REQUEST,
-                r#"{"error":{"code":"invalid_request_error","message":"private-input"}}"#,
+                StatusCode::BAD_GATEWAY,
+                r#"{"error":{"code":"server_error","message":"private-input"}}"#,
             ),
             wire(StatusCode::OK, ""),
             wire(StatusCode::from_u16(530).unwrap(), ""),
-            wire(StatusCode::NOT_FOUND, ""),
+            wire(StatusCode::GATEWAY_TIMEOUT, ""),
             wire(StatusCode::OK, SUCCESS),
         ],
     )
@@ -1819,7 +1823,7 @@ async fn recovery_respects_disabled_and_exhausted_retries() {
         let (mut session, _, client) = observed(
             config,
             (0..sends)
-                .map(|_| wire(StatusCode::NOT_FOUND, "private-input"))
+                .map(|_| wire(StatusCode::BAD_GATEWAY, "private-input"))
                 .collect(),
         )
         .await;
@@ -1827,7 +1831,7 @@ async fn recovery_respects_disabled_and_exhausted_retries() {
         assert_eq!(client.requests.lock().unwrap().len(), sends);
         assert_eq!(
             error.provider_failure().unwrap().upstream.http_status,
-            Some(404)
+            Some(502)
         );
         assert!(!format!("{error:?}").contains("private-input"));
     }

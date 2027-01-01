@@ -362,6 +362,7 @@ impl CompletionsProvider for OpenAIProvider {
                 == Some("context_length_exceeded")
         {
             return Err(LoopError::ProviderFailure(Box::new(ProviderFailure {
+                recovery_complete: false,
                 route: ProviderRoute::Unknown,
                 reason: ProviderFailureReason::InvalidRequest,
                 last_attempt_reason: Some(ProviderFailureReason::InvalidRequest),

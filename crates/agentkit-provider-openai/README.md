@@ -52,10 +52,14 @@ body. Inference retries by default, with no aggregate transfer or wall-clock
 limit. Use `.with_resilience(ResilienceConfig::no_retries())` for a single
 attempt, or set explicit backoff, timeout and retry limits. An explicit
 `max_wire_bytes` stops the turn with `TransferLimit` when exceeded. A malformed
-or oversized individual attempt can retry when replay is safe.
+or oversized individual attempt can retry when replay is safe. With a finite
+wire limit, an oversized WebSocket message stops the turn because the socket
+cannot report how many bytes it discarded.
 
 Responses retries reuse one clone-cheap serialized request body and a
-body-bound idempotency key. Events stream as soon as they are decoded. A failed
+body-bound idempotency key. With storage enabled or unspecified, the adapter
+stops after ambiguous delivery over HTTP or WebSocket: the provider may already
+have stored a response. Events stream as soon as they are decoded. A failed
 attempt is replayed automatically only before its first event becomes visible.
 After visible output, replay is disabled unless the upstream consumer explicitly
 calls `SessionConfig::with_response_attempt_supersession()`. On a visible-attempt
@@ -169,8 +173,9 @@ to be generous. `with_hedge_delay` recovers sooner: when a WebSocket response ha
 produced nothing for the given delay, the adapter sends the same request on a second
 connection and keeps the first one open. The first to advance past `response.created`
 answers the turn and the other is closed. Each turn is copied at most once, including
-its retries, and only with `store: false`. If the original fails first, the copy replaces
-a retry, so a failure that would not be retried ends the turn. The loser's bytes do not
+its retries, and only with `store: false`. A copy consumes one retry slot, so
+`no_retries()` disables it. If the original fails with a recoverable error, the
+copy can take over without backoff or another retry slot. The loser's bytes do not
 count towards the aggregate wire bound. Both copies may count against usage limits, but
 only the winner's usage is reported.
 

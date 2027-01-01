@@ -325,7 +325,7 @@ impl OpenAIResponsesConfig {
     /// The first one to advance answers the turn and the other is closed, so choose a
     /// delay above the longest quiet period the model normally needs. Each turn is
     /// copied at most once, including its retries, only before it has any output and
-    /// only with `store: false`.
+    /// only with `store: false`. The copy consumes one retry slot.
     ///
     /// Both copies may count against usage limits, and only the winner's usage is
     /// reported. A failed copy is ignored. If the original fails first, the copy replaces a
@@ -614,7 +614,7 @@ impl ModelSession for OpenAIResponsesSession {
                 wire_bytes: 0,
                 recovery,
                 websocket,
-                websocket_sent: false,
+                generation_sent: false,
             },
             supersession_enabled,
             cancellation,
@@ -649,12 +649,16 @@ pub struct OpenAIResponsesTurn {
 
 impl ModelTurn for OpenAIResponsesTurn {
     fn on_cancelled(&mut self) {
+        self.on_stopped(StopReason::Cancelled);
+    }
+
+    fn on_stopped(&mut self, reason: StopReason) {
         if !self.finished {
             self.finished = true;
             self.attempt = None;
             self.hedge = None;
             self.context.websocket = None;
-            let _ = self.context.recovery.finish(LoopError::Cancelled);
+            let _ = self.context.recovery.finish(reason.error());
         }
     }
 
@@ -765,6 +769,7 @@ impl OpenAIResponsesTurn {
     async fn hand_over(
         &mut self,
         failure: &AttemptFailure,
+        fault: Fault,
         cancellation: Option<&TurnCancellation>,
     ) -> Result<bool, LoopError> {
         if self.hedge.is_none() {
@@ -779,6 +784,8 @@ impl OpenAIResponsesTurn {
             self.hedge = None;
             return Ok(false);
         }
+        // Classify before waiting on a copy: permanent failures must stop immediately.
+        ResponsesRequestContext::decision(self.context.recovery.takeover(fault), failure)?;
         if let Some(hedge) = self.hedge.as_mut().filter(|hedge| hedge.is_opening()) {
             // As in `reopen`: a poll dropped here cannot resume the failed original.
             self.interrupted_operation = Some(ProviderFailureReason::ReplayUnsafe);
@@ -813,7 +820,7 @@ impl OpenAIResponsesTurn {
     async fn reopen(&mut self, cancellation: Option<&TurnCancellation>) -> Result<(), LoopError> {
         // Dropping a pending next_event future can interrupt a send without
         // dropping the owned turn. Do not replay that ambiguous attempt on repoll.
-        if self.context.websocket_sent {
+        if self.context.generation_sent {
             return Err(local_error(ProviderFailureReason::ReplayUnsafe));
         }
         if !self.pending_delay.is_zero() {
@@ -930,7 +937,9 @@ impl OpenAIResponsesTurn {
                     if hedge_due.is_some_and(|due| due.is_zero()) {
                         hedge_due = None;
                         self.hedged = true;
-                        self.hedge = Some(Hedge::open(&self.context)?);
+                        if self.context.recovery.reserve_hedge() {
+                            self.hedge = Some(Hedge::open(&self.context)?);
+                        }
                     }
                 }
                 // Hedging interrupts this read, and the caller may drop it. Once a copy is
@@ -1055,15 +1064,15 @@ impl OpenAIResponsesTurn {
                 let attempt = self.attempt.as_ref().expect("live attempt is open");
                 // A stale rejection on a reused socket cannot authorize a refresh.
                 // Discard that socket and its checkpoint before sending full input.
-                let (attributable, rejected) = match &attempt.body {
+                let (attributable, missing_previous) = match &attempt.body {
                     LiveBody::Http(_) => (true, false),
                     LiveBody::WebSocket(connection) => (
                         connection.can_retry_rejection(),
-                        connection.missing_previous(&attempt.decoder)
-                            || (attempt.decoder.request_rejected
-                                && connection.can_retry_rejection()),
+                        connection.missing_previous(&attempt.decoder),
                     ),
                 };
+                let rejected =
+                    missing_previous || (attempt.decoder.request_rejected && attributable);
                 if matches!(*failure.error, LoopError::Cancelled) {
                     return Err(LoopError::Cancelled);
                 }
@@ -1072,6 +1081,13 @@ impl OpenAIResponsesTurn {
                     .context
                     .fault(&failure, attributable, rejected)
                     .visible(visible);
+                if missing_previous {
+                    // A correlated checkpoint rejection permits a different, full request.
+                    fault = fault.upstream(ProviderClassification {
+                        http_status: Some(400),
+                        ..Default::default()
+                    });
+                }
                 if let Some(ProviderFailureReason::Stopped(stop)) =
                     failure.error.provider_failure().map(|f| f.reason)
                 {
@@ -1081,11 +1097,11 @@ impl OpenAIResponsesTurn {
                 {
                     fault = fault.stop(StopReason::AlreadyCompleted);
                 }
-                let (delay, refresh) = self.context.decide(fault, &failure)?;
-                self.context.websocket_sent = false;
-                if !refresh && self.hand_over(&failure, cancellation).await? {
+                if self.hand_over(&failure, fault, cancellation).await? {
                     continue;
                 }
+                let (delay, refresh) = self.context.decide(fault, &failure)?;
+                self.context.generation_sent = false;
                 self.hedge = None;
                 if let Some(attempt) = &self.attempt
                     && matches!(attempt.body, LiveBody::Http(_))
@@ -3590,7 +3606,7 @@ struct ResponsesRequestContext {
     wire_bytes: usize,
     recovery: Arc<Recovery>,
     websocket: Option<websocket::Lease>,
-    websocket_sent: bool,
+    generation_sent: bool,
 }
 
 fn charge_wire_bytes(
@@ -3619,7 +3635,9 @@ impl ResponsesRequestContext {
         let mut fault = Fault::from_error(&failure.error)
             .hint(failure.headers.as_ref().and_then(agentkit_http::retry_hint))
             .unsafe_replay(
-                self.websocket_sent && self.config.request_policy.store != Some(false) && !rejected,
+                self.generation_sent
+                    && self.config.request_policy.store != Some(false)
+                    && !rejected,
             );
         if attributable
             && failure
@@ -3637,7 +3655,11 @@ impl ResponsesRequestContext {
         fault: Fault,
         failure: &AttemptFailure,
     ) -> Result<(Duration, bool), LoopError> {
-        match self.recovery.decide(fault) {
+        Self::decision(self.recovery.decide(fault), failure)
+    }
+
+    fn decision(action: Action, failure: &AttemptFailure) -> Result<(Duration, bool), LoopError> {
+        match action {
             Action::Retry(delay) => Ok((delay, false)),
             Action::Refresh => Ok((Duration::ZERO, true)),
             Action::RepairContext => {
@@ -3727,6 +3749,10 @@ impl LiveAttempt {
     ) -> Result<(), AttemptFailure> {
         let max_wire_bytes = context.config.limits.max_wire_bytes;
         match chunk {
+            // Tungstenite discards fragments without reporting how many bytes arrived.
+            LiveChunk::Oversized if max_wire_bytes != DEFAULT_MAX_WIRE_BYTES => {
+                Err(attempt_failure(StopReason::TransferLimit.error()))
+            }
             LiveChunk::Oversized => Err(protocol_failure(
                 "Responses WebSocket message exceeds byte limit",
             )),
@@ -3824,9 +3850,13 @@ async fn authenticate(
                 },
             ) => return Err(http_loop_error(error)),
             Err(HttpError::Timeout { .. }) => ProviderFailureReason::AttemptTimeout,
-            Err(HttpError::Request(_) | HttpError::Body(_) | HttpError::TruncatedBody { .. }) => {
-                ProviderFailureReason::Transport
+            Err(error)
+                if request_status(&error)
+                    .is_some_and(|s| s.is_client_error() && !matches!(s.as_u16(), 408 | 429)) =>
+            {
+                return Err(StopReason::CredentialsRequired.error());
             }
+            Err(error) if error.is_retryable_transport() => ProviderFailureReason::Transport,
             Err(_) => return Err(StopReason::CredentialsRequired.error()),
         };
         match recovery.decide(Fault::new(reason)) {
@@ -3893,7 +3923,7 @@ async fn open_live_attempt(
             .and_then(|config| config.attempt_timeout);
         let attempt_deadline = attempt_timeout.map(LogicalDeadline::new);
         let logical_deadline = context.deadline.clone();
-        context.websocket_sent = false;
+        context.generation_sent = false;
         let opened_at = Instant::now();
         let open_timeout = Some(context.config.open_timeout());
         let opened = attempt_with_timeout(
@@ -4066,10 +4096,16 @@ async fn send_live_attempt(
         async {
             // Count only a polled send, after preflight and cancellation checks.
             context.recovery.started_attempt();
+            context.generation_sent = true;
             *http_cause = Some(RetryCause::Transport);
             let response = context.client.execute(request).await?;
             // Capture headers before cancellation can win the response race.
             if !response.status().is_success() {
+                context.recovery.received_status(response.status().as_u16());
+                // A client rejection confirms non-delivery. A gateway failure does not.
+                if response.status().is_client_error() {
+                    context.generation_sent = false;
+                }
                 *http_cause = Some(RetryCause::HttpRejection(HttpRejection::from_response(
                     &response,
                 )));
@@ -4135,10 +4171,7 @@ async fn status_failure(
     cancellation: Option<&TurnCancellation>,
 ) -> AttemptFailure {
     let config = &context.config;
-    let mut upstream = ProviderClassification {
-        http_status: Some(status.as_u16()),
-        ..ProviderClassification::default()
-    };
+    let mut upstream = retry::http_classification(&Value::Null, status.as_u16());
     {
         let read = async {
             let mut bytes = Zeroizing::new(Vec::new());
@@ -6224,7 +6257,20 @@ fn stable_idempotency_key(session: &str, turn: &str, body: &[u8]) -> String {
     format!("agentkit-{left:016x}{right:016x}")
 }
 
+fn request_status(error: &HttpError) -> Option<StatusCode> {
+    let HttpError::Request(source) = error else {
+        return None;
+    };
+    source.downcast_ref::<reqwest::Error>()?.status()
+}
+
 fn transport_failure(error: HttpError) -> AttemptFailure {
+    if let Some(status) = request_status(&error) {
+        return attempt_failure(provider_error(
+            ProviderFailureReason::HttpStatus,
+            retry::http_classification(&Value::Null, status.as_u16()),
+        ));
+    }
     match error {
         HttpError::Request(_) if !error.is_retryable_transport() => {
             attempt_failure(local_error(ProviderFailureReason::InvalidRequest))
@@ -6327,9 +6373,35 @@ mod tests {
         body: &'static str,
     }
 
+    fn instant_retries(retries: usize, seconds: u64) -> ResilienceConfig {
+        ResilienceConfig {
+            max_retries: retries,
+            retry_budget: Duration::from_secs(seconds),
+            attempt_timeout: None,
+            stream_idle_timeout: None,
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+        }
+    }
+
+    fn wire(status: StatusCode, body: &'static str) -> WireResponse {
+        WireResponse {
+            status,
+            headers: sse_headers(),
+            body,
+        }
+    }
+
     struct ScriptedClient {
         responses: Mutex<VecDeque<WireResponse>>,
         requests: Mutex<Vec<HttpRequest>>,
+    }
+
+    fn scripted<const N: usize>(responses: [WireResponse; N]) -> Arc<ScriptedClient> {
+        Arc::new(ScriptedClient {
+            responses: Mutex::new(responses.into()),
+            requests: Mutex::default(),
+        })
     }
 
     #[async_trait]
@@ -6595,40 +6667,25 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
     #[tokio::test]
     async fn refreshes_once_and_replays_stable_body_and_idempotency_key_before_output() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let client = Arc::new(ScriptedClient {
-            responses: Mutex::new(VecDeque::from([
-                WireResponse {
-                    status: StatusCode::UNAUTHORIZED,
-                    headers: HeaderMap::new(),
-                    body: "",
-                },
-                WireResponse {
-                    status: StatusCode::OK,
-                    headers: sse_headers(),
-                    body: "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":1,\"response\":{\"id\":\"discarded-response\",\"model\":\"gpt-test\"}}\n\n",
-                },
-                WireResponse {
-                    status: StatusCode::OK,
-                    headers: sse_headers(),
-                    body: SUCCESS,
-                },
-            ])),
-            requests: Mutex::new(Vec::new()),
-        });
+        let client = scripted([
+            WireResponse {
+                status: StatusCode::UNAUTHORIZED,
+                headers: HeaderMap::new(),
+                body: "",
+            },
+            wire(
+                StatusCode::OK,
+                "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":1,\"response\":{\"id\":\"discarded-response\",\"model\":\"gpt-test\"}}\n\n",
+            ),
+            wire(StatusCode::OK, SUCCESS),
+        ]);
         let config = OpenAIResponsesConfig::public(
             "gpt-test",
             Authentication::new(RefreshingAuth {
                 calls: calls.clone(),
             }),
         )
-        .with_resilience(ResilienceConfig {
-            max_retries: 2,
-            retry_budget: Duration::from_secs(1),
-            attempt_timeout: None,
-            stream_idle_timeout: None,
-            initial_backoff: Duration::ZERO,
-            max_backoff: Duration::ZERO,
-        });
+        .with_resilience(instant_retries(2, 1));
         let adapter = OpenAIResponsesAdapter::with_client(config, Http::from_arc(client.clone()));
         let mut session = adapter
             .start_session(SessionConfig::new("session"))
@@ -6690,14 +6747,11 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
     #[tokio::test]
     async fn reactive_refresh_rejects_changed_authentication_binding() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let client = Arc::new(ScriptedClient {
-            responses: Mutex::new(VecDeque::from([WireResponse {
-                status: StatusCode::UNAUTHORIZED,
-                headers: HeaderMap::new(),
-                body: "",
-            }])),
-            requests: Mutex::new(Vec::new()),
-        });
+        let client = scripted([WireResponse {
+            status: StatusCode::UNAUTHORIZED,
+            headers: HeaderMap::new(),
+            body: "",
+        }]);
         let config = OpenAIResponsesConfig::public(
             "gpt-test",
             Authentication::new(BindingChangingAuth {
@@ -6725,39 +6779,21 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
     #[tokio::test]
     async fn retries_by_default_and_honors_explicit_no_retries() {
         for (resilience, expected_requests, succeeds) in [
-            (
-                Some(ResilienceConfig {
-                    max_retries: 1,
-                    retry_budget: Duration::from_secs(1),
-                    attempt_timeout: None,
-                    stream_idle_timeout: None,
-                    initial_backoff: Duration::ZERO,
-                    max_backoff: Duration::ZERO,
-                }),
-                2,
-                true,
-            ),
+            (Some(instant_retries(1, 1)), 2, true),
             (Some(ResilienceConfig::no_retries()), 1, false),
             (None, 2, true),
         ] {
-            let client = Arc::new(ScriptedClient {
-                responses: Mutex::new(VecDeque::from([
-                    WireResponse {
-                        status: StatusCode::SERVICE_UNAVAILABLE,
-                        headers: HeaderMap::from_iter([(
-                            header::HeaderName::from_static("x-request-id"),
-                            HeaderValue::from_static("req_503"),
-                        )]),
-                        body: "",
-                    },
-                    WireResponse {
-                        status: StatusCode::OK,
-                        headers: sse_headers(),
-                        body: SUCCESS,
-                    },
-                ])),
-                requests: Mutex::new(Vec::new()),
-            });
+            let client = scripted([
+                WireResponse {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    headers: HeaderMap::from_iter([(
+                        header::HeaderName::from_static("x-request-id"),
+                        HeaderValue::from_static("req_503"),
+                    )]),
+                    body: "",
+                },
+                wire(StatusCode::OK, SUCCESS),
+            ]);
             let mut config = OpenAIResponsesConfig::new("secret", "gpt-test");
             let default_policy = resilience.is_none();
             config.resilience = resilience;
@@ -7067,30 +7103,20 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
             headers,
             body: SUCCESS,
         };
-        let client = Arc::new(ScriptedClient {
-            responses: Mutex::new(VecDeque::from([
-                WireResponse {
-                    status: StatusCode::SERVICE_UNAVAILABLE,
-                    headers: state("state-1"),
-                    body: "",
-                },
-                ok(state("state-1")),
-                ok(state("state-2")),
-                ok(sse_headers()),
-                ok(sse_headers()),
-            ])),
-            requests: Mutex::new(Vec::new()),
-        });
+        let client = scripted([
+            WireResponse {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                headers: state("state-1"),
+                body: "",
+            },
+            ok(state("state-1")),
+            ok(state("state-2")),
+            ok(sse_headers()),
+            ok(sse_headers()),
+        ]);
         let config =
             OpenAIResponsesConfig::chatgpt_private("gpt-test", Authentication::bearer("secret"))
-                .with_resilience(ResilienceConfig {
-                    max_retries: 1,
-                    retry_budget: Duration::from_secs(1),
-                    attempt_timeout: None,
-                    stream_idle_timeout: None,
-                    initial_backoff: Duration::ZERO,
-                    max_backoff: Duration::ZERO,
-                });
+                .with_resilience(instant_retries(1, 1));
         let adapter = OpenAIResponsesAdapter::with_client(config, Http::from_arc(client.clone()));
         let mut session = adapter
             .start_session(SessionConfig::new("session"))
@@ -7137,15 +7163,12 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
             headers,
             body: SUCCESS,
         };
-        let client = Arc::new(ScriptedClient {
-            responses: Mutex::new(VecDeque::from([
-                ok(state("state-1")),
-                ok(sse_headers()),
-                ok(state("state-2")),
-                ok(sse_headers()),
-            ])),
-            requests: Mutex::new(Vec::new()),
-        });
+        let client = scripted([
+            ok(state("state-1")),
+            ok(sse_headers()),
+            ok(state("state-2")),
+            ok(sse_headers()),
+        ]);
         let adapter = OpenAIResponsesAdapter::with_client(
             OpenAIResponsesConfig::chatgpt_private("gpt-test", Authentication::bearer("secret")),
             Http::from_arc(client.clone()),
@@ -7189,15 +7212,8 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
 
     #[tokio::test]
     async fn private_session_id_header_follows_prompt_cache_key() {
-        let ok = || WireResponse {
-            status: StatusCode::OK,
-            headers: sse_headers(),
-            body: SUCCESS,
-        };
-        let client = Arc::new(ScriptedClient {
-            responses: Mutex::new(VecDeque::from([ok(), ok(), ok()])),
-            requests: Mutex::new(Vec::new()),
-        });
+        let ok = || wire(StatusCode::OK, SUCCESS);
+        let client = scripted([ok(), ok(), ok()]);
         let adapter = OpenAIResponsesAdapter::with_client(
             OpenAIResponsesConfig::chatgpt_private("gpt-test", Authentication::bearer("secret")),
             Http::from_arc(client.clone()),
@@ -7257,10 +7273,7 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
             headers,
             body: SUCCESS,
         };
-        let client = Arc::new(ScriptedClient {
-            responses: Mutex::new(VecDeque::from([response.clone(), response])),
-            requests: Mutex::new(Vec::new()),
-        });
+        let client = scripted([response.clone(), response]);
         let config = OpenAIResponsesConfig::chatgpt_private(
             "gpt-test",
             Authentication::new(BindingChangingAuth {
@@ -7284,14 +7297,7 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
 
     #[tokio::test]
     async fn public_profile_sends_no_routing_hint() {
-        let client = Arc::new(ScriptedClient {
-            responses: Mutex::new(VecDeque::from([WireResponse {
-                status: StatusCode::OK,
-                headers: sse_headers(),
-                body: SUCCESS,
-            }])),
-            requests: Mutex::new(Vec::new()),
-        });
+        let client = scripted([wire(StatusCode::OK, SUCCESS)]);
         let adapter = OpenAIResponsesAdapter::with_client(
             OpenAIResponsesConfig::public("gpt-test", Authentication::bearer("secret")),
             Http::from_arc(client.clone()),
@@ -7313,31 +7319,10 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
             "event: response.metadata\ndata: {\"type\":\"response.metadata\",\"sequence_number\":2,\"headers\":{\"X-Codex-Turn-State\":[\"retry-state\"]}}\n\n",
             "event: response.failed\ndata: {\"type\":\"response.failed\",\"sequence_number\":3,\"response\":{\"id\":\"resp-1\",\"model\":\"gpt-test\",\"error\":{\"code\":\"server_error\"}}}\n\n",
         );
-        let client = Arc::new(ScriptedClient {
-            responses: Mutex::new(VecDeque::from([
-                WireResponse {
-                    status: StatusCode::OK,
-                    headers: sse_headers(),
-                    body: FAILED,
-                },
-                WireResponse {
-                    status: StatusCode::OK,
-                    headers: sse_headers(),
-                    body: SUCCESS,
-                },
-            ])),
-            requests: Mutex::new(Vec::new()),
-        });
+        let client = scripted([wire(StatusCode::OK, FAILED), wire(StatusCode::OK, SUCCESS)]);
         let config =
             OpenAIResponsesConfig::chatgpt_private("gpt-test", Authentication::bearer("secret"))
-                .with_resilience(ResilienceConfig {
-                    max_retries: 1,
-                    retry_budget: Duration::from_secs(1),
-                    attempt_timeout: None,
-                    stream_idle_timeout: None,
-                    initial_backoff: Duration::ZERO,
-                    max_backoff: Duration::ZERO,
-                });
+                .with_resilience(instant_retries(1, 1));
         let adapter = OpenAIResponsesAdapter::with_client(config, Http::from_arc(client.clone()));
         let mut session = adapter
             .start_session(SessionConfig::new("session"))
@@ -7462,14 +7447,11 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
 
     #[tokio::test]
     async fn logical_deadline_also_bounds_reactive_refresh() {
-        let client = Arc::new(ScriptedClient {
-            responses: Mutex::new(VecDeque::from([WireResponse {
-                status: StatusCode::UNAUTHORIZED,
-                headers: HeaderMap::new(),
-                body: "",
-            }])),
-            requests: Mutex::new(Vec::new()),
-        });
+        let client = scripted([WireResponse {
+            status: StatusCode::UNAUTHORIZED,
+            headers: HeaderMap::new(),
+            body: "",
+        }]);
         let config = OpenAIResponsesConfig::public(
             "gpt-test",
             Authentication::new(SlowRefreshAuthentication(AtomicUsize::new(0))),
@@ -7618,30 +7600,9 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
             "event: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"sequence_number\":3,\"item_id\":\"failed-item\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\"}}\n\n",
             "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":4,\"item_id\":\"failed-item\",\"output_index\":0,\"content_index\":0,\"delta\":\"visible\"}\n\n",
         );
-        let client = Arc::new(ScriptedClient {
-            responses: Mutex::new(VecDeque::from([
-                WireResponse {
-                    status: StatusCode::OK,
-                    headers: sse_headers(),
-                    body: PARTIAL,
-                },
-                WireResponse {
-                    status: StatusCode::OK,
-                    headers: sse_headers(),
-                    body: SUCCESS,
-                },
-            ])),
-            requests: Mutex::new(Vec::new()),
-        });
+        let client = scripted([wire(StatusCode::OK, PARTIAL), wire(StatusCode::OK, SUCCESS)]);
         let config =
-            OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(ResilienceConfig {
-                max_retries: 1,
-                retry_budget: Duration::from_secs(1),
-                attempt_timeout: None,
-                stream_idle_timeout: None,
-                initial_backoff: Duration::ZERO,
-                max_backoff: Duration::ZERO,
-            });
+            OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(instant_retries(1, 1));
         let adapter = OpenAIResponsesAdapter::with_client(config, Http::from_arc(client.clone()));
         let mut session = adapter
             .start_session(SessionConfig::new("session"))
@@ -7675,30 +7636,9 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
             "event: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"sequence_number\":3,\"item_id\":\"failed-item\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\"}}\n\n",
             "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":4,\"item_id\":\"failed-item\",\"output_index\":0,\"content_index\":0,\"delta\":\"replace me\"}\n\n",
         );
-        let client = Arc::new(ScriptedClient {
-            responses: Mutex::new(VecDeque::from([
-                WireResponse {
-                    status: StatusCode::OK,
-                    headers: sse_headers(),
-                    body: PARTIAL,
-                },
-                WireResponse {
-                    status: StatusCode::OK,
-                    headers: sse_headers(),
-                    body: SUCCESS,
-                },
-            ])),
-            requests: Mutex::new(Vec::new()),
-        });
+        let client = scripted([wire(StatusCode::OK, PARTIAL), wire(StatusCode::OK, SUCCESS)]);
         let config =
-            OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(ResilienceConfig {
-                max_retries: 1,
-                retry_budget: Duration::from_secs(1),
-                attempt_timeout: None,
-                stream_idle_timeout: None,
-                initial_backoff: Duration::ZERO,
-                max_backoff: Duration::ZERO,
-            });
+            OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(instant_retries(1, 1));
         let adapter = OpenAIResponsesAdapter::with_client(config, Http::from_arc(client.clone()));
         let session_config = SessionConfig::new("session").with_response_attempt_supersession();
         let mut session = adapter.start_session(session_config).await.unwrap();
@@ -7726,21 +7666,18 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
     #[tokio::test]
     async fn performs_only_one_reactive_refresh() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let client = Arc::new(ScriptedClient {
-            responses: Mutex::new(VecDeque::from([
-                WireResponse {
-                    status: StatusCode::UNAUTHORIZED,
-                    headers: HeaderMap::new(),
-                    body: "",
-                },
-                WireResponse {
-                    status: StatusCode::UNAUTHORIZED,
-                    headers: HeaderMap::new(),
-                    body: "",
-                },
-            ])),
-            requests: Mutex::new(Vec::new()),
-        });
+        let client = scripted([
+            WireResponse {
+                status: StatusCode::UNAUTHORIZED,
+                headers: HeaderMap::new(),
+                body: "",
+            },
+            WireResponse {
+                status: StatusCode::UNAUTHORIZED,
+                headers: HeaderMap::new(),
+                body: "",
+            },
+        ]);
         let config = OpenAIResponsesConfig::public(
             "gpt-test",
             Authentication::new(RefreshingAuth {
@@ -8084,7 +8021,7 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
                 Duration::ZERO,
                 Duration::ZERO,
             );
-            for status in [404, 529] {
+            for status in [502, 529] {
                 let upstream = retry::http_classification(&Value::Null, status);
                 assert!(matches!(
                     recovery
@@ -8098,33 +8035,19 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
     #[tokio::test]
     async fn private_http_529_retries_and_custom_attribution_is_sent() {
         let status_529 = StatusCode::from_u16(529).unwrap();
-        let client = Arc::new(ScriptedClient {
-            responses: Mutex::new(VecDeque::from([
-                WireResponse {
-                    status: status_529,
-                    headers: HeaderMap::new(),
-                    body: "",
-                },
-                WireResponse {
-                    status: StatusCode::OK,
-                    headers: sse_headers(),
-                    body: SUCCESS,
-                },
-            ])),
-            requests: Mutex::new(Vec::new()),
-        });
+        let client = scripted([
+            WireResponse {
+                status: status_529,
+                headers: HeaderMap::new(),
+                body: "",
+            },
+            wire(StatusCode::OK, SUCCESS),
+        ]);
         let config =
             OpenAIResponsesConfig::chatgpt_private("gpt-test", Authentication::bearer("secret"))
                 .with_user_agent("example-client/test")
                 .with_originator("example-client")
-                .with_resilience(ResilienceConfig {
-                    max_retries: 1,
-                    retry_budget: Duration::from_secs(1),
-                    attempt_timeout: None,
-                    stream_idle_timeout: None,
-                    initial_backoff: Duration::ZERO,
-                    max_backoff: Duration::ZERO,
-                });
+                .with_resilience(instant_retries(1, 1));
         let adapter = OpenAIResponsesAdapter::with_client(config, Http::from_arc(client.clone()));
         let mut session = adapter
             .start_session(SessionConfig::new("session"))
@@ -8309,14 +8232,7 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
             });
             let config = OpenAIResponsesConfig::new("secret", "gpt-test")
                 .with_progress_timeouts(Some(FIRST), None)
-                .with_resilience(ResilienceConfig {
-                    max_retries: 1,
-                    retry_budget: Duration::from_secs(5),
-                    attempt_timeout: None,
-                    stream_idle_timeout: None,
-                    initial_backoff: Duration::ZERO,
-                    max_backoff: Duration::ZERO,
-                });
+                .with_resilience(instant_retries(1, 5));
             let adapter =
                 OpenAIResponsesAdapter::with_client(config, Http::from_arc(client.clone()));
             let mut session = adapter
@@ -8356,21 +8272,10 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
 
     #[tokio::test]
     async fn aggregate_wire_limit_spans_retries() {
-        let client = Arc::new(ScriptedClient {
-            responses: Mutex::new(VecDeque::from([
-                WireResponse {
-                    status: StatusCode::OK,
-                    headers: sse_headers(),
-                    body: "1234567890",
-                },
-                WireResponse {
-                    status: StatusCode::OK,
-                    headers: sse_headers(),
-                    body: "1234567890",
-                },
-            ])),
-            requests: Mutex::new(Vec::new()),
-        });
+        let client = scripted([
+            wire(StatusCode::OK, "1234567890"),
+            wire(StatusCode::OK, "1234567890"),
+        ]);
         let config = OpenAIResponsesConfig::new("secret", "gpt-test")
             .with_limits(OpenAIResponsesLimits {
                 max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
@@ -8379,14 +8284,7 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
                 max_items: DEFAULT_MAX_ITEMS,
                 max_text_bytes: 8,
             })
-            .with_resilience(ResilienceConfig {
-                max_retries: 3,
-                retry_budget: Duration::from_secs(1),
-                attempt_timeout: None,
-                stream_idle_timeout: None,
-                initial_backoff: Duration::ZERO,
-                max_backoff: Duration::ZERO,
-            });
+            .with_resilience(instant_retries(3, 1));
         let adapter = OpenAIResponsesAdapter::with_client(config, Http::from_arc(client.clone()));
         let mut session = adapter
             .start_session(SessionConfig::new("session"))

@@ -677,6 +677,18 @@ fn rate_limits_stop_only_with_explicit_proof() {
                 Some(InsufficientQuota),
             ),
             (
+                r#"{"error":{"code":"insufficient_quota","metadata":{"raw":{"error":{"type":"content_filter"}}}}}"#,
+                Some(ContentPolicyViolation),
+            ),
+            (
+                r#"{"error":{"code":429,"metadata":{"error_type":"content_policy_violation","raw":{"error":{"code":"rate_limit_exceeded"}}}}}"#,
+                Some(ContentPolicyViolation),
+            ),
+            (
+                r#"{"error":{"code":"permission_denied","metadata":{"raw":{"error":{"code":"context_length_exceeded"}}}}}"#,
+                Some(PermissionDenied),
+            ),
+            (
                 r#"{"error":{"code":"rate_limit_exceeded","metadata":{"raw":{"error":{"type":"invalid_api_key"}}}}}"#,
                 Some(InvalidApiKey),
             ),
@@ -713,7 +725,7 @@ fn rate_limits_stop_only_with_explicit_proof() {
             );
             let result = request.open_response(false).await;
             if let Some(kind) = expected {
-                let error = result.unwrap_err();
+                let error = request.tracker.finish(result.unwrap_err());
                 let upstream = error.provider_failure().unwrap().upstream;
                 assert_eq!(upstream.http_status, Some(429));
                 assert!([upstream.code, upstream.error_type].contains(&kind));
@@ -1125,6 +1137,9 @@ impl HttpClient for Rejections {
         let (status, body) = self.replies[attempt];
         let mut headers = HeaderMap::new();
         headers.insert("x-request-id", HeaderValue::from_static("req-123"));
+        if body == "capacity" {
+            headers.insert("x-should-retry", HeaderValue::from_static("false"));
+        }
         Ok(HttpResponse::new(
             StatusCode::from_u16(status).unwrap(),
             headers,
@@ -1149,9 +1164,15 @@ impl CompletionsProvider for NamedProvider {
         STREAMING.config()
     }
     fn streaming(&self) -> bool {
-        true
+        self.0 != "buffered"
     }
     fn preprocess_response(&self, status: StatusCode, body: &str) -> Result<(), LoopError> {
+        match self.0 {
+            "cancel" | "buffered" => return Err(LoopError::Cancelled),
+            "unsafe" => return Err(StopReason::EffectUncertain.error()),
+            "denied" => return Err(StopReason::AccessDenied.error()),
+            _ => {}
+        }
         // Match the OpenAI adapter's strict envelope, plus a custom non-JSON provider.
         let overflow = match self.0 {
             "OpenAI" => {
@@ -1232,6 +1253,7 @@ fn completed_overflowing_and_locally_limited_streams_are_never_repeated() {
                     .to_vec(),
                 true,
             ),
+            (b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n".to_vec(), false),
             (refusal(3), false),
         ] {
             // A second request would find no scripted reply.
@@ -1387,6 +1409,83 @@ async fn all_rejections(
         .await
         .unwrap();
     session.begin_turn(turn_request(), None).await
+}
+
+#[test]
+fn router_rejection_signals_and_attempt_bound() {
+    block_on(async {
+        let error = all_rejections("OpenRouter", vec![(503, "capacity")], 1)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.provider_failure().unwrap().reason,
+            ProviderFailureReason::InvalidRequest
+        );
+        let mut headers = HeaderMap::new();
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap();
+        headers.insert(
+            "x-ratelimit-reset",
+            (now.as_millis() + 60_000).to_string().parse().unwrap(),
+        );
+        assert!(
+            (Duration::from_secs(50)..=Duration::from_secs(60))
+                .contains(&router_reset(&headers).unwrap())
+        );
+        headers.insert("x-ratelimit-reset", HeaderValue::from_static("0"));
+        assert_eq!(router_reset(&headers), Some(Duration::ZERO));
+        let response = HttpResponse::new(
+            StatusCode::BAD_REQUEST,
+            headers,
+            STREAMING.endpoint_url().into(),
+            Box::pin(stream::pending()),
+        );
+        let start = Instant::now();
+        assert!(
+            rejection_body(response, Some(Duration::from_millis(10)), None)
+                .await
+                .is_none()
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+    });
+}
+
+#[test]
+fn invalid_reqwest_builder_is_not_a_disconnect() {
+    let err = reqwest::Client::new().get(":").build().unwrap_err();
+    let tracker = recovery(&ResilienceConfig::unbounded(), None);
+    assert_eq!(
+        tracker.decide(http_fault(&HttpError::request(err))),
+        Action::Stop(StopReason::InvalidInput)
+    );
+}
+
+#[test]
+fn provider_stops_precede_unknown_envelope_recovery() {
+    block_on(async {
+        for (name, status) in [("cancel", 503), ("buffered", 200)] {
+            assert!(matches!(
+                all_rejections(name, vec![(status, "{}")], 1).await,
+                Err(LoopError::Cancelled)
+            ));
+        }
+        for (name, status, reason) in [
+            ("unsafe", 503, ProviderFailureReason::ReplayUnsafe),
+            ("OpenAI", 404, ProviderFailureReason::InvalidRequest),
+            (
+                "denied",
+                200,
+                ProviderFailureReason::Stopped(StopReason::AccessDenied),
+            ),
+        ] {
+            let body = "event: error\ndata: {\"error\":{\"message\":\"x\"}}\n\n";
+            let err = match all_rejections(name, vec![(status, body)], 1).await {
+                Ok(mut turn) => turn.next_event(None).await.unwrap_err(),
+                Err(err) => err,
+            };
+            assert_eq!(err.provider_failure().unwrap().reason, reason);
+        }
+    });
 }
 
 #[test]

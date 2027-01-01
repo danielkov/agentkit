@@ -117,6 +117,10 @@ fn http_reason(error: &HttpError, fallback: Reason) -> Reason {
             ..
         } => Reason::IdleTimeout,
         HttpError::Timeout { .. } => Reason::AttemptTimeout,
+        HttpError::InvalidUrl(_) | HttpError::InvalidHeader(_) | HttpError::Serialize(_) => {
+            Reason::InvalidRequest
+        }
+        HttpError::Request(_) if !error.is_retryable_transport() => Reason::InvalidRequest,
         _ => fallback,
     }
 }
@@ -224,24 +228,40 @@ fn provider_fault(reason: Reason, upstream: ProviderClassification) -> Fault {
 
 fn classify_error_event(data: &str) -> ProviderClassification {
     let value = serde_json::from_str::<serde_json::Value>(data).unwrap_or_default();
-    let error_type = value
-        .pointer("/error/type")
-        .filter(|kind| kind.is_string())
-        .and_then(|kind| serde_json::from_value(kind.clone()).ok())
-        .unwrap_or_default();
-    ProviderClassification {
-        error_type: if value.pointer("/error/type").and_then(|v| v.as_str())
-            == Some("permission_error")
+    classify_error(&value, None)
+}
+
+fn classify_error(value: &serde_json::Value, http_status: Option<u16>) -> ProviderClassification {
+    let kind = &value["error"]["type"];
+    let error_type = match kind.as_str() {
+        Some("permission_error") => UpstreamErrorKind::PermissionDenied,
+        Some("not_found_error" | "request_too_large") => UpstreamErrorKind::InvalidRequestError,
+        Some(_) => serde_json::from_value(kind.clone()).unwrap_or_default(),
+        None => UpstreamErrorKind::Unknown,
+    };
+    let code = match value["error"]["code"].as_str() {
+        Some("insufficient_quota") => UpstreamErrorKind::InsufficientQuota,
+        Some("content_policy_violation") => UpstreamErrorKind::ContentPolicyViolation,
+        _ if error_type == UpstreamErrorKind::Unknown
+            && matches!(http_status, Some(400 | 404 | 405 | 413 | 414 | 415 | 422)) =>
         {
-            UpstreamErrorKind::PermissionDenied
-        } else {
-            error_type
-        },
-        ..Default::default()
+            UpstreamErrorKind::InvalidRequestError
+        }
+        _ => UpstreamErrorKind::Unknown,
+    };
+    ProviderClassification {
+        error_type,
+        code,
+        http_status,
     }
 }
 
+fn has_server_effects(config: &AnthropicConfig) -> bool {
+    !config.server_tools.is_empty() || !config.mcp_servers.is_empty()
+}
+
 struct StreamingState {
+    server_effects: bool,
     recovery: Arc<Recovery>,
     body: BodyStream,
     decoder: SseDecoder,
@@ -291,6 +311,12 @@ impl Drop for PendingRejection<'_> {
 }
 
 impl ReplayRequest {
+    fn rejection_fault(&self, upstream: ProviderClassification) -> Fault {
+        let rejected = matches!(upstream.http_status, Some(400..=407 | 409..=499));
+        provider_fault(Reason::HttpStatus, upstream)
+            .unsafe_replay(has_server_effects(&self.config) && !rejected)
+    }
+
     async fn authentication_attempt(&self) -> Result<AuthenticationAttempt, LoopError> {
         let existing = self
             .authentication_attempt
@@ -436,7 +462,7 @@ impl ReplayRequest {
         .await
     }
 
-    /// Inspect only a complete, bounded HTTP 400 envelope. Failure to inspect is
+    /// Inspect only a complete, bounded rejection envelope. Failure to inspect is
     /// not evidence of context overflow; never expose the rejection body.
     async fn inspect_rejection(
         &self,
@@ -444,11 +470,8 @@ impl ReplayRequest {
         rejection: &mut HttpRejection,
     ) -> Result<ProviderClassification, LoopError> {
         let status = response.status().as_u16();
-        let mut upstream = ProviderClassification {
-            http_status: Some(status),
-            ..Default::default()
-        };
-        if !matches!(status, 400 | 401 | 403 | 429) {
+        let mut upstream = classify_error(&serde_json::Value::Null, Some(status));
+        if !matches!(status, 400 | 401 | 403 | 429 | 503 | 529) {
             return Ok(upstream);
         }
         let idle = self.resilience.stream_idle_timeout;
@@ -490,13 +513,7 @@ impl ReplayRequest {
                 {
                     return Err(error);
                 }
-                upstream.error_type = match rejection.error_type {
-                    Some("permission_error") => UpstreamErrorKind::PermissionDenied,
-                    Some("authentication_error") => UpstreamErrorKind::AuthenticationError,
-                    Some("invalid_request_error") => UpstreamErrorKind::InvalidRequestError,
-                    Some("rate_limit_error") => UpstreamErrorKind::RateLimitError,
-                    _ => UpstreamErrorKind::Unknown,
-                };
+                upstream = classify_error(&value, Some(status));
             }
             Err(error) if http_reason(&error, Reason::Protocol) == Reason::RetryBudget => {
                 let _ = self.recovery.decide(
@@ -570,6 +587,7 @@ impl ReplayRequest {
             match self.execute_attempt(request, &mut pending).await {
                 Ok(response) => {
                     let status = response.status();
+                    self.recovery.received_status(status.as_u16());
                     if status.is_success() {
                         return Ok(response);
                     }
@@ -578,7 +596,7 @@ impl ReplayRequest {
                         .rejection
                         .insert(HttpRejection::from_response(&response));
                     let upstream = self.inspect_rejection(response, rejection).await?;
-                    let fault = provider_fault(Reason::HttpStatus, upstream).hint(hint);
+                    let fault = self.rejection_fault(upstream).hint(hint);
                     self.recover(
                         self.recovery.decide(fault),
                         RetryCause::HttpRejection(rejection.clone()),
@@ -590,7 +608,20 @@ impl ReplayRequest {
                     if reason == Reason::RetryBudget {
                         return Err(StopReason::DeadlineReached.error());
                     }
-                    let fault = Fault::new(reason);
+                    let fault = if let HttpError::Request(source) = &error
+                        && let Some(status) = source
+                            .downcast_ref::<reqwest::Error>()
+                            .and_then(reqwest::Error::status)
+                    {
+                        self.recovery.received_status(status.as_u16());
+                        let upstream =
+                            classify_error(&serde_json::Value::Null, Some(status.as_u16()));
+                        self.rejection_fault(upstream)
+                    } else {
+                        Fault::new(reason).unsafe_replay(
+                            has_server_effects(&self.config) && reason != Reason::InvalidRequest,
+                        )
+                    };
                     self.recover(self.recovery.decide(fault), RetryCause::Transport)
                         .await?;
                 }
@@ -642,19 +673,7 @@ impl ModelSession for AnthropicSession {
             self.observer.clone(),
             self.failures.clone(),
         );
-        // A dropped opener has no caller left to deliver a cancellation error.
-        // Hand off responsibility only once the turn is ready.
-        struct Opening<'a>(Option<&'a Recovery>);
-        impl Drop for Opening<'_> {
-            fn drop(&mut self) {
-                if let Some(recovery) = self.0
-                    && !std::thread::panicking()
-                {
-                    let _ = recovery.finish(LoopError::Cancelled);
-                }
-            }
-        }
-        let mut opening = Opening(Some(&recovery));
+        let opening = recovery.guard();
         let request_future = async {
             let body =
                 request::encode_request_bytes_cached(&config, &turn_request, &mut self.wire_cache)
@@ -690,6 +709,7 @@ impl ModelSession for AnthropicSession {
                     });
                     return Ok(AnthropicTurn {
                         inner: TurnInner::Streaming(Box::new(StreamingState {
+                            server_effects: has_server_effects(&config),
                             recovery: recovery.clone(),
                             body: response.bytes_stream(),
                             decoder: SseDecoder::new(),
@@ -737,7 +757,10 @@ impl ModelSession for AnthropicSession {
                     )),
                 };
                 replay_request
-                    .recover(recovery.decide(fault), RetryCause::Transport)
+                    .recover(
+                        recovery.decide(fault.unsafe_replay(has_server_effects(&config))),
+                        RetryCause::Transport,
+                    )
                     .await?;
             }
         };
@@ -752,7 +775,7 @@ impl ModelSession for AnthropicSession {
         } else {
             request_future.await
         };
-        opening.0 = None;
+        opening.disarm();
         result.map_err(|error| recovery.finish(error))
     }
 
@@ -775,9 +798,13 @@ impl Drop for StreamingState {
 
 impl ModelTurn for AnthropicTurn {
     fn on_cancelled(&mut self) {
+        self.on_stopped(StopReason::Cancelled);
+    }
+
+    fn on_stopped(&mut self, reason: StopReason) {
         if let TurnInner::Streaming(state) = &mut self.inner {
             state.replacement = None;
-            let _ = state.recovery.finish(LoopError::Cancelled);
+            let _ = state.recovery.finish(reason.error());
         }
     }
     async fn next_event(
@@ -852,6 +879,7 @@ async fn next_streaming_event(
 ) -> Result<Option<ModelTurnEvent>, LoopError> {
     let StreamingState {
         recovery,
+        server_effects,
         body,
         decoder,
         translator,
@@ -936,7 +964,10 @@ async fn next_streaming_event(
                 match result {
                     Ok(()) => None,
                     // Never repeat a completed response or a context overflow.
-                    Err(error) if translator.is_done() || error.is_context_length_exceeded() => {
+                    Err(error)
+                        if translator.is_done()
+                            || (!translator.refused() && error.is_context_length_exceeded()) =>
+                    {
                         return Err(error);
                     }
                     Err(error) => {
@@ -969,7 +1000,14 @@ async fn next_streaming_event(
         let Some(failure) = failure else {
             continue;
         };
+        if translator.refused() {
+            upstream = Some(ProviderClassification {
+                code: UpstreamErrorKind::ContentPolicyViolation,
+                ..Default::default()
+            });
+        }
         let fault = provider_fault(reason, upstream.unwrap_or_default())
+            .unsafe_replay(*server_effects)
             .visible(*visible_output && !*allow_supersession);
         let action = recovery.decide(fault);
         match action {
@@ -1162,8 +1200,8 @@ mod tests {
         async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
             let (status, body): (u16, &[u8]) = match self.0.fetch_add(1, Ordering::SeqCst) {
                 0 => (530, b"SECRET"),
-                1 => (400, br#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.0: SECRET"}}"#),
-                2 => (429, br#"{"error":{"code":"insufficient_quota"}}"#),
+                1 => (503, br#"{"type":"error","error":{"type":"overloaded_error","message":"SECRET"}}"#),
+                2 => (429, br#"{"error":{"type":"rate_limit_error"}}"#),
                 3 => (400, br#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: SECRET"}}"#),
                 _ => panic!("context overflow must not be retried"),
             };
@@ -1177,7 +1215,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reports_bad_request_before_server_directed_backoff() {
+    async fn bad_request_stops_despite_server_directed_backoff() {
         struct BadRequest;
         #[async_trait::async_trait]
         impl HttpClient for BadRequest {
@@ -1203,12 +1241,10 @@ mod tests {
             .start_session(SessionConfig::new("session"))
             .await
             .unwrap();
-        let turn = session.begin_turn(test_request(), None);
-        futures_util::pin_mut!(turn);
-        assert!(futures_util::poll!(turn).is_pending());
+        assert!(session.begin_turn(test_request(), None).await.is_err());
         let event = rx.try_recv().unwrap();
-        assert_eq!(event.delay, Some(Duration::from_secs(60)));
-        assert_eq!(event.retry_number, Some(0));
+        assert_eq!(event.delay, None);
+        assert_eq!(event.retry_number, None);
         let RetryCause::HttpRejection(rejection) = event.cause else {
             panic!("expected HTTP rejection")
         };
@@ -1257,17 +1293,13 @@ mod tests {
                 let RetryCause::HttpRejection(rejection) = &event.cause else {
                     panic!("expected HTTP rejection")
                 };
-                assert_eq!(rejection.status.as_u16(), [530, 400, 429, 400][index]);
-                if index == 1 || index == 3 {
+                assert_eq!(rejection.status.as_u16(), [530, 503, 429, 400][index]);
+                if index == 1 {
+                    assert_eq!(rejection.error_type, Some("overloaded_error"));
+                }
+                if index == 3 {
                     assert_eq!(rejection.error_type, Some("invalid_request_error"));
-                    assert_eq!(
-                        rejection.classification,
-                        Some(if index == 1 {
-                            "invalid_message"
-                        } else {
-                            "context_length_exceeded"
-                        })
-                    );
+                    assert_eq!(rejection.classification, Some("context_length_exceeded"));
                 }
             }
             if limit.is_some() {
@@ -1394,7 +1426,7 @@ mod tests {
         };
         let failures: [&'static [u8]; 5] = [
             b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n",
-            b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\"}}\n\n",
+            b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\"}}\n\n",
             b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"unknown_error\"}}\n\n",
             b"event: message_start\ndata: not-json\n\n",
             b"\xff",
@@ -1435,6 +1467,89 @@ data: {"type":"error","error":{"type":"invalid_request_error","message":"prompt 
             }
             assert_eq!(events.try_iter().count(), failures.len());
         }
+    }
+
+    #[tokio::test]
+    async fn refusal_without_message_stop_is_terminal_even_with_supersession() {
+        let body = b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"}}\n\n";
+        let (adapter, _events) = observed_adapter(
+            vec![Ok(reply(
+                200,
+                Box::pin(stream::iter([Ok(Bytes::from_static(body))])),
+            ))],
+            true,
+            2,
+        );
+        let mut session = adapter
+            .start_session(SessionConfig::new("session").with_response_attempt_supersession())
+            .await
+            .unwrap();
+        let mut turn = session.begin_turn(test_request(), None).await.unwrap();
+        let error = turn.next_event(None).await.unwrap_err();
+        assert_eq!(
+            error.provider_failure().unwrap().reason,
+            Reason::Stopped(StopReason::AccessDenied)
+        );
+    }
+
+    #[tokio::test]
+    async fn deterministic_client_and_provider_errors_stop_without_retry() {
+        let builder = reqwest::Client::new().get("://").build().unwrap_err();
+        for (response, reason) in [
+            (Err(HttpError::request(builder)), Reason::InvalidRequest),
+            (
+                Ok(reply(404, Box::pin(stream::empty()))),
+                Reason::InvalidRequest,
+            ),
+            (
+                Ok(reply(
+                    429,
+                    Box::pin(stream::iter([Ok(Bytes::from_static(
+                        br#"{"error":{"code":"insufficient_quota"}}"#,
+                    ))])),
+                )),
+                Reason::Stopped(StopReason::QuotaUnavailable),
+            ),
+        ] {
+            let (adapter, _events) = observed_adapter(vec![response], true, 2);
+            let mut session = adapter
+                .start_session(SessionConfig::new("session"))
+                .await
+                .unwrap();
+            let error = session
+                .begin_turn(test_request(), None)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(error.provider_failure().unwrap().reason, reason);
+        }
+    }
+
+    #[tokio::test]
+    async fn server_tool_send_cannot_replay_after_lost_headers() {
+        let (mut adapter, _events) = observed_adapter(
+            vec![Err(HttpError::request(std::io::Error::other("reset")))],
+            true,
+            2,
+        );
+        Arc::make_mut(&mut adapter.config)
+            .server_tools
+            .push(boxed(RawServerTool::new(
+                serde_json::json!({"type":"custom","name":"custom"}),
+            )));
+        let mut session = adapter
+            .start_session(SessionConfig::new("session"))
+            .await
+            .unwrap();
+        let error = session
+            .begin_turn(test_request(), None)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.provider_failure().unwrap().reason,
+            Reason::ReplayUnsafe
+        );
     }
 
     #[tokio::test]
@@ -1541,7 +1656,7 @@ data: {"type":"error","error":{"type":"invalid_request_error","message":"prompt 
     }
 
     #[tokio::test]
-    async fn body_deadline_retains_previous_failure_across_open_and_replacement() {
+    async fn body_deadline_does_not_report_an_earlier_send() {
         for (streaming, replay) in [(false, false), (true, false), (true, true)] {
             let mut replies = vec![Ok(reply(429, Box::pin(stream::empty())))];
             if replay {
@@ -1563,14 +1678,9 @@ data: {"type":"error","error":{"type":"invalid_request_error","message":"prompt 
             } else {
                 assert!(result.is_err());
             }
-            let last = if replay {
-                Reason::Transport
-            } else {
-                Reason::HttpStatus
-            };
             assert_eq!(
                 rx.try_iter().collect::<Vec<_>>(),
-                [(Reason::RetryBudget, Some(last))]
+                [(Reason::RetryBudget, None)]
             );
         }
     }
@@ -2041,11 +2151,7 @@ data: {"type":"error","error":{"type":"invalid_request_error","message":"prompt 
             let error = turn.next_event(None).await.unwrap_err();
             assert_eq!(error.is_context_length_exceeded(), expected);
             assert!(!format!("{error:?} {error}").contains("SECRET-PROMPT"));
-            // Only a confirmed overflow stops before the retry limit.
-            assert_eq!(
-                client.calls.load(Ordering::SeqCst),
-                if expected { 2 } else { 3 }
-            );
+            assert_eq!(client.calls.load(Ordering::SeqCst), 2);
         }
     }
 
@@ -2436,6 +2542,7 @@ data: {"type":"error","error":{"type":"invalid_request_error","message":"prompt 
         ));
         AnthropicTurn {
             inner: TurnInner::Streaming(Box::new(StreamingState {
+                server_effects: false,
                 recovery: recovery(
                     &ResilienceConfig::no_retries(),
                     None,
@@ -2497,6 +2604,7 @@ data: {"type":"error","error":{"type":"invalid_request_error","message":"prompt 
         });
         let mut turn = AnthropicTurn {
             inner: TurnInner::Streaming(Box::new(StreamingState {
+                server_effects: false,
                 recovery: recovery(
                     &ResilienceConfig::no_retries(),
                     None,
@@ -2543,6 +2651,7 @@ data: {"type":"error","error":{"type":"invalid_request_error","message":"prompt 
         });
         let mut turn = AnthropicTurn {
             inner: TurnInner::Streaming(Box::new(StreamingState {
+                server_effects: false,
                 recovery: recovery(
                     &ResilienceConfig::no_retries(),
                     None,
@@ -2642,6 +2751,10 @@ fn context_length_failure(value: &serde_json::Value, status: Option<u16>) -> Opt
     };
     if value.get("type")?.as_str()? != "error"
         || value.pointer("/error/type")?.as_str()? != "invalid_request_error"
+        || matches!(
+            value["error"]["code"].as_str(),
+            Some("content_policy_violation" | "insufficient_quota")
+        )
         || !value
             .pointer("/error/message")?
             .as_str()?
@@ -2650,6 +2763,7 @@ fn context_length_failure(value: &serde_json::Value, status: Option<u16>) -> Opt
         return None;
     }
     Some(LoopError::ProviderFailure(Box::new(ProviderFailure {
+        recovery_complete: false,
         route: ProviderRoute::Anthropic,
         reason: ProviderFailureReason::InvalidRequest,
         last_attempt_reason: Some(ProviderFailureReason::InvalidRequest),
@@ -2684,6 +2798,7 @@ mod context_length_tests {
             assert!(context_length_error(body, Some(status)).is_none());
         }
         for body in [
+            r#"{"type":"error","error":{"type":"invalid_request_error","code":"content_policy_violation","message":"prompt is too long: SECRET"}}"#,
             "prompt is too long: SECRET",
             "{}",
             r#"{"type":"error","error":{"type":"invalid_request_error","message":"too many tokens"}}"#,

@@ -744,6 +744,11 @@ pub trait ModelTurn: Send {
     /// The default is a no-op; adapters can finalize retry accounting here.
     fn on_cancelled(&mut self) {}
 
+    /// Terminate provisional delivery while preserving the actual local reason.
+    fn on_stopped(&mut self, _reason: inference::StopReason) {
+        self.on_cancelled();
+    }
+
     /// Retrieve the next event from the model's response stream.
     ///
     /// Returns `Ok(None)` when the stream is exhausted.
@@ -2666,17 +2671,7 @@ where
                             .await
                     };
                     match retry {
-                        Ok(true) => {
-                            // A detached result can unblock an interrupted raw session.
-                            // Never reuse a prepared request after changing the input.
-                            if unmanaged.is_some()
-                                && !emitted_output
-                                && let (_, Some(step)) = self.drain_pending_loop_updates().await?
-                            {
-                                return Ok(step);
-                            }
-                            continue 'generation;
-                        }
+                        Ok(true) => continue 'generation,
                         Ok(false) => return Err(error),
                         Err(LoopError::Cancelled) => {
                             self.task_manager
@@ -2777,7 +2772,14 @@ where
                     }
                     failure => {
                         let error = failure.err().unwrap_or_else(|| {
-                            LoopError::Provider("model turn ended without a Finished event".into())
+                            LoopError::ProviderFailure(Box::new(ProviderFailure {
+                                recovery_complete: false,
+                                route: ProviderRoute::Unknown,
+                                reason: ProviderFailureReason::Protocol,
+                                last_attempt_reason: None,
+                                upstream: Default::default(),
+                                accounting: Default::default(),
+                            }))
                         });
                         record_inference_error(&chat_span, &error);
                         drop(chat_span);
@@ -5582,7 +5584,8 @@ impl LoopError {
     /// client errors, cancellation, and replay-unsafe failures are ignored.
     pub fn is_context_length_exceeded(&self) -> bool {
         self.provider_failure().is_some_and(|failure| {
-            failure.upstream.code == UpstreamErrorKind::ContextLengthExceeded
+            inference::refusal(failure.upstream, false).is_none()
+                && failure.upstream.code == UpstreamErrorKind::ContextLengthExceeded
                 && matches!(
                     failure.reason,
                     ProviderFailureReason::InvalidRequest
@@ -7541,29 +7544,10 @@ mod tests {
             .build()
             .unwrap();
 
-        let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-1"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
-            .await
-            .unwrap();
+        let mut driver = agent.start(SessionConfig::new("session-1")).await.unwrap();
 
         driver
-            .submit_input(vec![Item {
-                id: None,
-                kind: ItemKind::User,
-                parts: vec![Part::Text(TextPart {
-                    text: "ping".into(),
-                    metadata: MetadataMap::new(),
-                })],
-                metadata: MetadataMap::new(),
-                usage: None,
-                finish_reason: None,
-                created_at: None,
-            }])
+            .submit_input(vec![Item::text(ItemKind::User, "ping")])
             .unwrap();
 
         let result = run_until_finished(&mut driver).await;
@@ -7620,12 +7604,7 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-mutation-point"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-mutation-point"))
             .await
             .unwrap();
 
@@ -8010,12 +7989,7 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-no-valid-input"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-no-valid-input"))
             .await
             .unwrap();
 
@@ -8053,29 +8027,10 @@ mod tests {
             .build()
             .unwrap();
 
-        let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-2"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
-            .await
-            .unwrap();
+        let mut driver = agent.start(SessionConfig::new("session-2")).await.unwrap();
 
         driver
-            .submit_input(vec![Item {
-                id: None,
-                kind: ItemKind::User,
-                parts: vec![Part::Text(TextPart {
-                    text: "ping".into(),
-                    metadata: MetadataMap::new(),
-                })],
-                metadata: MetadataMap::new(),
-                usage: None,
-                finish_reason: None,
-                created_at: None,
-            }])
+            .submit_input(vec![Item::text(ItemKind::User, "ping")])
             .unwrap();
 
         let result = run_until_finished(&mut driver).await;
@@ -8113,12 +8068,7 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-failing-start-event"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-failing-start-event"))
             .await
             .unwrap();
 
@@ -8157,12 +8107,7 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-run-then-deny-start-event"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-run-then-deny-start-event"))
             .await
             .unwrap();
 
@@ -8225,28 +8170,12 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-background"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-background"))
             .await
             .unwrap();
 
         driver
-            .submit_input(vec![Item {
-                id: None,
-                kind: ItemKind::User,
-                parts: vec![Part::Text(TextPart {
-                    text: "ping".into(),
-                    metadata: MetadataMap::new(),
-                })],
-                metadata: MetadataMap::new(),
-                usage: None,
-                finish_reason: None,
-                created_at: None,
-            }])
+            .submit_input(vec![Item::text(ItemKind::User, "ping")])
             .unwrap();
 
         let first = driver.next().await.unwrap();
@@ -8457,12 +8386,7 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-detached-progress"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-detached-progress"))
             .await
             .unwrap();
 
@@ -8548,12 +8472,9 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-cancel-delayed-background-approval"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new(
+                "session-cancel-delayed-background-approval",
+            ))
             .await
             .unwrap();
 
@@ -9149,28 +9070,12 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-cancel"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-cancel"))
             .await
             .unwrap();
 
         driver
-            .submit_input(vec![Item {
-                id: None,
-                kind: ItemKind::User,
-                parts: vec![Part::Text(TextPart {
-                    text: "do the long task".into(),
-                    metadata: MetadataMap::new(),
-                })],
-                metadata: MetadataMap::new(),
-                usage: None,
-                finish_reason: None,
-                created_at: None,
-            }])
+            .submit_input(vec![Item::text(ItemKind::User, "do the long task")])
             .unwrap();
 
         let cancelled = tokio::join!(async { driver.next().await }, async {
@@ -9194,18 +9099,7 @@ mod tests {
         }
 
         driver
-            .submit_input(vec![Item {
-                id: None,
-                kind: ItemKind::User,
-                parts: vec![Part::Text(TextPart {
-                    text: "try again".into(),
-                    metadata: MetadataMap::new(),
-                })],
-                metadata: MetadataMap::new(),
-                usage: None,
-                finish_reason: None,
-                created_at: None,
-            }])
+            .submit_input(vec![Item::text(ItemKind::User, "try again")])
             .unwrap();
 
         let result = driver.next().await.unwrap();
@@ -9252,28 +9146,12 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-mixed-cancel"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-mixed-cancel"))
             .await
             .unwrap();
 
         driver
-            .submit_input(vec![Item {
-                id: None,
-                kind: ItemKind::User,
-                parts: vec![Part::Text(TextPart {
-                    text: "run both".into(),
-                    metadata: MetadataMap::new(),
-                })],
-                metadata: MetadataMap::new(),
-                usage: None,
-                finish_reason: None,
-                created_at: None,
-            }])
+            .submit_input(vec![Item::text(ItemKind::User, "run both")])
             .unwrap();
 
         let cancelled = tokio::join!(async { driver.next().await }, async {
@@ -9342,28 +9220,12 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-cancel-mid-call"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-cancel-mid-call"))
             .await
             .unwrap();
 
         driver
-            .submit_input(vec![Item {
-                id: None,
-                kind: ItemKind::User,
-                parts: vec![Part::Text(TextPart {
-                    text: "run the tool".into(),
-                    metadata: MetadataMap::new(),
-                })],
-                metadata: MetadataMap::new(),
-                usage: None,
-                finish_reason: None,
-                created_at: None,
-            }])
+            .submit_input(vec![Item::text(ItemKind::User, "run the tool")])
             .unwrap();
 
         let cancelled = tokio::join!(async { driver.next().await }, async {
@@ -9562,28 +9424,12 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-approval"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-approval"))
             .await
             .unwrap();
 
         driver
-            .submit_input(vec![Item {
-                id: None,
-                kind: ItemKind::User,
-                parts: vec![Part::Text(TextPart {
-                    text: "ping".into(),
-                    metadata: MetadataMap::new(),
-                })],
-                metadata: MetadataMap::new(),
-                usage: None,
-                finish_reason: None,
-                created_at: None,
-            }])
+            .submit_input(vec![Item::text(ItemKind::User, "ping")])
             .unwrap();
 
         let first = driver.next().await.unwrap();
@@ -9620,12 +9466,7 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-approval-start-event"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-approval-start-event"))
             .await
             .unwrap();
 
@@ -9683,12 +9524,7 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-cancel-pending-approval"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-cancel-pending-approval"))
             .await
             .unwrap();
 
@@ -9780,12 +9616,7 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-resolved-approval-cancel-race"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-resolved-approval-cancel-race"))
             .await
             .unwrap();
 
@@ -9824,28 +9655,12 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-approval-patched"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-approval-patched"))
             .await
             .unwrap();
 
         driver
-            .submit_input(vec![Item {
-                id: None,
-                kind: ItemKind::User,
-                parts: vec![Part::Text(TextPart {
-                    text: "ping".into(),
-                    metadata: MetadataMap::new(),
-                })],
-                metadata: MetadataMap::new(),
-                usage: None,
-                finish_reason: None,
-                created_at: None,
-            }])
+            .submit_input(vec![Item::text(ItemKind::User, "ping")])
             .unwrap();
 
         match driver.next().await.unwrap() {
@@ -9876,28 +9691,12 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-dual-approval"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-dual-approval"))
             .await
             .unwrap();
 
         driver
-            .submit_input(vec![Item {
-                id: None,
-                kind: ItemKind::User,
-                parts: vec![Part::Text(TextPart {
-                    text: "run both approvals".into(),
-                    metadata: MetadataMap::new(),
-                })],
-                metadata: MetadataMap::new(),
-                usage: None,
-                finish_reason: None,
-                created_at: None,
-            }])
+            .submit_input(vec![Item::text(ItemKind::User, "run both approvals")])
             .unwrap();
 
         let pending_first = match driver.next().await.unwrap() {
@@ -10011,28 +9810,12 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-dual-approval-cancel"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-dual-approval-cancel"))
             .await
             .unwrap();
 
         driver
-            .submit_input(vec![Item {
-                id: None,
-                kind: ItemKind::User,
-                parts: vec![Part::Text(TextPart {
-                    text: "run both approvals".into(),
-                    metadata: MetadataMap::new(),
-                })],
-                metadata: MetadataMap::new(),
-                usage: None,
-                finish_reason: None,
-                created_at: None,
-            }])
+            .submit_input(vec![Item::text(ItemKind::User, "run both approvals")])
             .unwrap();
 
         for expected_call in ["call-1", "call-2"] {
@@ -10108,15 +9891,7 @@ mod tests {
             .build()
             .unwrap();
 
-        let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-4"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
-            .await
-            .unwrap();
+        let mut driver = agent.start(SessionConfig::new("session-4")).await.unwrap();
 
         for text in ["first", "second"] {
             driver
@@ -10238,12 +10013,7 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-dynamic-tools"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-dynamic-tools"))
             .await
             .unwrap();
 
@@ -10295,12 +10065,7 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-catalog-events"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-catalog-events"))
             .await
             .unwrap();
 
@@ -10373,35 +10138,13 @@ mod tests {
             .unwrap();
 
         driver
-            .submit_input(vec![Item {
-                id: None,
-                kind: ItemKind::User,
-                parts: vec![Part::Text(TextPart {
-                    text: "first".into(),
-                    metadata: MetadataMap::new(),
-                })],
-                metadata: MetadataMap::new(),
-                usage: None,
-                finish_reason: None,
-                created_at: None,
-            }])
+            .submit_input(vec![Item::text(ItemKind::User, "first")])
             .unwrap();
         let _ = driver.next().await.unwrap();
 
         driver
             .submit_input_with_cache(
-                vec![Item {
-                    id: None,
-                    kind: ItemKind::User,
-                    parts: vec![Part::Text(TextPart {
-                        text: "second".into(),
-                        metadata: MetadataMap::new(),
-                    })],
-                    metadata: MetadataMap::new(),
-                    usage: None,
-                    finish_reason: None,
-                    created_at: None,
-                }],
+                vec![Item::text(ItemKind::User, "second")],
                 override_cache.clone(),
             )
             .unwrap();
@@ -10658,12 +10401,7 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("yield-session"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("yield-session"))
             .await
             .unwrap();
 
@@ -11036,28 +10774,12 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("observer-session"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("observer-session"))
             .await
             .unwrap();
 
         driver
-            .submit_input(vec![Item {
-                id: None,
-                kind: ItemKind::User,
-                parts: vec![Part::Text(TextPart {
-                    text: "ping".into(),
-                    metadata: MetadataMap::new(),
-                })],
-                metadata: MetadataMap::new(),
-                usage: None,
-                finish_reason: None,
-                created_at: None,
-            }])
+            .submit_input(vec![Item::text(ItemKind::User, "ping")])
             .unwrap();
 
         let result = run_until_finished(&mut driver).await;

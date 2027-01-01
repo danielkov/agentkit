@@ -21,6 +21,7 @@ pub(crate) fn provider_error(
     upstream: ProviderClassification,
 ) -> LoopError {
     LoopError::ProviderFailure(Box::new(ProviderFailure {
+        recovery_complete: false,
         route: ProviderRoute::Gemini,
         reason,
         last_attempt_reason: None,
@@ -42,7 +43,9 @@ fn google_status_kind(status: Option<&str>) -> UpstreamErrorKind {
         Some("DEADLINE_EXCEEDED") => UpstreamErrorKind::TemporarilyUnavailable,
         Some("UNAUTHENTICATED") => UpstreamErrorKind::Unauthorized,
         Some("PERMISSION_DENIED") => UpstreamErrorKind::PermissionDenied,
-        Some("INVALID_ARGUMENT") => UpstreamErrorKind::InvalidRequestError,
+        Some("INVALID_ARGUMENT" | "NOT_FOUND" | "FAILED_PRECONDITION" | "OUT_OF_RANGE") => {
+            UpstreamErrorKind::InvalidRequestError
+        }
         _ => UpstreamErrorKind::Unknown,
     }
 }
@@ -66,6 +69,11 @@ pub(crate) fn classify_value(value: &Value, status: Option<u16>) -> ProviderClas
             .map(|s| s as u16)
     });
 
+    if matches!(http_status, Some(400 | 404 | 405 | 413 | 414 | 415 | 422))
+        && code == UpstreamErrorKind::Unknown
+    {
+        code = UpstreamErrorKind::InvalidRequestError;
+    }
     if http_status == Some(400)
         && raw_status == Some("INVALID_ARGUMENT")
         && error
@@ -91,6 +99,7 @@ pub(crate) fn classify_http_body(body: Option<&str>, status: u16) -> ProviderCla
     }
     ProviderClassification {
         error_type: match status {
+            400 | 404 | 405 | 413 | 414 | 415 | 422 => UpstreamErrorKind::InvalidRequestError,
             401 => UpstreamErrorKind::Unauthorized,
             429 => UpstreamErrorKind::RateLimitExceeded,
             500 => UpstreamErrorKind::ServerError,
@@ -123,6 +132,7 @@ pub(crate) fn context_length_error(body: &str, status: Option<u16>) -> Option<Lo
         return None;
     }
     Some(LoopError::ProviderFailure(Box::new(ProviderFailure {
+        recovery_complete: false,
         route: ProviderRoute::Gemini,
         reason: ProviderFailureReason::InvalidRequest,
         last_attempt_reason: Some(ProviderFailureReason::InvalidRequest),
@@ -144,6 +154,9 @@ fn is_context_length_message(message: &str) -> bool {
 
 // A generic quota failure may replenish. Stop only on evidence that it cannot.
 fn quota_can_retry(error: &Value) -> bool {
+    if error["message"].as_str().is_some_and(quota_unavailable) {
+        return false;
+    }
     let Some(details) = error.get("details").and_then(Value::as_array) else {
         return true;
     };
@@ -164,23 +177,28 @@ fn quota_can_retry(error: &Value) -> bool {
                 let Some(raw) = violation[field].as_str() else {
                     continue;
                 };
-                let text = raw.to_ascii_lowercase();
-                if [
-                    "billing disabled",
-                    "disabled",
-                    "limit: 0",
-                    "limit is 0",
-                    "non-replenishing",
-                ]
-                .iter()
-                .any(|term| text.contains(term))
-                {
+                if quota_unavailable(raw) {
                     return false;
                 }
             }
         }
     }
     true
+}
+
+fn quota_unavailable(raw: &str) -> bool {
+    let text = raw.to_ascii_lowercase();
+    text.contains("disabled")
+        || text.contains("non-replenishing")
+        || ["limit:", "limit is", "limit="].iter().any(|prefix| {
+            text.split(prefix).skip(1).any(|tail| {
+                let value = tail
+                    .trim_start()
+                    .split(|c: char| !c.is_ascii_digit() && c != '.')
+                    .next();
+                matches!(value, Some("0" | "0."))
+            })
+        })
 }
 
 /// Extracts `google.rpc.RetryInfo.retryDelay` (e.g. `"15s"` or `"2.5s"`) from a
@@ -201,15 +219,24 @@ pub(crate) fn gemini_retry_hint(body: &str) -> Option<Duration> {
 }
 
 fn parse_protobuf_duration(raw: &str) -> Option<Duration> {
-    let seconds_str = raw.trim().strip_suffix('s')?;
-    let seconds: f64 = seconds_str.parse().ok()?;
-    if !seconds.is_finite() || seconds < 0.0 {
+    let number = raw.strip_suffix('s')?;
+    let (seconds, nanos) = match number.split_once('.') {
+        Some((seconds, fraction)) => {
+            if !(1..=9).contains(&fraction.len()) || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (
+                seconds,
+                fraction.parse::<u32>().ok()? * 10u32.pow(9 - fraction.len() as u32),
+            )
+        }
+        None => (number, 0),
+    };
+    if !seconds.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    if seconds >= Duration::MAX.as_secs_f64() {
-        return Some(Duration::MAX);
-    }
-    Duration::try_from_secs_f64(seconds).ok()
+    let seconds = seconds.parse::<u64>().ok()?;
+    (seconds <= 315_576_000_000).then(|| Duration::new(seconds, nanos))
 }
 
 #[cfg(test)]
@@ -251,6 +278,26 @@ mod tests {
     }
 
     #[test]
+    fn retry_info_requires_valid_protobuf_seconds_and_exact_nanoseconds() {
+        for raw in [
+            "1e8s",
+            "-1s",
+            "+1s",
+            "1.s",
+            ".1s",
+            "0.0000000001s",
+            "315576000001s",
+            " 1s",
+        ] {
+            assert_eq!(parse_protobuf_duration(raw), None, "{raw}");
+        }
+        assert_eq!(
+            parse_protobuf_duration("315576000000.000000001s"),
+            Some(Duration::new(315_576_000_000, 1))
+        );
+    }
+
+    #[test]
     fn parses_google_rpc_retry_info_delay() {
         let body = json!({
             "error": {
@@ -270,38 +317,6 @@ mod tests {
             gemini_retry_hint(&body),
             Some(Duration::from_millis(12_500))
         );
-    }
-
-    #[test]
-    fn recovery_throttles_scheduled_and_emits_idempotent_terminal() {
-        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let capture = events.clone();
-        let tracker = Recovery::new(
-            ProviderRoute::Gemini,
-            Some(Arc::new(move |event| {
-                capture.lock().unwrap().push(event);
-            })),
-            10,
-            Duration::MAX,
-            Duration::ZERO,
-            Duration::ZERO,
-        );
-        let err = local_error(ProviderFailureReason::Transport);
-        for _ in 0..5 {
-            tracker.started_attempt();
-            let _ = tracker.decide(Fault::from_error(&err));
-            tracker.completed_wait(Duration::from_millis(10));
-        }
-        let terminal = tracker.finish(local_error(ProviderFailureReason::RetryBudget));
-        assert_eq!(terminal.provider_failure().unwrap().accounting.attempts, 5);
-        assert_eq!(
-            terminal.provider_failure().unwrap().route,
-            ProviderRoute::Gemini
-        );
-        tracker.succeed(); // idempotent
-        let events = events.lock().unwrap();
-        assert_eq!(events.len(), 2);
-        assert!(matches!(events[1], ProviderRetryEvent::Stopped(_)));
     }
 
     #[test]

@@ -603,7 +603,7 @@ pub(super) async fn send(
     let request_text = std::str::from_utf8(&request)
         .map_err(|_| local_failure("could not serialize WebSocket request"))?;
     // Once send is polled, delivery is ambiguous. The caller checks replay policy.
-    context.websocket_sent = true;
+    context.generation_sent = true;
     run_bounded_http(
         async {
             *http_cause = None;
@@ -825,6 +825,7 @@ async fn connect(
         .map_err(|error| transport_failure(HttpError::request(error)))?;
     let status = response.status();
     if status != StatusCode::SWITCHING_PROTOCOLS {
+        context.recovery.received_status(status.as_u16());
         let cause =
             RetryCause::HttpRejection(HttpRejection::from_headers(status, response.headers()));
         *http_cause = Some(cause.clone());

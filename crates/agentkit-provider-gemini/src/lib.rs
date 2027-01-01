@@ -48,7 +48,7 @@ use agentkit_http::{
     HttpError, HttpRejection, HttpResponse, LogicalDeadline, ResilienceConfig, RetryCause,
     StreamIdleTimer, TruncatedStreamDetector, is_retryable_body_read, retry_hint, run_bounded,
 };
-use agentkit_loop::inference::{Action, Fault, Recovery, StopReason};
+use agentkit_loop::inference::{Action, Fault, Recovery, RecoveryGuard, StopReason};
 use agentkit_loop::{
     LoopError, ModelAdapter, ModelSession, ModelTurn, ModelTurnEvent, ProviderFailureReason,
     RetryObserver, SessionConfig, TurnRequest, UpstreamErrorKind,
@@ -135,7 +135,7 @@ pub struct GeminiSession {
 /// A turn in progress against the Gemini API.
 pub struct GeminiTurn {
     inner: TurnInner,
-    recovery: Arc<Recovery>,
+    recovery: RecoveryGuard,
     hint: Arc<Mutex<Option<Duration>>>,
 }
 
@@ -186,7 +186,6 @@ struct ReplayRequest {
 struct PendingRejection<'a> {
     request: &'a ReplayRequest,
     rejection: Option<HttpRejection>,
-    inspecting: bool,
 }
 
 impl Drop for PendingRejection<'_> {
@@ -194,14 +193,6 @@ impl Drop for PendingRejection<'_> {
         if !std::thread::panicking()
             && let Some(rejection) = self.rejection.take()
         {
-            if self.inspecting {
-                // The optional body read was cancelled before it could report the status.
-                let _ = self.request.recovery.decide(
-                    Fault::new(ProviderFailureReason::HttpStatus)
-                        .upstream(classify_http_body(None, rejection.status.as_u16()))
-                        .stop(StopReason::Cancelled),
-                );
-            }
             self.request
                 .client
                 .observe_rejection(self.request.started, rejection);
@@ -214,7 +205,6 @@ impl ReplayRequest {
         PendingRejection {
             request: self,
             rejection: None,
-            inspecting: false,
         }
     }
 
@@ -330,12 +320,12 @@ impl ReplayRequest {
                 let Ok(chunk) = chunk else { return Ok(None) };
                 attempt_bytes = attempt_bytes.saturating_add(chunk.len());
                 let prev_wire = wire_bytes.fetch_add(chunk.len(), Ordering::SeqCst);
-                if prev_wire.saturating_add(chunk.len()) > max_wire {
+                if prev_wire.saturating_add(chunk.len()) > max_wire || attempt_bytes > max_attempt {
                     return Err(HttpError::Other(
                         "Gemini error response exceeded configured byte limit".into(),
                     ));
                 }
-                if attempt_bytes > max_attempt.min(MAX_ERROR_BODY_BYTES) {
+                if attempt_bytes > MAX_ERROR_BODY_BYTES {
                     return Ok(None);
                 }
                 bytes.extend_from_slice(&chunk);
@@ -390,11 +380,8 @@ impl ReplayRequest {
                 let next_attempt = bytes.len().saturating_add(chunk.len());
                 let prev_wire = wire_bytes.fetch_add(chunk.len(), Ordering::SeqCst);
                 let next_wire = prev_wire.saturating_add(chunk.len());
-                if next_wire > max_wire {
+                if next_wire > max_wire || next_attempt > max_attempt {
                     return Ok(None);
-                }
-                if next_attempt > max_attempt {
-                    return Err(HttpError::Other("Gemini attempt too large".into()));
                 }
                 integrity.observe(&chunk);
                 if !chunk.is_empty() {
@@ -452,7 +439,18 @@ impl ReplayRequest {
                 fault = fault.hint(None);
             }
         }
-        match self.recovery.decide(fault.visible(visible)) {
+        let rejected = error.provider_failure().is_some_and(|failure| {
+            failure.reason == ProviderFailureReason::InvalidRequest
+                || matches!(failure.upstream.http_status, Some(400..=407 | 409..=499))
+        });
+        // Cached content can supply server tools independently of the live request.
+        let effects_possible = (!self.config.server_tools.is_empty()
+            || self.config.cached_content.is_some())
+            && !rejected;
+        match self
+            .recovery
+            .decide(fault.visible(visible).unsafe_replay(effects_possible))
+        {
             Action::Retry(delay) => {
                 self.client.observe_retry(
                     self.started,
@@ -510,6 +508,7 @@ impl ReplayRequest {
             match self.execute_attempt(request, &mut pending).await {
                 Ok(response) => {
                     let status = response.status();
+                    self.recovery.received_status(status.as_u16());
                     if status.is_success() {
                         return Ok(response);
                     }
@@ -522,9 +521,7 @@ impl ReplayRequest {
                     } else {
                         ProviderFailureReason::HttpStatus
                     };
-                    pending.inspecting = true;
                     let inspected = self.inspect_rejection(response).await;
-                    pending.inspecting = false;
                     let body = match inspected {
                         Ok(body) => body,
                         Err(error) => {
@@ -588,6 +585,16 @@ fn map_auth_error(error: &HttpError) -> LoopError {
 }
 
 fn map_http_error(error: &HttpError, fallback: ProviderFailureReason) -> LoopError {
+    if let HttpError::Request(source) = error
+        && let Some(status) = source
+            .downcast_ref::<reqwest::Error>()
+            .and_then(reqwest::Error::status)
+    {
+        return provider_error(
+            ProviderFailureReason::HttpStatus,
+            classify_http_body(None, status.as_u16()),
+        );
+    }
     match error {
         HttpError::Timeout {
             operation: "logical request retry budget",
@@ -598,6 +605,12 @@ fn map_http_error(error: &HttpError, fallback: ProviderFailureReason) -> LoopErr
             ..
         } => local_error(ProviderFailureReason::IdleTimeout),
         HttpError::Timeout { .. } => local_error(ProviderFailureReason::AttemptTimeout),
+        HttpError::InvalidUrl(_) | HttpError::InvalidHeader(_) | HttpError::Serialize(_) => {
+            local_error(ProviderFailureReason::InvalidRequest)
+        }
+        HttpError::Request(_) if !error.is_retryable_transport() => {
+            local_error(ProviderFailureReason::InvalidRequest)
+        }
         HttpError::Request(_) | HttpError::Body(_) | HttpError::TruncatedBody { .. } => {
             local_error(fallback)
         }
@@ -652,6 +665,7 @@ impl ModelSession for GeminiSession {
             policy.initial_backoff,
             policy.max_backoff,
         ));
+        let opening = recovery.guard();
         let hint = Arc::new(Mutex::new(None));
         let config = self.config.clone();
         let request_future = async {
@@ -712,7 +726,7 @@ impl ModelSession for GeminiSession {
                             wire_bytes: wire_bytes.clone(),
                             limits: config.limits,
                         })),
-                        recovery: recovery.clone(),
+                        recovery: recovery.guard(),
                         hint: hint.clone(),
                     });
                 }
@@ -750,7 +764,7 @@ impl ModelSession for GeminiSession {
                 recovery.succeed();
                 return Ok(GeminiTurn {
                     inner: TurnInner::Buffered { events },
-                    recovery: recovery.clone(),
+                    recovery: recovery.guard(),
                     hint: hint.clone(),
                 });
             }
@@ -768,6 +782,7 @@ impl ModelSession for GeminiSession {
             request_future.await
         };
 
+        opening.disarm();
         self.retry_after = hint.lock().ok().and_then(|v| *v);
         result.map_err(|error| recovery.finish(error))
     }
@@ -787,10 +802,14 @@ impl ModelTurn for GeminiTurn {
     }
 
     fn on_cancelled(&mut self) {
+        self.on_stopped(StopReason::Cancelled);
+    }
+
+    fn on_stopped(&mut self, reason: StopReason) {
         if let TurnInner::Streaming(state) = &mut self.inner {
             state.pending_replay = None;
         }
-        let _ = self.recovery.finish(LoopError::Cancelled);
+        let _ = self.recovery.finish(reason.error());
     }
 
     async fn next_event(
@@ -921,38 +940,33 @@ async fn next_streaming_event(
             Ok(Some(bytes)) => {
                 state.attempt_bytes = state.attempt_bytes.saturating_add(bytes.len());
                 let prev_wire = state.wire_bytes.fetch_add(bytes.len(), Ordering::SeqCst);
-                if prev_wire.saturating_add(bytes.len()) > state.limits.max_wire_bytes {
+                if prev_wire.saturating_add(bytes.len()) > state.limits.max_wire_bytes
+                    || state.attempt_bytes > state.limits.max_attempt_bytes
+                {
                     return Err(StopReason::TransferLimit.error());
                 }
-                if state.attempt_bytes > state.limits.max_attempt_bytes {
-                    Some((
-                        local_error(ProviderFailureReason::Protocol),
-                        RetryCause::ProviderFailure,
-                    ))
-                } else {
-                    state.integrity.observe(&bytes);
-                    let result = state
-                        .decoder
-                        .feed_bytes(&bytes)
-                        .map_err(|_| local_error(ProviderFailureReason::Protocol))
-                        .and_then(|records| {
-                            records.iter().try_for_each(|sse| {
-                                state
-                                    .translator
-                                    .handle_into(sse, &mut state.pending)
-                                    .inspect_err(|_| hint = gemini_retry_hint(&sse.data))
-                            })
+                state.integrity.observe(&bytes);
+                let result = state
+                    .decoder
+                    .feed_bytes(&bytes)
+                    .map_err(|_| local_error(ProviderFailureReason::Protocol))
+                    .and_then(|records| {
+                        records.iter().try_for_each(|sse| {
+                            state
+                                .translator
+                                .handle_into(sse, &mut state.pending)
+                                .inspect_err(|_| hint = gemini_retry_hint(&sse.data))
                         })
-                        .and_then(|()| {
-                            if state.decoder.has_invalid_utf8() {
-                                return Err(local_error(ProviderFailureReason::Protocol));
-                            }
-                            Ok(())
-                        });
-                    match result {
-                        Ok(()) => None,
-                        Err(error) => Some((error, RetryCause::ProviderFailure)),
-                    }
+                    })
+                    .and_then(|()| {
+                        if state.decoder.has_invalid_utf8() {
+                            return Err(local_error(ProviderFailureReason::Protocol));
+                        }
+                        Ok(())
+                    });
+                match result {
+                    Ok(()) => None,
+                    Err(error) => Some((error, RetryCause::ProviderFailure)),
                 }
             }
             Ok(None) => {
@@ -1426,7 +1440,7 @@ mod tests {
             ),
         ] {
             let client = Arc::new(SequenceClient::new(vec![
-                ok_response(b"data: {\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\"}}\n\n"),
+                ok_response(b"data: {\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}\n\n"),
                 ok_response(b"data: {\"error\":{\"code\":403,\"status\":\"UNKNOWN\"}}\n\n"),
                 ok_response(b"data: not-json\n\n"),
                 ok_response(b"\xff"),
@@ -2022,8 +2036,8 @@ mod tests {
             status_response(StatusCode::TOO_MANY_REQUESTS, quota),
             status_response(StatusCode::from_u16(530).unwrap(), b"gateway"),
             status_response(
-                StatusCode::BAD_REQUEST,
-                br#"{"error":{"status":"INVALID_ARGUMENT"}}"#,
+                StatusCode::SERVICE_UNAVAILABLE,
+                br#"{"error":{"status":"UNAVAILABLE"}}"#,
             ),
             ok_response(COMPLETE),
         ]));
@@ -2140,6 +2154,96 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(client.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn owner_drop_but_not_event_poll_drop_finalizes_observation() {
+        for opening in [true, false] {
+            let response = if opening {
+                status_response(StatusCode::BAD_GATEWAY, b"")
+            } else {
+                ok_response(b"")
+            };
+            let client = Arc::new(SequenceClient::new(vec![response]));
+            let mut session = resilient_session(client, true).await;
+            session.resilience.initial_backoff = Duration::from_secs(60);
+            let (tx, rx) = std::sync::mpsc::channel();
+            session.set_retry_observer(Some(Arc::new(move |event| tx.send(event).unwrap())));
+            if opening {
+                let mut open = Box::pin(session.begin_turn(sample_turn_request(), None));
+                assert!(futures_util::poll!(&mut open).is_pending());
+            } else {
+                let mut turn = session
+                    .begin_turn(sample_turn_request(), None)
+                    .await
+                    .unwrap();
+                let mut next = Box::pin(turn.next_event(None));
+                assert!(futures_util::poll!(&mut next).is_pending());
+                drop(next);
+                assert!(matches!(
+                    rx.try_recv(),
+                    Ok(ProviderRetryEvent::Scheduled(_))
+                ));
+                assert!(rx.try_recv().is_err());
+            }
+            if opening {
+                assert!(matches!(
+                    rx.try_recv(),
+                    Ok(ProviderRetryEvent::Scheduled(_))
+                ));
+            }
+            assert!(
+                matches!(rx.try_recv(), Ok(ProviderRetryEvent::Stopped(f)) if f.reason == ProviderFailureReason::Cancelled)
+            );
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn server_tool_send_cannot_replay_after_lost_headers() {
+        let client = Arc::new(SequenceClient::new(vec![Err(HttpError::request(
+            std::io::Error::other("reset"),
+        ))]));
+        let mut config = GeminiConfig::new("k", "gemini-2.5-flash").unwrap();
+        config.server_tools.push(GeminiServerTool::CodeExecution);
+        let mut session = session_with_config(client, config).await;
+        let error = session
+            .begin_turn(sample_turn_request(), None)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.provider_failure().unwrap().reason,
+            ProviderFailureReason::ReplayUnsafe
+        );
+    }
+
+    #[tokio::test]
+    async fn permanent_rejections_are_not_retried() {
+        let builder = reqwest::Client::new().get("://").build().unwrap_err();
+        let client = Arc::new(SequenceClient::new(vec![Err(HttpError::request(builder))]));
+        let mut session = resilient_session(client.clone(), true).await;
+        let error = session
+            .begin_turn(sample_turn_request(), None)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.provider_failure().unwrap().reason,
+            ProviderFailureReason::InvalidRequest
+        );
+        assert_eq!(client.calls.load(Ordering::SeqCst), 1);
+        for (status, body, reason) in [
+            (StatusCode::NOT_FOUND, b"missing".as_slice(), ProviderFailureReason::InvalidRequest),
+            (StatusCode::BAD_REQUEST, br#"{"error":{"status":"INVALID_ARGUMENT"}}"#, ProviderFailureReason::InvalidRequest),
+            (StatusCode::TOO_MANY_REQUESTS, br#"{"error":{"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded for metric: requests, limit: 0, model: test","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"1s"}]}}"#, ProviderFailureReason::Stopped(StopReason::QuotaUnavailable)),
+        ] {
+            let client = Arc::new(SequenceClient::new(vec![status_response(status, body)]));
+            let mut session = resilient_session(client.clone(), true).await;
+            let error = session.begin_turn(sample_turn_request(), None).await.err().unwrap();
+            assert_eq!(error.provider_failure().unwrap().reason, reason);
+            assert_eq!(client.calls.load(Ordering::SeqCst), 1);
+        }
     }
 
     #[tokio::test]
@@ -2361,36 +2465,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn attempt_limit_resets_without_an_implicit_transfer_cap() {
-        assert_eq!(GeminiLimits::default().max_wire_bytes, usize::MAX);
-        for streaming in [true, false] {
-            let success = if streaming { COMPLETE } else { &COMPLETE[6..] };
-            let client = Arc::new(SequenceClient::new(vec![
-                status_response(StatusCode::BAD_GATEWAY, &[0; 129]),
-                ok_response(&[0; 129]),
-                ok_response(success),
-            ]));
+    async fn attempt_limit_stops_success_and_rejection_bodies() {
+        for (streaming, status) in [
+            (true, StatusCode::OK),
+            (false, StatusCode::OK),
+            (true, StatusCode::BAD_GATEWAY),
+        ] {
+            let client = Arc::new(SequenceClient::new(vec![status_response(
+                status, &[0; 129],
+            )]));
             let config = GeminiConfig::new("k", "gemini-2.5-flash")
                 .unwrap()
                 .with_streaming(streaming)
-                .with_resilience(fast_resilience(2))
                 .with_limits(GeminiLimits {
                     max_attempt_bytes: 128,
                     ..Default::default()
                 });
-            let mut session = GeminiAdapter::with_client(config, Http::from_arc(client.clone()))
-                .start_session(SessionConfig::new("s"))
-                .await
-                .unwrap();
-            let mut turn = session
-                .begin_turn(sample_turn_request(), None)
-                .await
-                .unwrap();
-            while !matches!(
-                turn.next_event(None).await.unwrap().unwrap(),
-                ModelTurnEvent::Finished(_)
-            ) {}
-            assert_eq!(client.calls.load(Ordering::SeqCst), 3);
+            let mut session = session_with_config(client.clone(), config).await;
+            let error = match session.begin_turn(sample_turn_request(), None).await {
+                Ok(mut turn) => turn.next_event(None).await.unwrap_err(),
+                Err(error) => error,
+            };
+            assert_eq!(
+                error.provider_failure().unwrap().reason,
+                ProviderFailureReason::Stopped(StopReason::TransferLimit)
+            );
+            assert_eq!(client.calls.load(Ordering::SeqCst), 1);
         }
     }
 

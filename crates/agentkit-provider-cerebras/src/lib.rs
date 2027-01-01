@@ -53,7 +53,7 @@ use agentkit_http::{
 };
 use agentkit_loop::{
     LoopError, ModelAdapter, ModelSession, ModelTurn, ModelTurnEvent, ProviderClassification,
-    ProviderFailure, ProviderFailureReason, SessionConfig, TurnRequest,
+    ProviderFailureReason, SessionConfig, TurnRequest,
 };
 use agentkit_loop::{
     ProviderRoute, RetryObserver,
@@ -179,7 +179,8 @@ enum TurnInner {
 }
 
 type ReplayFuture = BoxFuture<'static, Result<(BodyStream, TruncatedStreamDetector), LoopError>>;
-type StreamReplay = Box<dyn FnMut(RetryCause, Fault) -> ReplayFuture + Send>;
+type StreamReplay =
+    Box<dyn FnMut(RetryCause, Fault, Option<TurnCancellation>) -> ReplayFuture + Send>;
 
 struct StreamingState {
     body: BodyStream,
@@ -589,6 +590,7 @@ impl RequestExecutor {
 
 #[derive(Clone)]
 struct InferenceRequest {
+    cancellation: Option<TurnCancellation>,
     binding: Arc<std::sync::OnceLock<Option<String>>>,
     recovery: Arc<Recovery>,
     executor: RequestExecutor,
@@ -600,17 +602,14 @@ struct InferenceRequest {
     rate_limit_slot: Arc<Mutex<Option<RateLimitSnapshot>>>,
 }
 
-fn is_context_overflow(body: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|value| {
-        let error = value.get("error").unwrap_or(&value);
-        error["code"] == "context_length_exceeded" || error["type"] == "context_length_exceeded"
-    })
-}
-
 /// Sanitized classification of an error frame, for failures reported after a retry.
 fn classify_error_frame(event: &sse::SseEvent) -> Option<ProviderClassification> {
     let value: serde_json::Value = serde_json::from_str(&event.data).ok()?;
-    if event.name.as_deref() != Some("error") && value.get("error").is_none() {
+    if event.name.as_deref() != Some("error")
+        && value.get("error").is_none()
+        && value.get("code").is_none()
+        && value.get("type").is_none()
+    {
         return None;
     }
     Some(classify(&value))
@@ -619,34 +618,27 @@ fn classify_error_frame(event: &sse::SseEvent) -> Option<ProviderClassification>
 fn classify(value: &serde_json::Value) -> ProviderClassification {
     let error = value.get("error").unwrap_or(value);
     let kind = |field: &str| {
+        if error[field] == "model_not_found" {
+            return agentkit_loop::UpstreamErrorKind::InvalidRequestError;
+        }
         error
             .get(field)
             .filter(|kind| kind.is_string())
             .and_then(|kind| serde_json::from_value(kind.clone()).ok())
             .unwrap_or_default()
     };
-    ProviderClassification {
+    let mut result = ProviderClassification {
         code: kind("code"),
         error_type: kind("type"),
         http_status: value
             .get("status_code")
             .and_then(serde_json::Value::as_u64)
             .and_then(|status| u16::try_from(status).ok()),
+    };
+    if result.error_type == agentkit_loop::UpstreamErrorKind::ContextLengthExceeded {
+        std::mem::swap(&mut result.code, &mut result.error_type);
     }
-}
-
-fn context_overflow(attempt: ProviderFailureReason, http_status: Option<u16>) -> LoopError {
-    LoopError::ProviderFailure(Box::new(ProviderFailure {
-        route: Default::default(),
-        reason: ProviderFailureReason::InvalidRequest,
-        last_attempt_reason: Some(attempt),
-        upstream: ProviderClassification {
-            http_status,
-            code: agentkit_loop::UpstreamErrorKind::ContextLengthExceeded,
-            ..Default::default()
-        },
-        accounting: Default::default(),
-    }))
+    result
 }
 
 fn recovery(config: &ResilienceConfig, observer: Option<Arc<dyn RetryObserver>>) -> Arc<Recovery> {
@@ -663,6 +655,15 @@ fn recovery(config: &ResilienceConfig, observer: Option<Arc<dyn RetryObserver>>)
 fn upstream_fault(reason: ProviderFailureReason, source: ProviderClassification) -> Fault {
     use agentkit_loop::UpstreamErrorKind as Kind;
     let fault = Fault::new(reason).upstream(source);
+    // Unknown gateway errors (including 400 and 403) may be transient.
+    if matches!(
+        source.http_status,
+        Some(404 | 405 | 410 | 413 | 414 | 415 | 422)
+    ) && source.code == Kind::Unknown
+        && source.error_type == Kind::Unknown
+    {
+        return fault.stop(StopReason::InvalidInput);
+    }
     if source.http_status == Some(401)
         || [source.code, source.error_type].iter().any(|kind| {
             matches!(
@@ -681,6 +682,19 @@ fn upstream_fault(reason: ProviderFailureReason, source: ProviderClassification)
 }
 
 fn http_fault(error: &HttpError) -> Fault {
+    if let HttpError::Request(source) = error
+        && let Some(status) = source
+            .downcast_ref::<reqwest::Error>()
+            .and_then(reqwest::Error::status)
+    {
+        return upstream_fault(
+            ProviderFailureReason::HttpStatus,
+            ProviderClassification {
+                http_status: Some(status.as_u16()),
+                ..Default::default()
+            },
+        );
+    }
     match error {
         HttpError::Timeout {
             operation: "logical request retry budget",
@@ -697,7 +711,8 @@ fn http_fault(error: &HttpError) -> Fault {
         HttpError::Other(_) | HttpError::Deserialize(_) => {
             Fault::new(ProviderFailureReason::Protocol)
         }
-        _ => Fault::new(ProviderFailureReason::Transport),
+        _ if error.is_retryable_transport() => Fault::new(ProviderFailureReason::Transport),
+        _ => Fault::new(ProviderFailureReason::InvalidRequest),
     }
 }
 
@@ -709,9 +724,8 @@ impl InferenceRequest {
             Action::Refresh => Duration::ZERO,
             Action::Retry(delay) => delay,
             Action::Stop(stop) => return Err(stop.error()),
-            Action::RepairContext => {
-                return Err(context_overflow(ProviderFailureReason::HttpStatus, None));
-            }
+            // `decide` retained the typed context code and the actual send status.
+            Action::RepairContext => return Err(StopReason::InvalidInput.error()),
         };
         if let Some(cause) = cause {
             self.executor
@@ -771,6 +785,13 @@ impl InferenceRequest {
                 .headers(auth.headers().clone())
                 .build()
                 .map_err(|_| StopReason::InvalidInput.error())?;
+            if self
+                .cancellation
+                .as_ref()
+                .is_some_and(TurnCancellation::is_cancelled)
+            {
+                return Err(LoopError::Cancelled);
+            }
             let response = match self
                 .executor
                 .execute_attempt(request, Some(&self.recovery))
@@ -783,6 +804,7 @@ impl InferenceRequest {
                     continue;
                 }
             };
+            self.recovery.received_status(response.status().as_u16());
             let snapshot = RateLimitSnapshot::from_headers(response.headers());
             if let Ok(mut slot) = self.rate_limit_slot.lock() {
                 *slot = Some(snapshot);
@@ -840,9 +862,6 @@ impl InferenceRequest {
             .map(classify)
             .unwrap_or_default();
         upstream.http_status = Some(status.as_u16());
-        if upstream.error_type == agentkit_loop::UpstreamErrorKind::ContextLengthExceeded {
-            upstream.code = upstream.error_type;
-        }
         upstream
     }
 
@@ -976,6 +995,7 @@ impl ModelSession for CerebrasSession {
             );
 
             let inference_request = InferenceRequest {
+                cancellation: cancellation.cloned(),
                 executor,
                 recovery: recovery.clone(),
                 binding: Arc::default(),
@@ -997,12 +1017,17 @@ impl ModelSession for CerebrasSession {
                     let idle_timeout = limits.stream_idle_timeout;
                     let replay = Some({
                         let inference_request = inference_request.clone();
-                        Box::new(move |cause, fault| {
-                            let inference_request = inference_request.clone();
-                            Box::pin(
-                                async move { inference_request.replay_stream(cause, fault).await },
-                            ) as BoxFuture<'static, _>
-                        }) as StreamReplay
+                        Box::new(
+                            move |cause, fault, cancellation: Option<TurnCancellation>| {
+                                let mut inference_request = inference_request.clone();
+                                if cancellation.is_some() {
+                                    inference_request.cancellation = cancellation;
+                                }
+                                Box::pin(async move {
+                                    inference_request.replay_stream(cause, fault).await
+                                }) as BoxFuture<'static, _>
+                            },
+                        ) as StreamReplay
                     });
                     return Ok(CerebrasTurn {
                         recovery: recovery.clone(),
@@ -1044,15 +1069,11 @@ impl ModelSession for CerebrasSession {
                         });
                     }
                     Err(_) => {
-                        if is_context_overflow(body_text.as_bytes()) {
-                            return Err(context_overflow(
-                                ProviderFailureReason::ResponseFailed,
-                                Some(200),
-                            ));
-                        }
                         let fault = if let Ok(value) =
                             serde_json::from_str::<serde_json::Value>(&body_text)
-                            && value.get("error").is_some()
+                            && (value.get("error").is_some()
+                                || value.get("code").is_some()
+                                || value.get("type").is_some())
                         {
                             let mut upstream = classify(&value);
                             upstream.http_status.get_or_insert(200);
@@ -1074,9 +1095,9 @@ impl ModelSession for CerebrasSession {
             futures_util::pin_mut!(request_future);
             let cancelled = cancellation.cancelled();
             futures_util::pin_mut!(cancelled);
-            match select(request_future, cancelled).await {
-                Either::Left((result, _)) => result,
-                Either::Right((_, _)) => Err(LoopError::Cancelled),
+            match select(cancelled, request_future).await {
+                Either::Right((result, _)) => result,
+                Either::Left((_, _)) => Err(LoopError::Cancelled),
             }
         } else {
             request_future.await
@@ -1095,7 +1116,11 @@ impl ModelSession for CerebrasSession {
 
 impl ModelTurn for CerebrasTurn {
     fn on_cancelled(&mut self) {
-        let _ = self.recovery.finish(LoopError::Cancelled);
+        self.on_stopped(StopReason::Cancelled);
+    }
+
+    fn on_stopped(&mut self, reason: StopReason) {
+        let _ = self.recovery.finish(reason.error());
     }
     async fn next_event(
         &mut self,
@@ -1160,9 +1185,9 @@ async fn next_stream_chunk(
     if let Some(cancellation) = cancellation {
         let cancelled = cancellation.cancelled();
         futures_util::pin_mut!(cancelled);
-        match select(next, cancelled).await {
-            Either::Left((chunk, _)) => Ok(chunk),
-            Either::Right((_, _)) => Err(LoopError::Cancelled),
+        match select(cancelled, next).await {
+            Either::Right((chunk, _)) => Ok(chunk),
+            Either::Left((_, _)) => Err(LoopError::Cancelled),
         }
     } else {
         Ok(next.await)
@@ -1194,9 +1219,9 @@ async fn next_streaming_event(
             let replayed = if let Some(cancellation) = cancellation.as_ref() {
                 let cancelled = cancellation.cancelled();
                 futures_util::pin_mut!(cancelled);
-                match select(replay_future, cancelled).await {
-                    Either::Left((result, _)) => result,
-                    Either::Right((_, _)) => Err(LoopError::Cancelled),
+                match select(cancelled, replay_future).await {
+                    Either::Right((result, _)) => result,
+                    Either::Left((_, _)) => Err(LoopError::Cancelled),
                 }
             } else {
                 replay_future.await
@@ -1247,17 +1272,12 @@ async fn next_streaming_event(
                             .map(|_| ())
                             .map_err(|e| {
                                 upstream = classify_error_frame(sse);
-                                if is_context_overflow(sse.data.as_bytes()) {
-                                    context_overflow(ProviderFailureReason::ResponseFailed, None)
-                                } else {
-                                    LoopError::Provider(e.to_string())
-                                }
+                                LoopError::Provider(e.to_string())
                             })
                     })
                 });
                 match result {
                     Ok(()) => continue,
-                    Err(error) if error.is_context_length_exceeded() => return Err(error),
                     Err(_) if translator.is_done() => {
                         return Err(StopReason::AlreadyCompleted.error());
                     }
@@ -1283,6 +1303,9 @@ async fn next_streaming_event(
             }
             Err(error) => (RetryCause::from_stream_error(&error), http_fault(&error)),
         };
+        if translator.has_refusal() {
+            return Err(StopReason::AccessDenied.error());
+        }
         let Some(reopen) = replay else {
             return Err(StopReason::SendLimit.error());
         };
@@ -1291,6 +1314,7 @@ async fn next_streaming_event(
         *reopening = Some(reopen(
             cause,
             fault.visible(*visible_output && !*allow_supersession),
+            cancellation.cloned(),
         ));
     }
 }
@@ -1722,6 +1746,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn truncated_refusal_never_replays() {
+        let mut turn = streaming_turn_from(vec![
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n",
+        ]);
+        let TurnInner::Streaming(state) = &mut turn.inner else {
+            unreachable!()
+        };
+        state.allow_supersession = true;
+        state.replay = Some(Box::new(|_, _, _| panic!("replayed refusal")));
+        loop {
+            match turn.next_event(None).await {
+                Ok(Some(_)) => continue,
+                Err(error) => {
+                    assert_eq!(
+                        error.provider_failure().unwrap().reason,
+                        ProviderFailureReason::Stopped(StopReason::AccessDenied)
+                    );
+                    break;
+                }
+                Ok(None) => panic!("expected refusal"),
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn stream_quota_stop_keeps_the_error_code_and_sends() {
         let body =
             b"data: {\"error\":{\"code\":\"insufficient_quota\",\"message\":\"SECRET\"}}\n\n"
@@ -1900,6 +1949,10 @@ mod tests {
                 true,
             ),
             (br#"{"type":"context_length_exceeded"}"#, true),
+            (
+                br#"{"code":"content_policy_violation","type":"context_length_exceeded"}"#,
+                false,
+            ),
             (
                 br#"{"error":{"code":"other"},"code":"context_length_exceeded"}"#,
                 false,
@@ -2116,7 +2169,7 @@ mod tests {
         state.visible_output = true;
         state.allow_supersession = true;
         let mut started = false;
-        state.replay = Some(Box::new(move |_, _| {
+        state.replay = Some(Box::new(move |_, _, _| {
             assert!(!std::mem::replace(&mut started, true));
             Box::pin(async {
                 tokio::task::yield_now().await;
@@ -2164,6 +2217,38 @@ mod tests {
                 "discard", "begin", "🌱", "done"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_retry_reservation_prevents_dispatch() {
+        let controller = CancellationController::new();
+        let cancellation = TurnCancellation::new(controller.handle());
+        let client = Arc::new(StatusSequence(AtomicUsize::new(0)));
+        let adapter = CerebrasAdapter::with_client(
+            CerebrasConfig::new("key", "model").unwrap(),
+            Http::from_arc(client.clone()),
+        )
+        .unwrap()
+        .with_resilience(ResilienceConfig {
+            initial_backoff: Duration::ZERO,
+            ..ResilienceConfig::unbounded()
+        });
+        let mut session = adapter
+            .start_session(SessionConfig::new("session"))
+            .await
+            .unwrap();
+        session.set_retry_observer(Some(Arc::new(move |event| {
+            if matches!(event, agentkit_loop::ProviderRetryEvent::Scheduled(_)) {
+                controller.interrupt();
+            }
+        })));
+        assert!(matches!(
+            session
+                .begin_turn(test_request(), Some(&cancellation))
+                .await,
+            Err(LoopError::Cancelled)
+        ));
+        assert_eq!(client.0.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -2239,7 +2324,7 @@ mod tests {
         let replay_count = Arc::new(AtomicUsize::new(0));
         let count = replay_count.clone();
         let controller = recovery(&ResilienceConfig::default(), None);
-        let replay: StreamReplay = Box::new(move |_, fault| {
+        let replay: StreamReplay = Box::new(move |_, fault, _| {
             if let Action::Stop(stop) = controller.decide(fault) {
                 return Box::pin(async move { Err(stop.error()) });
             }
@@ -2285,7 +2370,7 @@ mod tests {
         let replay_count = Arc::new(AtomicUsize::new(0));
         let count = replay_count.clone();
         let controller = recovery(&ResilienceConfig::default(), None);
-        let replay: StreamReplay = Box::new(move |_, fault| {
+        let replay: StreamReplay = Box::new(move |_, fault, _| {
             if let Action::Stop(stop) = controller.decide(fault) {
                 return Box::pin(async move { Err(stop.error()) });
             }

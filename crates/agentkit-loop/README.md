@@ -26,6 +26,11 @@ To bound a request, set the adapter's `ResilienceConfig`. A failure with a named
 stop reason does not start a second retry budget. Only a finished generation
 can dispatch tools. Retrying it never reruns earlier tool invocations.
 
+For custom sessions, report transient failures with a typed `ProviderFailure`
+and `recovery_complete: false`. The loop can replay that generation even if the
+adapter counted a send. Set `recovery_complete: true` after handling recovery
+inside the adapter. A plain `LoopError::Provider` cannot authorize a resend.
+
 When streaming to a UI, start the session with
 `SessionConfig::with_response_attempt_supersession()`. Handle
 `ResponseAttemptSuperseded` by discarding provisional output and usage. To keep

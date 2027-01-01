@@ -128,6 +128,9 @@ pub struct RetryProgress {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[error("provider request failed ({reason:?}; attempts: {attempts})", attempts = .accounting.attempts)]
 pub struct ProviderFailure {
+    /// Runtime ownership only. A completed controller must not be restarted by the loop.
+    #[serde(skip, default = "terminal_observation")]
+    pub recovery_complete: bool,
     pub route: ProviderRoute,
     pub reason: ProviderFailureReason,
     /// Last failed request-attempt category, retained across local budget/limit stops.
@@ -135,6 +138,11 @@ pub struct ProviderFailure {
     pub last_attempt_reason: Option<ProviderFailureReason>,
     pub upstream: ProviderClassification,
     pub accounting: RetryAccounting,
+}
+
+// Persisted failures are observations, never fresh permission to send.
+fn terminal_observation() -> bool {
+    true
 }
 
 /// Observational lifecycle; never a second model result or a tool-effects record.
@@ -196,6 +204,7 @@ mod tests {
         let event: AgentEvent = serde_json::from_str(old).unwrap();
         assert_eq!(serde_json::to_string(&event).unwrap(), old);
         let current = AgentEvent::ProviderRetry(ProviderRetryEvent::Stopped(ProviderFailure {
+            recovery_complete: true,
             route: ProviderRoute::OpenAiChatGptResponses,
             reason: ProviderFailureReason::RetryExhausted,
             last_attempt_reason: Some(ProviderFailureReason::ResponseFailed),

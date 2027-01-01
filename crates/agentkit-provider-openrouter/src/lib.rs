@@ -387,7 +387,9 @@ fn context_overflow(body: &str) -> bool {
         return false;
     };
     let overflow = |v: &Value| {
-        v["code"] == "context_length_exceeded" || v["type"] == "context_length_exceeded"
+        v["code"] == "context_length_exceeded"
+            || v["type"] == "context_length_exceeded"
+            || v["metadata"]["error_type"] == "context_length_exceeded"
     };
     if overflow(error) {
         return true;
@@ -514,11 +516,14 @@ impl CompletionsProvider for OpenRouterProvider {
         status: agentkit_http::StatusCode,
         body: &str,
     ) -> Result<(), LoopError> {
-        if status == agentkit_http::StatusCode::BAD_REQUEST && context_overflow(body) {
+        if (status == agentkit_http::StatusCode::BAD_REQUEST || status.is_success())
+            && context_overflow(body)
+        {
             use agentkit_loop::{
                 ProviderClassification, ProviderFailure, ProviderFailureReason, UpstreamErrorKind,
             };
             return Err(LoopError::ProviderFailure(Box::new(ProviderFailure {
+                recovery_complete: false,
                 route: Default::default(),
                 reason: ProviderFailureReason::InvalidRequest,
                 last_attempt_reason: Some(ProviderFailureReason::HttpStatus),
@@ -779,14 +784,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn context_rejections_are_typed_only_for_direct_or_wrapped_bad_requests() {
+    fn context_rejections_include_canonical_in_band_and_wrapped_errors() {
         use agentkit_http::StatusCode;
         let provider = OpenRouterProvider::from(OpenRouterConfig::new("key", "model"));
         for body in [
+            r#"{"error":{"code":400,"metadata":{"error_type":"context_length_exceeded"}}}"#,
             r#"{"error":{"code":"context_length_exceeded","message":"private"}}"#,
             r#"{"error":{"metadata":{"raw":{"error":{"type":"context_length_exceeded","message":"private"}}}}}"#,
             r#"{"error":{"metadata":{"raw":"{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"private\"}}"}}}"#,
         ] {
+            assert!(
+                provider
+                    .preprocess_response(StatusCode::OK, body)
+                    .is_err_and(|e| e.is_context_length_exceeded())
+            );
             let err = provider
                 .preprocess_response(StatusCode::BAD_REQUEST, body)
                 .unwrap_err();

@@ -115,21 +115,26 @@ impl Prefix {
                 self.matched = None;
             }
         }
-        // Splicing hid the replacement BeginPart. Its ID remains aliased even
-        // when metadata or the byte limit rules out any further splicing.
+        // Transpose IDs for the entire attempt. The replacement may reuse the
+        // old visible ID for a second part after its first BeginPart was hidden.
         if let (
             Some((visible, _)),
             Some(incoming),
             Event::Delta(
-                AppendText { part_id, .. }
+                BeginPart { part_id, .. }
+                | AppendText { part_id, .. }
                 | Delta::AppendBytes { part_id, .. }
                 | Delta::SetMetadata { part_id, .. }
                 | Delta::ReplaceStructured { part_id, .. },
             ),
         ) = (&self.visible, &self.incoming, &mut event)
-            && part_id == incoming
+            && visible != incoming
         {
-            *part_id = visible.clone();
+            if part_id == incoming {
+                *part_id = visible.clone();
+            } else if part_id == visible {
+                *part_id = incoming.clone();
+            }
         }
         if !self.replace_only {
             match &mut event {
@@ -184,11 +189,14 @@ impl<T: ModelTurn> ManagedTurn<T> {
         self.projection = Projection::Stopped(reason);
         self.ready.clear();
         self.batch.clear();
-        self.inner.on_cancelled();
+        self.inner.on_stopped(reason);
         reason.error()
     }
 }
 impl<T: ModelTurn> ModelTurn for ManagedTurn<T> {
+    fn on_stopped(&mut self, reason: StopReason) {
+        self.stop(reason);
+    }
     fn on_cancelled(&mut self) {
         self.stop(StopReason::Cancelled);
     }
@@ -391,6 +399,34 @@ mod tests {
         assert_eq!(collect(mode, events.clone()).await.unwrap(), events);
         events.insert(5, text("b", "t"));
         assert_eq!(collect(mode, events.clone()).await.unwrap(), events);
+    }
+    #[tokio::test]
+    async fn splicing_keeps_reused_ids_distinct() {
+        let events = vec![
+            start("a"),
+            text("a", "hi"),
+            Event::ResponseAttemptSuperseded,
+            start("b"),
+            text("b", "hi!"),
+            start("a"),
+            text("a", "other"),
+            text("b", "."),
+            end(),
+        ];
+        assert_eq!(
+            collect(OutputDelivery::Reconcile { max_bytes: 8 }, events)
+                .await
+                .unwrap(),
+            vec![
+                start("a"),
+                text("a", "hi"),
+                text("a", "!"),
+                start("b"),
+                text("b", "other"),
+                text("a", "."),
+                end()
+            ]
+        );
     }
     #[tokio::test]
     async fn spliced_part_keeps_visible_id_after_limit_and_metadata() {

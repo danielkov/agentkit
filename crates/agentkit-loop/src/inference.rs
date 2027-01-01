@@ -68,6 +68,7 @@ impl StopReason {
             }
         };
         LoopError::ProviderFailure(Box::new(ProviderFailure {
+            recovery_complete: true,
             reason,
             route: ProviderRoute::Unknown,
             upstream: Default::default(),
@@ -91,6 +92,7 @@ pub struct Fault {
     hint: Option<Duration>,
     stop: Option<StopReason>,
     credentials: bool,
+    quota_reset: bool,
 }
 impl Fault {
     pub fn new(reason: Reason) -> Self {
@@ -110,17 +112,19 @@ impl Fault {
             hint: None,
             stop,
             credentials: false,
+            quota_reset: false,
         }
     }
     pub fn from_error(error: &LoopError) -> Self {
         match error {
             LoopError::Cancelled => Self::new(Reason::Cancelled),
-            LoopError::ProviderFailure(f) => Self::new(f.reason)
-                .upstream(f.upstream)
-                .unsafe_replay(matches!(
-                    f.last_attempt_reason,
-                    Some(Reason::ReplayUnsafe | Reason::Cancelled)
-                )),
+            LoopError::ProviderFailure(f) => {
+                let mut fault = Self::new(f.reason).upstream(f.upstream);
+                if let Some(stop) = f.last_attempt_reason.and_then(|r| Self::new(r).stop) {
+                    fault.stop = Some(stop);
+                }
+                fault
+            }
             _ => Self::new(Reason::Protocol),
         }
     }
@@ -131,6 +135,11 @@ impl Fault {
     pub fn hint(mut self, value: Option<Duration>) -> Self {
         self.hint = value;
         self
+    }
+    /// Only a provider-confirmed future reset can lift a hard quota refusal.
+    pub fn quota_reset(mut self, delay: Duration) -> Self {
+        self.quota_reset = !delay.is_zero();
+        self.hint(Some(delay))
     }
     pub fn stop(mut self, reason: StopReason) -> Self {
         self.stop = Some(reason);
@@ -179,6 +188,39 @@ pub struct Recovery {
     cap: Duration,
     ledger: Mutex<Ledger>,
 }
+/// A pending logical operation, not an individual poll or racing attempt.
+pub struct RecoveryGuard(Option<Arc<Recovery>>);
+impl RecoveryGuard {
+    pub fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+impl std::ops::Deref for RecoveryGuard {
+    type Target = Arc<Recovery>;
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("armed until consumed")
+    }
+}
+impl Drop for RecoveryGuard {
+    fn drop(&mut self) {
+        if let Some(recovery) = &self.0
+            && !std::thread::panicking()
+        {
+            let _ = recovery.finish(LoopError::Cancelled);
+        }
+    }
+}
+
+pub(crate) fn refusal(upstream: ProviderClassification, reset: bool) -> Option<StopReason> {
+    let codes = [upstream.code, upstream.error_type];
+    if codes.contains(&Kind::PermissionDenied) || codes.contains(&Kind::ContentPolicyViolation) {
+        Some(StopReason::AccessDenied)
+    } else if codes.contains(&Kind::InsufficientQuota) && !reset {
+        Some(StopReason::QuotaUnavailable)
+    } else {
+        None
+    }
+}
 impl Recovery {
     pub fn new(
         route: ProviderRoute,
@@ -218,8 +260,32 @@ impl Recovery {
             ..self.state().accounting
         }
     }
+    pub fn guard(self: &Arc<Self>) -> RecoveryGuard {
+        RecoveryGuard(Some(self.clone()))
+    }
+    pub fn received_status(&self, status: u16) {
+        if !(200..300).contains(&status) {
+            let mut s = self.state();
+            s.last = Some(Reason::HttpStatus);
+            s.upstream = ProviderClassification {
+                http_status: Some(status),
+                ..Default::default()
+            };
+        }
+    }
+    /// Reserve a second generation before racing it, without scheduling a wait.
+    pub fn reserve_hedge(&self) -> bool {
+        let mut s = self.state();
+        if s.finished || self.elapsed() >= self.budget || s.retries >= self.max_retries {
+            return false;
+        }
+        s.retries += 1;
+        true
+    }
     pub fn started_attempt(&self) {
         let mut s = self.state();
+        s.last = None;
+        s.upstream = Default::default();
         s.accounting.attempts = s.accounting.attempts.saturating_add(1)
     }
     /// Wait once for the reserved retry. Keep the start in the ledger: a
@@ -252,40 +318,49 @@ impl Recovery {
         }
     }
     pub fn decide(&self, fault: Fault) -> Action {
+        self.choose(fault, false)
+    }
+    pub fn takeover(&self, fault: Fault) -> Action {
+        self.choose(fault, true)
+    }
+    fn choose(&self, fault: Fault, takeover: bool) -> Action {
         use StopReason::*;
         let mut s = self.state();
         if s.finished {
             return Action::Stop(AlreadyCompleted);
         }
         let elapsed = self.elapsed();
-        if s.accounting.attempts != 0 {
-            s.last = Some(fault.reason)
+        // A failed refresh is not another inference send.
+        if s.accounting.attempts != 0
+            && (s.last.is_none() || fault.upstream != ProviderClassification::default())
+        {
+            s.last = Some(fault.reason);
+            s.upstream = fault.upstream;
         }
-        s.upstream = fault.upstream;
         if let Some(reason) = fault.stop {
             return Action::Stop(reason);
         }
         if elapsed >= self.budget {
             return Action::Stop(DeadlineReached);
         }
-        let codes = [fault.upstream.code, fault.upstream.error_type];
+        if let Some(stop) = refusal(fault.upstream, fault.quota_reset) {
+            return Action::Stop(stop);
+        }
         if fault.upstream.code == Kind::ContextLengthExceeded {
             return Action::RepairContext;
         }
-        if codes.contains(&Kind::PermissionDenied) || codes.contains(&Kind::ContentPolicyViolation)
-        {
-            return Action::Stop(AccessDenied);
-        }
-        if codes.contains(&Kind::InsufficientQuota) && fault.hint.is_none() {
-            return Action::Stop(QuotaUnavailable);
+        if [fault.upstream.code, fault.upstream.error_type].contains(&Kind::InvalidRequestError) {
+            return Action::Stop(InvalidInput);
         }
         if fault.credentials && s.refreshed {
             return Action::Stop(CredentialsRequired);
         }
-        if s.retries >= self.max_retries {
+        if !takeover && s.retries >= self.max_retries {
             return Action::Stop(SendLimit);
         }
-        let delay = if fault.credentials {
+        let delay = if takeover {
+            Duration::ZERO
+        } else if fault.credentials {
             s.refreshed = true;
             Duration::ZERO
         } else if let Some(hint) = fault.hint.filter(|h| !h.is_zero()) {
@@ -300,7 +375,9 @@ impl Recovery {
             let random = u128::from(RandomState::new().hash_one(s.retries));
             Duration::from_nanos((nanos / 2 + ((random * (nanos / 2)) >> 64)) as u64)
         };
-        s.retries = s.retries.saturating_add(1);
+        if !takeover {
+            s.retries = s.retries.saturating_add(1);
+        }
         if s.published
             .is_none_or(|t| elapsed.saturating_sub(t) >= Duration::from_millis(250))
         {
@@ -318,7 +395,7 @@ impl Recovery {
                 next_delay: delay,
             }));
         }
-        if fault.credentials {
+        if fault.credentials && !takeover {
             Action::Refresh
         } else {
             Action::Retry(delay)
@@ -344,11 +421,18 @@ impl Recovery {
         let fault = Fault::from_error(&error);
         let mut s = self.state();
         let failure = ProviderFailure {
+            recovery_complete: true,
             route: self.route,
             reason: fault.reason,
-            last_attempt_reason: s.last.or_else(|| {
-                (s.accounting.attempts > 0 && fault.stop.is_none()).then_some(fault.reason)
-            }),
+            last_attempt_reason: if fault.upstream != ProviderClassification::default()
+                && s.accounting.attempts > 0
+            {
+                Some(fault.reason)
+            } else {
+                s.last.or_else(|| {
+                    (s.accounting.attempts > 0 && fault.stop.is_none()).then_some(fault.reason)
+                })
+            },
             upstream: if fault.upstream == ProviderClassification::default() {
                 s.upstream
             } else {
@@ -384,9 +468,8 @@ pub(crate) async fn recover_raw(
     match error {
         LoopError::ProviderFailure(f)
             if f.reason != Reason::Authentication
-                && f.accounting == RetryAccounting::default()
+                && !f.recovery_complete
                 && !error.is_context_length_exceeded() => {}
-        LoopError::Provider(_) => {}
         _ => return None,
     }
     let controller = slot.get_or_insert_with(|| {
@@ -437,6 +520,47 @@ mod tests {
         })
     }
     #[test]
+    fn throttling_keeps_exact_accounting_and_never_suppresses_terminal() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let capture = events.clone();
+        let tracker = Recovery::new(
+            ProviderRoute::OpenAiResponses,
+            Some(Arc::new(move |event| capture.lock().unwrap().push(event))),
+            usize::MAX,
+            Duration::MAX,
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        for _ in 0..5 {
+            tracker.started_attempt();
+            tracker.completed_wait(Duration::from_millis(15));
+            assert!(matches!(
+                tracker.decide(Fault::new(Reason::Transport)),
+                Action::Retry(_)
+            ));
+        }
+        let error = tracker.finish(DeadlineReached.error());
+        assert_eq!(error.provider_failure().unwrap().accounting.attempts, 5);
+        assert_eq!(
+            error
+                .provider_failure()
+                .unwrap()
+                .accounting
+                .completed_backoff,
+            Duration::from_millis(75)
+        );
+        assert_eq!(
+            error.provider_failure().unwrap().route,
+            ProviderRoute::OpenAiResponses
+        );
+        tracker.succeed(); // finalization is idempotent, even across dispositions
+        let events = events.lock().unwrap();
+        assert!(matches!(events.first(), Some(Event::Scheduled(_))));
+        assert_eq!(events.len(), 2);
+        assert!(matches!(events.last(), Some(Event::Stopped(_))));
+    }
+
+    #[test]
     fn unclassified_failures_continue_after_escalation() {
         let c = controller(usize::MAX, Duration::MAX);
         for status in 300..600 {
@@ -458,7 +582,7 @@ mod tests {
         }
         assert_eq!(c.accounting().attempts, 300);
         assert_eq!(
-            c.decide(peer(Kind::InsufficientQuota).hint(Some(Duration::from_secs(17)))),
+            c.decide(peer(Kind::InsufficientQuota).quota_reset(Duration::from_secs(17))),
             Action::Retry(Duration::from_secs(17))
         );
         assert_eq!(
@@ -486,6 +610,15 @@ mod tests {
         for (fault, expected) in [
             (Fault::new(Reason::Cancelled), Cancelled),
             (Fault::new(Reason::InvalidRequest), InvalidInput),
+            (peer(Kind::InvalidRequestError), InvalidInput),
+            (
+                peer(Kind::InsufficientQuota).hint(Some(Duration::from_secs(1))),
+                QuotaUnavailable,
+            ),
+            (
+                peer(Kind::InsufficientQuota).quota_reset(Duration::ZERO),
+                QuotaUnavailable,
+            ),
             (peer(Kind::PermissionDenied), AccessDenied),
             (peer(Kind::ContentPolicyViolation), AccessDenied),
             (peer(Kind::InsufficientQuota), QuotaUnavailable),
@@ -531,6 +664,46 @@ mod tests {
                 .is_none()
         );
         assert!(slot.is_none());
+    }
+    #[test]
+    fn refusal_beats_context_and_nested_stops_prevent_replay() {
+        let c = controller(1, Duration::MAX);
+        let upstream = ProviderClassification {
+            code: Kind::ContextLengthExceeded,
+            error_type: Kind::ContentPolicyViolation,
+            http_status: Some(400),
+        };
+        assert_eq!(
+            c.decide(Fault::new(Reason::HttpStatus).upstream(upstream)),
+            Action::Stop(AccessDenied)
+        );
+        for stop in [EffectUncertain, OutputIrrevocable] {
+            let mut failure = *stop.error().provider_failure().unwrap();
+            failure.reason = Reason::Protocol;
+            failure.last_attempt_reason = Some(Reason::Stopped(stop));
+            assert_eq!(
+                c.decide(Fault::from_error(&LoopError::ProviderFailure(Box::new(
+                    failure
+                )))),
+                Action::Stop(stop)
+            );
+        }
+    }
+    #[test]
+    fn setup_preserves_rejection_until_another_send() {
+        let c = controller(3, Duration::MAX);
+        c.started_attempt();
+        c.received_status(401);
+        c.decide(Fault::new(Reason::AttemptTimeout));
+        assert_eq!(c.state().upstream.http_status, Some(401));
+        c.started_attempt();
+        let mut f = *InvalidInput.error().provider_failure().unwrap();
+        f.upstream.code = Kind::ContextLengthExceeded;
+        let error = c.finish(LoopError::ProviderFailure(Box::new(f)));
+        let failure = error.provider_failure().unwrap();
+        assert_eq!(failure.last_attempt_reason, Some(Reason::InvalidRequest));
+        assert_eq!(failure.upstream.http_status, None);
+        assert!(failure.recovery_complete);
     }
     #[test]
     fn a_panicking_observer_cannot_poison_the_ledger() {

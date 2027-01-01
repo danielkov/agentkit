@@ -110,6 +110,7 @@ pub(super) fn provider_error(
     upstream: ProviderClassification,
 ) -> LoopError {
     LoopError::ProviderFailure(Box::new(ProviderFailure {
+        recovery_complete: false,
         route: ProviderRoute::Unknown,
         reason,
         last_attempt_reason: None,
@@ -134,7 +135,13 @@ pub(super) fn upstream_kind(value: Option<&Value>) -> UpstreamErrorKind {
         Some("invalid_api_key") => UpstreamErrorKind::InvalidApiKey,
         Some("invalid_authentication") => UpstreamErrorKind::InvalidAuthentication,
         Some("unauthorized") => UpstreamErrorKind::Unauthorized,
-        Some("invalid_request_error") => UpstreamErrorKind::InvalidRequestError,
+        Some(
+            "invalid_request_error"
+            | "image_too_large"
+            | "model_not_found"
+            | "invalid_custom_input"
+            | "data_residency_mismatch",
+        ) => UpstreamErrorKind::InvalidRequestError,
         Some("permission_denied") => UpstreamErrorKind::PermissionDenied,
         Some("insufficient_quota") => UpstreamErrorKind::InsufficientQuota,
         Some("content_policy_violation" | "bio_policy" | "misalignment_policy_violation") => {
@@ -155,6 +162,14 @@ fn upstream_code(value: Option<&Value>) -> UpstreamErrorKind {
 
 // Conflicting authentication/throttling/status signals do not authorize recovery.
 fn context_consistent(mut classification: ProviderClassification) -> ProviderClassification {
+    if matches!(
+        classification.http_status,
+        Some(404 | 405 | 413 | 415 | 422)
+    ) && classification.error_type == UpstreamErrorKind::Unknown
+        && classification.code == UpstreamErrorKind::Unknown
+    {
+        classification.error_type = UpstreamErrorKind::InvalidRequestError;
+    }
     if classification.code == UpstreamErrorKind::ContextLengthExceeded
         && (classification
             .http_status
@@ -191,9 +206,17 @@ pub(super) fn stream_classification(value: &Value, kind: &str) -> ProviderClassi
     } else {
         value.get("error").unwrap_or(value)
     };
+    let code = error.get("code").or_else(|| value.get("code"));
+    let mut error_type = upstream_kind(error.get("type"));
+    // A socket at its lifetime limit rejects the connection, not the request.
+    if error_type == UpstreamErrorKind::InvalidRequestError
+        && code.and_then(Value::as_str) == Some("websocket_connection_limit_reached")
+    {
+        error_type = UpstreamErrorKind::TemporarilyUnavailable;
+    }
     context_consistent(ProviderClassification {
-        error_type: upstream_kind(error.get("type")),
-        code: upstream_code(error.get("code").or_else(|| value.get("code"))),
+        error_type,
+        code: upstream_code(code),
         http_status: error
             .get("status")
             .or_else(|| value.get("status"))
@@ -250,49 +273,6 @@ mod tests {
                 assert!(!format!("{classification:?}").contains("SECRET-PROMPT"));
             }
         }
-    }
-
-    #[test]
-    fn throttling_keeps_exact_accounting_and_never_suppresses_terminal() {
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let capture = events.clone();
-        let tracker = Recovery::new(
-            ProviderRoute::OpenAiResponses,
-            Some(Arc::new(move |event| capture.lock().unwrap().push(event))),
-            usize::MAX,
-            Duration::MAX,
-            Duration::ZERO,
-            Duration::ZERO,
-        );
-        for _ in 0..5 {
-            tracker.started_attempt();
-            tracker.completed_wait(Duration::from_millis(15));
-            assert!(matches!(
-                tracker.decide(Fault::new(ProviderFailureReason::Transport)),
-                Action::Retry(_)
-            ));
-        }
-        let error = tracker.finish(local_error(ProviderFailureReason::RetryBudget));
-        assert_eq!(error.provider_failure().unwrap().accounting.attempts, 5);
-        assert_eq!(
-            error
-                .provider_failure()
-                .unwrap()
-                .accounting
-                .completed_backoff,
-            Duration::from_millis(75)
-        );
-        tracker.succeed(); // finalization is idempotent, even across dispositions
-        let events = events.lock().unwrap();
-        assert!(matches!(
-            events.first(),
-            Some(ProviderRetryEvent::Scheduled(_))
-        ));
-        assert!(events.len() < 6);
-        assert!(matches!(
-            events.last(),
-            Some(ProviderRetryEvent::Stopped(_))
-        ));
     }
 
     #[test]

@@ -69,7 +69,7 @@ impl Hedge {
             started_at: context.started_at,
             recovery: context.recovery.clone(),
             websocket: Some(websocket::Lease::checkout(Arc::default())?),
-            websocket_sent: false,
+            generation_sent: false,
         };
         let opening = async move {
             let opened_at = Instant::now();
@@ -178,7 +178,7 @@ impl Hedge {
         *context.turn_state.lock().map_err(|_| protocol())? = state;
         attempt.decoder.state.turn_state = context.turn_state.clone();
         context.wire_bytes = self.wire_bytes;
-        context.websocket_sent = true;
+        context.generation_sent = true;
         Ok(*attempt)
     }
 }

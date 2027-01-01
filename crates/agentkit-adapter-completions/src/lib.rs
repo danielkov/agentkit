@@ -363,7 +363,7 @@ enum TurnInner {
 
 type Replacement = BoxFuture<'static, Result<(BodyStream, TruncatedStreamDetector), LoopError>>;
 /// Returns the typed error when an error frame reports a context overflow.
-type ContextOverflow = Arc<dyn Fn(&sse::SseEvent) -> Option<LoopError> + Send + Sync>;
+type ResponseHook = Arc<dyn Fn(&sse::SseEvent) -> Option<LoopError> + Send + Sync>;
 type StreamReplay = Box<dyn FnMut(RetryCause, Fault) -> Replacement + Send>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -380,7 +380,7 @@ struct StreamingState {
     eof: bool,
     visible_output: bool,
     recovery: StreamRecovery,
-    context_overflow: Option<ContextOverflow>,
+    response_hook: Option<ResponseHook>,
     idle_timeout: Option<Duration>,
     idle_timer: StreamIdleTimer,
     deadline: Option<LogicalDeadline>,
@@ -416,7 +416,7 @@ impl CompletionsTurn {
                 eof: false,
                 visible_output: false,
                 recovery,
-                context_overflow: None,
+                response_hook: None,
                 idle_timeout,
                 idle_timer: StreamIdleTimer::new(),
                 deadline,
@@ -434,9 +434,9 @@ impl CompletionsTurn {
         self
     }
 
-    fn with_context_check(mut self, context_overflow: Option<ContextOverflow>) -> Self {
+    fn with_response_hook(mut self, response_hook: Option<ResponseHook>) -> Self {
         if let TurnInner::Streaming(state) = &mut self.inner {
-            state.context_overflow = context_overflow;
+            state.response_hook = response_hook;
         }
         self
     }
@@ -458,6 +458,7 @@ struct ReplayRequest<P: CompletionsProvider> {
 
 fn provider_failure(reason: ProviderFailureReason, upstream: ProviderClassification) -> LoopError {
     LoopError::ProviderFailure(Box::new(ProviderFailure {
+        recovery_complete: false,
         route: ProviderRoute::Completions,
         reason,
         last_attempt_reason: Some(reason),
@@ -487,16 +488,62 @@ fn classify_error_frame(sse: &sse::SseEvent) -> Option<ProviderClassification> {
     Some(upstream)
 }
 
+fn denial(kind: UpstreamErrorKind) -> bool {
+    use UpstreamErrorKind::*;
+    matches!(kind, PermissionDenied | ContentPolicyViolation)
+}
+
+fn refusal(kind: UpstreamErrorKind) -> bool {
+    denial(kind) || kind == UpstreamErrorKind::InsufficientQuota
+}
+
+// Provider strings are diagnostic only; preserve explicit decisions from hooks.
+fn hook_stop(error: &LoopError, source: Option<ProviderClassification>) -> bool {
+    if error.is_context_length_exceeded()
+        && source.is_some_and(|s| refusal(s.code) || refusal(s.error_type))
+    {
+        return false;
+    }
+    match error {
+        LoopError::Provider(_) => false,
+        LoopError::ProviderFailure(f) => {
+            use ProviderFailureReason::*;
+            !matches!(
+                f.reason,
+                Transport | ResponseFailed | Protocol | HttpStatus | AttemptTimeout | IdleTimeout
+            ) || matches!(f.last_attempt_reason, Some(ReplayUnsafe | Cancelled))
+                || [f.upstream.code, f.upstream.error_type]
+                    .iter()
+                    .any(|&k| refusal(k) || k == UpstreamErrorKind::InvalidRequestError)
+                || error.is_context_length_exceeded()
+        }
+        _ => true,
+    }
+}
+
 fn classify_rejection(value: &Value, status: StatusCode) -> ProviderClassification {
     let error = value.get("error").unwrap_or(value);
-    let kind = |field: &str| match error.get(field) {
+    let kind = |field: &str| match error.pointer(field) {
+        Some(value) if value == "model_not_found" || value == 404 => {
+            UpstreamErrorKind::InvalidRequestError
+        }
+        Some(value) if value == "content_filter" => UpstreamErrorKind::ContentPolicyViolation,
         Some(value) if value == "invalid_key" => UpstreamErrorKind::InvalidApiKey,
         Some(value @ Value::String(_)) => serde_json::from_value(value.clone()).unwrap_or_default(),
         _ => UpstreamErrorKind::Unknown,
     };
+    let canonical = kind("/metadata/error_type");
+    let native = kind("/type");
     ProviderClassification {
-        code: kind("code"),
-        error_type: kind("type"),
+        code: kind("/code"),
+        error_type: if canonical == UpstreamErrorKind::Unknown
+            || denial(native)
+            || (refusal(native) && !denial(canonical))
+        {
+            native
+        } else {
+            canonical
+        },
         http_status: Some(status.as_u16()),
     }
 }
@@ -504,6 +551,7 @@ fn classify_rejection(value: &Value, status: StatusCode) -> ProviderClassificati
 // Bound both the time and memory spent inspecting a rejected request.
 async fn rejection_body(
     response: HttpResponse,
+    attempt_timeout: Option<Duration>,
     deadline: Option<&LogicalDeadline>,
 ) -> Option<String> {
     let read = async move {
@@ -520,10 +568,23 @@ async fn rejection_body(
     };
     // A rejection is not a live stream. Bound classification by its own
     // two-second cap and the operation deadline, not the generation idle gap.
-    let limit = Duration::from_secs(2);
+    let cap = Duration::from_secs(2);
+    let limit = attempt_timeout.unwrap_or(cap).min(cap);
     run_bounded(read, Some(limit), deadline, "rejection body")
         .await
         .ok()?
+}
+
+// OpenRouter's reset timestamp is epoch milliseconds, not epoch seconds.
+fn router_reset(headers: &agentkit_http::HeaderMap) -> Option<Duration> {
+    let timestamp = headers
+        .get("x-ratelimit-reset")?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(Duration::from_millis(timestamp).saturating_sub(std::time::UNIX_EPOCH.elapsed().ok()?))
 }
 
 // OpenRouter wraps the provider error in metadata.raw, often as encoded JSON.
@@ -558,6 +619,15 @@ fn recovery(config: &ResilienceConfig, observer: Option<Arc<dyn RetryObserver>>)
 fn upstream_fault(reason: ProviderFailureReason, source: ProviderClassification) -> Fault {
     use agentkit_loop::UpstreamErrorKind as Kind;
     let fault = Fault::new(reason).upstream(source);
+    // Unknown gateway errors (including 400 and 403) may be transient.
+    if matches!(
+        source.http_status,
+        Some(404 | 405 | 410 | 413 | 414 | 415 | 422)
+    ) && source.code == Kind::Unknown
+        && source.error_type == Kind::Unknown
+    {
+        return fault.stop(StopReason::InvalidInput);
+    }
     if source.http_status == Some(401)
         || [source.code, source.error_type].iter().any(|kind| {
             matches!(
@@ -576,6 +646,19 @@ fn upstream_fault(reason: ProviderFailureReason, source: ProviderClassification)
 }
 
 fn http_fault(error: &HttpError) -> Fault {
+    if let HttpError::Request(source) = error
+        && let Some(status) = source
+            .downcast_ref::<reqwest::Error>()
+            .and_then(reqwest::Error::status)
+    {
+        return upstream_fault(
+            ProviderFailureReason::HttpStatus,
+            ProviderClassification {
+                http_status: Some(status.as_u16()),
+                ..Default::default()
+            },
+        );
+    }
     match error {
         HttpError::Timeout {
             operation: "logical request retry budget",
@@ -592,7 +675,8 @@ fn http_fault(error: &HttpError) -> Fault {
         HttpError::Other(_) | HttpError::Deserialize(_) => {
             Fault::new(ProviderFailureReason::Protocol)
         }
-        _ => Fault::new(ProviderFailureReason::Transport),
+        _ if error.is_retryable_transport() => Fault::new(ProviderFailureReason::Transport),
+        _ => Fault::new(ProviderFailureReason::InvalidRequest),
     }
 }
 
@@ -680,11 +764,11 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
         let action = self.tracker.decide(fault);
         let delay = match action {
             Action::Refresh if self.authentication.is_none() => {
-                return Err(self.tracker.finish(StopReason::CredentialsRequired.error()));
+                return Err(StopReason::CredentialsRequired.error());
             }
             Action::Refresh => Duration::ZERO,
             Action::Retry(delay) => delay,
-            Action::Stop(stop) => return Err(self.tracker.finish(stop.error())),
+            Action::Stop(stop) => return Err(stop.error()),
             Action::RepairContext => return Err(StopReason::ContextUnrepairable.error()),
         };
         if let Some(cause) = cause {
@@ -777,14 +861,14 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
         status: StatusCode,
         body: &str,
     ) -> Result<ProviderClassification, LoopError> {
+        let value = serde_json::from_str::<Value>(body).unwrap_or_default();
+        let source = rejection_source(&value, status);
         if let Err(error) = self.provider.preprocess_response(status, body)
-            && error.is_context_length_exceeded()
+            && hook_stop(&error, Some(source))
         {
             return Err(error);
         }
-
-        let value = serde_json::from_str::<Value>(body).unwrap_or_default();
-        Ok(rejection_source(&value, status))
+        Ok(source)
     }
 
     async fn open_response(&self, refresh: bool) -> Result<HttpResponse, LoopError> {
@@ -838,19 +922,44 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
                 }
             };
             let status = response.status();
+            self.tracker.received_status(status.as_u16());
             let mut rejection = HttpRejection::from_response(&response);
-            let hint = retry_hint(response.headers());
-            let body = rejection_body(response, self.deadline.as_ref())
+            let router = self
+                .provider
+                .provider_name()
+                .eq_ignore_ascii_case("OpenRouter");
+            let stop = router
+                && response
+                    .headers()
+                    .get("x-should-retry")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("false"));
+            let reset = router.then(|| router_reset(response.headers())).flatten();
+            let hint = reset.or_else(|| retry_hint(response.headers()));
+            let body = rejection_body(response, self.attempt_timeout(), self.deadline.as_ref())
                 .await
                 .unwrap_or_default();
-            let upstream = self.classify_status(status, &body).inspect_err(|_| {
-                rejection.classification = Some("context_length_exceeded");
-                self.client
-                    .observe_rejection(self.started, rejection.clone());
-            })?;
+            let upstream = if stop {
+                rejection_source(&serde_json::from_str(&body).unwrap_or_default(), status)
+            } else {
+                self.classify_status(status, &body).inspect_err(|error| {
+                    if error.is_context_length_exceeded() {
+                        rejection.classification = Some("context_length_exceeded");
+                    }
+                    self.client
+                        .observe_rejection(self.started, rejection.clone());
+                })?
+            };
             rejection.error_type = upstream.error_type.diagnostic_label();
             rejection.classification = upstream.code.diagnostic_label();
             let fault = upstream_fault(ProviderFailureReason::HttpStatus, upstream).hint(hint);
+            let fault = if stop {
+                fault.stop(StopReason::InvalidInput)
+            } else if let Some(delay) = reset {
+                fault.quota_reset(delay)
+            } else {
+                fault
+            };
             let terminal = |_: &LoopError| {
                 self.client
                     .observe_rejection(self.started, rejection.clone())
@@ -882,11 +991,25 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
 fn rejection_source(value: &Value, status: StatusCode) -> ProviderClassification {
     use UpstreamErrorKind::{ContextLengthExceeded, Unknown};
     let (outer, inner) = rejection_kinds(value, status);
-    // An unrecognized envelope must not trigger compaction via the
-    // retained code on an exhausted request either.
+    // An explicit denial must win even when a quota reset permits another send.
+    let priority = |source: &ProviderClassification| {
+        let kinds = [source.code, source.error_type];
+        if kinds.into_iter().any(denial) {
+            4
+        } else if kinds.into_iter().any(refusal) {
+            3
+        } else if kinds.contains(&UpstreamErrorKind::InvalidRequestError) {
+            2
+        } else if kinds != [Unknown; 2] {
+            1
+        } else {
+            0
+        }
+    };
     let mut upstream = inner
-        .filter(|v| v.code != Unknown || v.error_type != Unknown)
+        .filter(|v| priority(v) >= priority(&outer))
         .unwrap_or(outer);
+    // Only the provider hook can authorize compaction for its own envelopes.
     if upstream.code == ContextLengthExceeded {
         upstream.code = Unknown;
     }
@@ -996,15 +1119,15 @@ impl<P: CompletionsProvider + 'static> ModelSession for CompletionsSession<P> {
                             ) as BoxFuture<'static, _>
                         }) as StreamReplay
                     });
-                    let context_overflow = Some({
+                    let response_hook = Some({
                         let provider = provider.clone();
                         Arc::new(move |sse: &sse::SseEvent| {
-                            // Provider hooks identify context overflows on 400s.
+                            // Provider hooks expect a rejection status for in-band errors.
                             let inspect = |body: &str| {
                                 provider
                                     .preprocess_response(StatusCode::BAD_REQUEST, body)
                                     .err()
-                                    .filter(LoopError::is_context_length_exceeded)
+                                    .filter(|error| hook_stop(error, None))
                             };
                             // They expect an envelope, which a named error frame may omit.
                             inspect(&sse.data).or_else(|| {
@@ -1012,7 +1135,7 @@ impl<P: CompletionsProvider + 'static> ModelSession for CompletionsSession<P> {
                                     .then(|| inspect(&format!(r#"{{"error":{}}}"#, sse.data)))
                                     .flatten()
                             })
-                        }) as ContextOverflow
+                        }) as ResponseHook
                     });
                     return Ok(CompletionsTurn::streaming(
                         response.bytes_stream(),
@@ -1023,7 +1146,7 @@ impl<P: CompletionsProvider + 'static> ModelSession for CompletionsSession<P> {
                         integrity,
                         replay,
                     )
-                    .with_context_check(context_overflow));
+                    .with_response_hook(response_hook));
                 }
 
                 let body = match replay_request.read_response_text(response).await {
@@ -1039,26 +1162,29 @@ impl<P: CompletionsProvider + 'static> ModelSession for CompletionsSession<P> {
                     }
                 };
                 let error = match provider.preprocess_response(status, &body) {
-                    Err(error) if error.is_context_length_exceeded() => return Err(error),
                     Err(error) => Some(error),
                     Ok(()) => match response::build_turn_from_response(provider.as_ref(), &body) {
                         Ok((events, _)) => return Ok(CompletionsTurn::buffered(events)),
                         Err(_) => None,
                     },
                 };
-                let fault = if let Some(error) =
-                    error.as_ref().filter(|e| e.provider_failure().is_some())
-                {
-                    Fault::from_error(error)
-                } else if let Ok(value) = serde_json::from_str::<Value>(&body)
-                    && value.get("error").is_some()
-                {
-                    upstream_fault(
-                        ProviderFailureReason::ResponseFailed,
-                        rejection_source(&value, status),
-                    )
-                } else {
-                    Fault::new(ProviderFailureReason::Protocol)
+                let upstream = serde_json::from_str::<Value>(&body)
+                    .ok()
+                    .filter(|v| v.get("error").is_some())
+                    .map(|v| rejection_source(&v, status));
+                let fault = match error {
+                    Some(error) if hook_stop(&error, upstream) => {
+                        return Err(error);
+                    }
+                    Some(error) if error.provider_failure().is_some() && upstream.is_none() => {
+                        Fault::from_error(&error)
+                    }
+                    _ => match upstream {
+                        Some(source) => {
+                            upstream_fault(ProviderFailureReason::ResponseFailed, source)
+                        }
+                        None => Fault::new(ProviderFailureReason::Protocol),
+                    },
                 };
                 refresh = replay_request
                     .recover(fault, Some(RetryCause::ProviderFailure))
@@ -1104,8 +1230,12 @@ impl CompletionsTurn {
 
 impl ModelTurn for CompletionsTurn {
     fn on_cancelled(&mut self) {
+        self.on_stopped(StopReason::Cancelled);
+    }
+
+    fn on_stopped(&mut self, reason: StopReason) {
         if let Some(tracker) = &self.tracker {
-            let _ = tracker.finish(LoopError::Cancelled);
+            let _ = tracker.finish(reason.error());
         }
     }
 
@@ -1183,7 +1313,7 @@ async fn next_streaming_event(
         eof,
         visible_output,
         recovery,
-        context_overflow,
+        response_hook,
         idle_timeout,
         idle_timer,
         deadline,
@@ -1236,7 +1366,7 @@ async fn next_streaming_event(
                             .map(|_| ())
                             .map_err(|error| {
                                 upstream = classify_error_frame(sse);
-                                context_overflow
+                                response_hook
                                     .as_ref()
                                     .and_then(|check| check(sse))
                                     .unwrap_or_else(|| LoopError::Provider(error.to_string()))
@@ -1245,7 +1375,9 @@ async fn next_streaming_event(
                 });
                 match result {
                     Ok(()) => continue,
-                    Err(error) if error.is_context_length_exceeded() => return Err(error),
+                    Err(error) if hook_stop(&error, upstream) && !translator.has_refusal() => {
+                        return Err(error);
+                    }
                     Err(_) if translator.is_done() => {
                         return Err(StopReason::AlreadyCompleted.error());
                     }
@@ -1274,6 +1406,9 @@ async fn next_streaming_event(
             }
             Err(error) => (RetryCause::from_stream_error(&error), http_fault(&error)),
         };
+        if translator.has_refusal() {
+            return Err(StopReason::AccessDenied.error());
+        }
         let Some(replay) = replay.as_mut() else {
             return Err(
                 if deadline.as_ref().is_some_and(|d| d.remaining().is_err()) {

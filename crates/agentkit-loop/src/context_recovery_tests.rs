@@ -52,6 +52,7 @@ mod context_recovery {
 
     fn failure(reason: ProviderFailureReason) -> LoopError {
         LoopError::ProviderFailure(Box::new(ProviderFailure {
+            recovery_complete: false,
             route: ProviderRoute::Unknown,
             reason,
             last_attempt_reason: None,
@@ -59,12 +60,13 @@ mod context_recovery {
                 http_status: (reason == ProviderFailureReason::HttpStatus).then_some(503),
                 ..Default::default()
             },
-            accounting: RetryAccounting::default(),
+            accounting: RetryAccounting {attempts: 1,..Default::default()},
         }))
     }
 
     fn rejection() -> LoopError {
         LoopError::ProviderFailure(Box::new(ProviderFailure {
+            recovery_complete: false,
             route: ProviderRoute::Unknown,
             reason: ProviderFailureReason::InvalidRequest,
             last_attempt_reason: None,
@@ -434,11 +436,16 @@ mod context_recovery {
             .build()
             .unwrap();
         let mut driver = agent.start(SessionConfig::new("default")).await.unwrap();
+        let background = Item::text(ItemKind::Notification, "unrelated");
+        driver.pending_loop_updates.push_back(TaskResolution::Item(background));
         assert!(matches!(
             driver.next().await,
             Ok(LoopStep::Finished(_))
         ));
         assert_eq!(requests.lock().unwrap().len(), 2);
+        assert_eq!(driver.pending_loop_updates.len(), 1);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests[0].transcript, requests[1].transcript);
     }
 
     #[tokio::test]
@@ -487,7 +494,7 @@ mod context_recovery {
                 };
                 assert!(result.usage.is_none());
             } else {
-                assert!(matches!(result, Err(LoopError::Provider(_))));
+                assert!(matches!(result, Err(LoopError::ProviderFailure(_))));
             }
             assert_eq!(requests.lock().unwrap().len(), 1 + usize::from(consent));
             assert_eq!(
@@ -661,10 +668,10 @@ mod context_recovery {
         }
     }
     #[tokio::test]
-    async fn untyped_context_message_retries_without_mutating_history() {
+    async fn untyped_context_message_cannot_authorize_replay() {
         let (mut driver, requests, calls, replacements, _) = driver(FailureSite::NonContext,Edit::Change,2,Duration::from_secs(1)).await;
-        assert!(matches!(driver.next().await,Ok(LoopStep::Finished(_))));
-        assert_eq!(requests.lock().unwrap().len(),2);
+        assert!(matches!(driver.next().await, Err(LoopError::Provider(_))));
+        assert_eq!(requests.lock().unwrap().len(),1);
         assert_eq!(calls.load(Ordering::SeqCst),0);
         assert!(replacements.lock().unwrap().is_empty());
     }
@@ -844,6 +851,9 @@ mod context_recovery {
                 .is_context_length_exceeded()
         );
         failure.upstream.code = UpstreamErrorKind::ContextLengthExceeded;
+        failure.upstream.error_type = UpstreamErrorKind::ContentPolicyViolation;
+        assert!(!LoopError::ProviderFailure(Box::new(failure)).is_context_length_exceeded());
+        failure.upstream.error_type = UpstreamErrorKind::InvalidRequestError;
         for reason in [
             ProviderFailureReason::Cancelled,
             ProviderFailureReason::ReplayUnsafe,
