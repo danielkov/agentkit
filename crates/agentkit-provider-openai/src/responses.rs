@@ -5074,18 +5074,18 @@ impl ResponsesState {
                 "function arguments referred to a non-call item",
             ));
         }
-        let delta = bounded_text(
-            delta,
-            limits.max_text_bytes,
-            "Responses text delta is missing",
-        )?;
-        // Checked before the size limit, which a runaway would otherwise reach first.
-        if item.blanks.is_runaway(delta) {
+        // Checked before the size limits, which a runaway would otherwise reach first.
+        if delta.is_some_and(|delta| item.blanks.is_runaway(delta)) {
             self.runaway = true;
             return Err(attempt_failure(local_error(
                 ProviderFailureReason::ResponseFailed,
             )));
         }
+        let delta = bounded_text(
+            delta,
+            limits.max_text_bytes,
+            "Responses text delta is missing",
+        )?;
         let entry = item.function_arguments.get_or_insert_with(String::new);
         if entry.len().saturating_add(delta.len()) > limits.max_text_bytes {
             return Err(protocol_failure(
@@ -7902,6 +7902,29 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
                 name == "brand_new_error"
             );
         }
+    }
+
+    #[test]
+    fn a_runaway_is_recognized_in_fragments_over_the_size_limit() {
+        let mut decoder = ResponsesSseDecoder::new("gpt-test", "session");
+        let state = &mut decoder.state;
+        state.limits.max_text_bytes = 1024;
+        state
+            .consume("response.created", &json!({"response":{"id":"r"}}))
+            .unwrap();
+        state
+            .consume(
+                "response.output_item.added",
+                &json!({"output_index":0,"item":{"id":"c","type":"function_call"}}),
+            )
+            .unwrap();
+        let kind = "response.function_call_arguments.delta";
+        assert!(
+            state
+                .consume_fast_delta(kind, None, "c", 0, 0, &" ".repeat(5000))
+                .is_err()
+        );
+        assert!(state.runaway);
     }
 
     #[test]

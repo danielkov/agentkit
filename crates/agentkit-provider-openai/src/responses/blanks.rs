@@ -54,7 +54,10 @@ impl BlankRun {
                 };
                 return;
             }
-            Escape::Started => matches!(byte, b'n' | b'r' | b't'),
+            Escape::Started => {
+                self.invalid |= byte < 0x20;
+                matches!(byte, b'n' | b'r' | b't')
+            }
             Escape::Unicode { digits, value } if byte.is_ascii_hexdigit() => {
                 let digit = char::from(byte).to_digit(16).unwrap_or_default() as u16;
                 let value = value << 4 | digit;
@@ -122,7 +125,7 @@ mod tests {
     #[test]
     fn a_string_with_raw_control_characters_gets_no_extra_room() {
         let blanks = " ".repeat(MAX_BLANKS + 1);
-        for control in ["\n", "\t", "\u{1}"] {
+        for control in ["\n", "\t", "\u{1}", "\\\n"] {
             let open = format!("{{\"script\":\"a{control}return 1{blanks}");
             assert!(runs_away(&open), "{control:?}");
             // The next string starts afresh.
