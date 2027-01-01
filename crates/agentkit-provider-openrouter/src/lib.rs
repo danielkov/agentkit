@@ -92,7 +92,7 @@ pub struct OpenRouterConfig {
     pub reasoning_effort: Option<ReasoningEffort>,
     /// Request SSE streaming responses. Defaults to `true`.
     pub streaming: bool,
-    /// Optional retry and timeout policy. `None` preserves single-attempt behavior.
+    /// Retry and timeout overrides. `None` uses `ResilienceConfig::default()`.
     pub resilience: Option<ResilienceConfig>,
     /// Arbitrary extra fields merged into the request body.
     pub extra_body: MetadataMap,
@@ -149,7 +149,7 @@ impl OpenRouterConfig {
         self.with_authentication(Authentication::new(provider))
     }
 
-    /// Enables request and pre-visible-output retries and timeouts.
+    /// Overrides request and stream retries and timeouts.
     pub fn with_resilience(mut self, resilience: ResilienceConfig) -> Self {
         self.resilience = Some(resilience);
         self
@@ -718,7 +718,7 @@ impl OpenRouterAdapter {
         Ok(Self(CompletionsAdapter::new(provider)?))
     }
 
-    /// Creates an adapter using a caller-supplied HTTP transport and retry policy.
+    /// Creates an adapter using a caller-supplied HTTP transport.
     pub fn with_client(config: OpenRouterConfig, client: agentkit_http::Http) -> Self {
         Self(CompletionsAdapter::with_client(
             OpenRouterProvider::from(config),
@@ -736,7 +736,7 @@ impl OpenRouterAdapter {
         self.with_authentication(Authentication::new(provider))
     }
 
-    /// Enables retry and timeout behavior.
+    /// Overrides retry and timeout settings.
     pub fn with_resilience(self, resilience: ResilienceConfig) -> Self {
         Self(self.0.with_resilience(resilience))
     }

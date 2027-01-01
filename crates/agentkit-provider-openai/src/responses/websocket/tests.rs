@@ -1037,8 +1037,9 @@ async fn handshake_and_wrapped_401_refresh_credentials_on_fresh_connection() {
             }
             success(&mut refreshed);
         });
-        let cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket)
+        let mut cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket)
             .with_authentication_provider(RefreshAuth);
+        cfg.resilience.as_mut().unwrap().max_retries = 1;
         let adapter = OpenAIResponsesAdapter::new(cfg).unwrap();
         let mut session = adapter
             .start_session(SessionConfig::new("session"))
@@ -1055,7 +1056,7 @@ async fn handshake_and_wrapped_401_refresh_credentials_on_fresh_connection() {
     clippy::result_large_err,
     reason = "tungstenite fixes the handshake callback error type"
 )]
-async fn wrapped_401s_refresh_only_when_correlated_and_again_after_backoff() {
+async fn wrapped_401s_refresh_once_only_when_correlated() {
     const REJECTED: &str = r#"{"type":"error","status":401,"error":{"type":"authentication_error","code":"invalid_api_key"}}"#;
     fn expecting(listener: &TcpListener, authorization: &'static str) -> Socket {
         tungstenite::accept_hdr(
@@ -1095,9 +1096,7 @@ async fn wrapped_401s_refresh_only_when_correlated_and_again_after_backoff() {
             receive(&mut ws);
             ws.send(Message::Text(REJECTED.into())).unwrap();
         }
-        let mut ws = expecting(&listener, "Bearer 2");
-        receive(&mut ws);
-        success(&mut ws);
+        no_connection_within(&listener, HEDGE);
     });
     let mut cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket)
         .with_authentication_provider(Counted(Default::default()));
@@ -1108,10 +1107,14 @@ async fn wrapped_401s_refresh_only_when_correlated_and_again_after_backoff() {
         .start_session(SessionConfig::new("session"))
         .await
         .unwrap();
-    for _ in 0..2 {
-        let mut turn = session.begin_turn(request(), None).await.unwrap();
-        finished(&drain(&mut turn).await.unwrap());
-    }
+    let mut first = session.begin_turn(request(), None).await.unwrap();
+    finished(&drain(&mut first).await.unwrap());
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    let error = drain(&mut turn).await.unwrap_err();
+    assert_eq!(
+        error.provider_failure().unwrap().reason,
+        ProviderFailureReason::Authentication
+    );
     peer.join().unwrap();
 }
 
@@ -1251,7 +1254,7 @@ async fn dropped_refresh_future_repolls_safely_without_replaying_stale_credentia
                 started: started.clone(),
                 calls: calls.clone(),
             });
-        cfg.resilience.as_mut().unwrap().max_retries = 1;
+        cfg.resilience.as_mut().unwrap().max_retries = 2;
         let adapter = OpenAIResponsesAdapter::new(cfg).unwrap();
         let mut session = adapter
             .start_session(SessionConfig::new("session"))
@@ -1531,16 +1534,12 @@ async fn continuation_missing_previous_recovers_once_on_fresh_socket() {
                 );
             });
         let mut cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket);
-        cfg.resilience.as_mut().unwrap().max_retries = 3;
+        cfg.resilience.as_mut().unwrap().max_retries = 1;
         let adapter = OpenAIResponsesAdapter::new(cfg).unwrap();
         let mut session = adapter
             .start_session(SessionConfig::new("session"))
             .await
             .unwrap();
-        session.client = session
-            .client
-            .clone()
-            .with_retry_policy(agentkit_http::HttpRetryPolicy::Transient);
         let mut request = request();
         let mut turn = session.begin_turn(request.clone(), None).await.unwrap();
         append_completed(&mut turn, &mut request).await;
@@ -1612,16 +1611,13 @@ async fn continuation_missing_previous_after_created_or_output_never_replays() {
             );
         });
         let mut cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket);
+        cfg.request_policy.store = Some(true);
         cfg.resilience.as_mut().unwrap().max_retries = 3;
         let adapter = OpenAIResponsesAdapter::new(cfg).unwrap();
         let mut session = adapter
             .start_session(SessionConfig::new("session"))
             .await
             .unwrap();
-        session.client = session
-            .client
-            .clone()
-            .with_retry_policy(agentkit_http::HttpRetryPolicy::Transient);
         let mut request = request();
         let mut turn = session.begin_turn(request.clone(), None).await.unwrap();
         append_completed(&mut turn, &mut request).await;
@@ -2481,7 +2477,7 @@ async fn stall_after_visible_output_fails_without_retry() {
     let error = drain(&mut turn).await.unwrap_err();
     assert_eq!(
         error.provider_failure().unwrap().reason,
-        ProviderFailureReason::IdleTimeout
+        ProviderFailureReason::Stopped(StopReason::OutputIrrevocable)
     );
     peer.join().unwrap();
 }
@@ -2573,7 +2569,7 @@ async fn control_and_data_frames_share_the_attempt_wire_budget() {
         } else {
             assert_eq!(
                 result.unwrap_err().provider_failure().unwrap().reason,
-                ProviderFailureReason::Protocol
+                ProviderFailureReason::Stopped(StopReason::OutputIrrevocable)
             );
         }
         peer.join().unwrap();
@@ -2734,7 +2730,7 @@ async fn unbounded_private_websocket_recovers_unclassified_response_failure() {
         .unwrap();
     let mut turn = session.begin_turn(request(), None).await.unwrap();
     finished(&drain(&mut turn).await.unwrap());
-    assert_eq!(turn.context.tracker.snapshot().attempts, 2);
+    assert_eq!(turn.context.recovery.accounting().attempts, 2);
     peer.join().unwrap();
 }
 
@@ -2786,7 +2782,7 @@ async fn unbounded_websocket_recovers_disconnects_and_idle_on_fresh_sockets() {
             .count(),
         1
     );
-    assert_eq!(turn.context.tracker.snapshot().attempts, 4);
+    assert_eq!(turn.context.recovery.accounting().attempts, 4);
     peer.join().unwrap();
 }
 
@@ -2881,13 +2877,15 @@ async fn upstream_failures_resend_the_full_request_on_a_fresh_socket() {
 }
 
 #[tokio::test]
-async fn oversized_frames_are_a_local_limit_and_never_retried() {
+async fn oversized_frames_retry_on_a_fresh_socket() {
     let (endpoint, peer) = server(|listener| {
         let mut ws = socket(&listener);
         receive(&mut ws);
         ws.send(Message::Text("x".repeat(64 * 1024).into()))
             .unwrap();
-        no_connection_within(&listener, Duration::from_millis(100));
+        let mut fresh = socket(&listener);
+        receive(&mut fresh);
+        success(&mut fresh);
     });
     let mut cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket)
         .with_resilience(ResilienceConfig::unbounded());
@@ -2899,15 +2897,15 @@ async fn oversized_frames_are_a_local_limit_and_never_retried() {
         .await
         .unwrap();
     let mut turn = session.begin_turn(request(), None).await.unwrap();
-    assert!(drain(&mut turn).await.is_err());
-    assert_eq!(turn.context.tracker.snapshot().attempts, 1);
+    finished(&drain(&mut turn).await.unwrap());
+    assert_eq!(turn.context.recovery.accounting().attempts, 2);
     peer.join().unwrap();
 }
 
 #[tokio::test]
 async fn opt_in_rejections_honor_private_delays_on_both_transports() {
     use agentkit_core::CancellationController;
-    use agentkit_http::HttpRetryPolicy;
+
     for transport in [
         OpenAIResponsesTransport::Http,
         OpenAIResponsesTransport::Auto,
@@ -2954,8 +2952,7 @@ async fn opt_in_rejections_honor_private_delays_on_both_transports() {
                 .with_transport(transport)
                 .with_websocket_no_proxy(true)
                 .with_resilience(ResilienceConfig::unbounded());
-            let client = Http::new(reqwest::Client::builder().no_proxy().build().unwrap())
-                .with_retry_policy(HttpRetryPolicy::AllRejections);
+            let client = Http::new(reqwest::Client::builder().no_proxy().build().unwrap());
             let mut session = OpenAIResponsesAdapter::with_client(config, client)
                 .start_session(SessionConfig::new("session"))
                 .await
@@ -3048,7 +3045,8 @@ fn upgrade_client_does_not_pool_rejected_keep_alive_connection_across_runtimes()
     let config = OpenAIResponsesConfig::new("test-key", "gpt-test")
         .with_endpoint(endpoint)
         .with_transport(OpenAIResponsesTransport::WebSocket)
-        .with_websocket_no_proxy(true);
+        .with_websocket_no_proxy(true)
+        .with_resilience(ResilienceConfig::no_retries());
     let client = Http::new(reqwest::Client::builder().no_proxy().build().unwrap());
     let adapter = OpenAIResponsesAdapter::with_client(config, client);
 
@@ -3244,6 +3242,11 @@ async fn stuck_response_is_answered_by_a_concurrent_copy_whose_socket_is_reused(
             let original = receive(&mut first);
             if accepted {
                 stuck(&mut first);
+                first
+                    .send(Message::Text(
+                        r#"{"type":"response.extension","sequence_number":3}"#.into(),
+                    ))
+                    .unwrap();
             }
             ping_for(&mut first, HEDGE / 2);
             let mut second = socket(&listener);
@@ -3261,8 +3264,8 @@ async fn stuck_response_is_answered_by_a_concurrent_copy_whose_socket_is_reused(
         let mut turn = session.begin_turn(request(), None).await.unwrap();
         answered_by(&drain(&mut turn).await.unwrap(), "copy");
         assert!(start.elapsed() >= HEDGE);
-        assert_eq!(turn.context.tracker.snapshot().attempts, 2);
-        assert_eq!(turn.context.retries, 0);
+        assert_eq!(turn.context.recovery.accounting().attempts, 2);
+        assert_eq!(turn.context.recovery.retries(), 0);
         let mut next = session.begin_turn(request(), None).await.unwrap();
         answered_by(&drain(&mut next).await.unwrap(), "next");
         peer.join().unwrap();
@@ -3364,8 +3367,8 @@ async fn original_that_stalls_out_hands_over_to_its_waiting_copy() {
     let mut session = hedge_session(cfg).await;
     let mut turn = session.begin_turn(request(), None).await.unwrap();
     finished(&drain(&mut turn).await.unwrap());
-    assert_eq!(turn.context.retries, 1);
-    assert_eq!(turn.context.tracker.snapshot().attempts, 2);
+    assert_eq!(turn.context.recovery.retries(), 1);
+    assert_eq!(turn.context.recovery.accounting().attempts, 2);
     peer.join().unwrap();
 }
 
@@ -3524,8 +3527,12 @@ async fn copy_takes_over_from_a_broken_original_without_a_third_request_or_backo
         })));
         let mut turn = session.begin_turn(request(), None).await.unwrap();
         answered_by(&drain(&mut turn).await.unwrap(), "copy");
-        assert_eq!(*delays.lock().unwrap(), [Duration::ZERO]);
-        assert_eq!(turn.context.retries, 1);
+        assert_eq!(delays.lock().unwrap().len(), 1);
+        assert_eq!(
+            turn.context.recovery.accounting().completed_backoff,
+            Duration::ZERO
+        );
+        assert_eq!(turn.context.recovery.retries(), 1);
         peer.join().unwrap();
     }
 }
@@ -3648,7 +3655,7 @@ async fn replay_of_a_copied_turn_is_not_copied_again() {
     let mut failed = session.begin_turn(request(), None).await.unwrap();
     drain(&mut failed).await.unwrap_err();
     let mut replay = session.begin_turn(request(), None).await.unwrap();
-    replay.inherit_unclassified_retries(&failed);
+    replay.inherit_hedge(&failed);
     answered_by(&drain(&mut replay).await.unwrap(), "replay");
     peer.join().unwrap();
 }
@@ -3685,7 +3692,7 @@ async fn permanent_failure_of_the_original_ends_the_turn_despite_an_open_copy() 
             UpstreamErrorKind::ContextLengthExceeded
         );
         assert!(start.elapsed() < WAIT / 2, "waited for the copy");
-        assert_eq!(turn.context.retries, 0);
+        assert_eq!(turn.context.recovery.retries(), 0);
         peer.join().unwrap();
     }
 }
@@ -3705,7 +3712,7 @@ async fn retry_of_a_turn_that_was_already_copied_is_not_copied_again() {
     let mut session = hedge_session(retryable_hedge_config(&endpoint)).await;
     let mut turn = session.begin_turn(request(), None).await.unwrap();
     answered_by(&drain(&mut turn).await.unwrap(), "retry");
-    assert_eq!(turn.context.tracker.snapshot().attempts, 3);
+    assert_eq!(turn.context.recovery.accounting().attempts, 3);
     peer.join().unwrap();
 }
 
@@ -3745,7 +3752,7 @@ async fn abandoned_copy_upgrade_is_still_counted() {
     let mut session = hedge_session(hedge_config(&endpoint)).await;
     let mut turn = session.begin_turn(request(), None).await.unwrap();
     answered_by(&drain(&mut turn).await.unwrap(), "original");
-    assert_eq!(turn.context.tracker.snapshot().attempts, 2);
+    assert_eq!(turn.context.recovery.accounting().attempts, 2);
     peer.join().unwrap();
 }
 
@@ -3772,7 +3779,7 @@ async fn expired_copy_leaves_the_retry_to_a_fresh_request() {
     // Both limits pass while nobody polls.
     tokio::time::sleep(HEDGE * 5).await;
     answered_by(&drain(&mut turn).await.unwrap(), "retry");
-    assert_eq!(turn.context.retries, 1);
+    assert_eq!(turn.context.recovery.retries(), 1);
     peer.join().unwrap();
 }
 

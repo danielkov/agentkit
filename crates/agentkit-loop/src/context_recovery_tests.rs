@@ -402,18 +402,7 @@ mod context_recovery {
             })
             .transcript_observer(Replacements(replacements.clone()))
             .cancellation(controller.handle());
-        let agent = if matches!(
-            site,
-            FailureSite::LongBeginDelay
-                | FailureSite::Partial(_)
-                | FailureSite::Transient(_)
-                | FailureSite::Eof
-                | FailureSite::ContextThenTransport
-        ) {
-            builder.inference_recovery(InferenceRecoveryPolicy::unbounded())
-        } else {
-            builder
-        }
+        let agent = builder
         .build()
         .unwrap();
         (
@@ -433,7 +422,7 @@ mod context_recovery {
     }
 
     #[tokio::test]
-    async fn inference_recovery_is_opt_in() {
+    async fn inference_recovery_is_the_default() {
         let requests = StdArc::new(StdMutex::new(Vec::new()));
         let agent = Agent::builder()
             .model(RecoveryAdapter {
@@ -447,15 +436,17 @@ mod context_recovery {
         let mut driver = agent.start(SessionConfig::new("default")).await.unwrap();
         assert!(matches!(
             driver.next().await,
-            Err(LoopError::ProviderFailure(_))
+            Ok(LoopStep::Finished(_))
         ));
-        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert_eq!(requests.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
     async fn transient_generation_reuses_input_without_mutation() {
         use ProviderFailureReason as Reason;
         for reason in [
+            Reason::Protocol,
+            Reason::ResponseFailed,
             Reason::Transport,
             Reason::AttemptTimeout,
             Reason::IdleTimeout,
@@ -670,10 +661,17 @@ mod context_recovery {
         }
     }
     #[tokio::test]
-    async fn refuses_noop_noncontext_and_visible_output() {
+    async fn untyped_context_message_retries_without_mutating_history() {
+        let (mut driver, requests, calls, replacements, _) = driver(FailureSite::NonContext,Edit::Change,2,Duration::from_secs(1)).await;
+        assert!(matches!(driver.next().await,Ok(LoopStep::Finished(_))));
+        assert_eq!(requests.lock().unwrap().len(),2);
+        assert_eq!(calls.load(Ordering::SeqCst),0);
+        assert!(replacements.lock().unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn refuses_noop_and_visible_output() {
         for (site, edit, attempts, expected_calls) in [
             (FailureSite::Begin, Edit::Noop, 2, 1),
-            (FailureSite::NonContext, Edit::Change, 2, 0),
             (FailureSite::AfterDelta, Edit::Change, 2, 0),
             (FailureSite::AfterSuperseded, Edit::Change, 2, 0),
             (FailureSite::AfterTool, Edit::Change, 2, 0),
@@ -849,6 +847,9 @@ mod context_recovery {
         for reason in [
             ProviderFailureReason::Cancelled,
             ProviderFailureReason::ReplayUnsafe,
+            ProviderFailureReason::RetryBudget,
+            ProviderFailureReason::RetryExhausted,
+            ProviderFailureReason::Stopped(crate::inference::StopReason::OutputIrrevocable),
         ] {
             failure.reason = reason;
             assert!(!LoopError::ProviderFailure(Box::new(failure)).is_context_length_exceeded());

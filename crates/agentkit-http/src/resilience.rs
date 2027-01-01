@@ -9,7 +9,7 @@ use http::{HeaderMap, StatusCode};
 
 use crate::{BodyStream, HttpError};
 
-/// Opt-in retry and timeout policy shared by HTTP-backed adapters.
+/// Retry and timeout policy shared by HTTP-backed adapters.
 /// `retry_budget` is the primary wall-clock budget for a logical request.
 /// `max_retries` is an optional safety cap in addition to the initial try; the
 /// default leaves the wall-clock budget in control.
@@ -31,7 +31,7 @@ impl Default for ResilienceConfig {
     fn default() -> Self {
         Self {
             max_retries: usize::MAX,
-            retry_budget: Duration::from_secs(60),
+            retry_budget: Duration::MAX,
             attempt_timeout: None,
             stream_idle_timeout: Some(Duration::from_secs(300)),
             initial_backoff: Duration::from_millis(200),
@@ -44,10 +44,7 @@ impl ResilienceConfig {
     /// Retry upstream failures until cancellation. Only stream inactivity limits
     /// established streams by default. Set max_retries to limit send count.
     pub fn unbounded() -> Self {
-        Self {
-            retry_budget: Duration::MAX,
-            ..Self::default()
-        }
+        Self::default()
     }
 
     /// Whether the logical request has no wall-clock limit.
@@ -843,14 +840,18 @@ mod tests {
             Duration::from_secs(172800)
         );
         assert_eq!(
-            ResilienceConfig::default().retry_delay(0, Some(&headers)),
+            ResilienceConfig {
+                retry_budget: Duration::from_secs(60),
+                ..Default::default()
+            }
+            .retry_delay(0, Some(&headers)),
             Duration::from_secs(60)
         );
         headers.insert("retry-after", "1e40".parse().unwrap());
         let delay = policy.retry_delay(0, Some(&headers));
         assert_eq!(delay, Duration::MAX);
         assert!(futures_util::FutureExt::now_or_never(sleep(delay)).is_none());
-        assert!(ResilienceConfig::default().logical_deadline().is_some());
+        assert!(ResilienceConfig::default().logical_deadline().is_none());
     }
 
     #[test]

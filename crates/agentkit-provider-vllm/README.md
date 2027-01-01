@@ -37,9 +37,9 @@ authentication. Use `.with_authentication_provider(...)` for a custom
 refresh-capable `AuthenticationProvider`. `VLLM_API_KEY` uses the same bearer
 authentication when read by `from_env()`.
 
-Resilience is also opt-in: `resilience` is an `Option<ResilienceConfig>` that
-defaults to `None`. Calling `.with_resilience(...)` enables retries and
-timeouts; leaving it as `None` preserves the existing single-attempt behavior.
+Chat requests retry by default on the same provider and model. Set a retry
+budget or send limit with `.with_resilience(...)`, or use
+`.with_resilience(ResilienceConfig::no_retries())` for a single attempt.
 
 ## Examples
 

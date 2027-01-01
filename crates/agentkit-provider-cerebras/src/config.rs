@@ -349,7 +349,7 @@ pub struct CerebrasConfig {
     /// Endpoint base URL.
     pub base_url: String,
     /// Optional retry and timeout policy shared by chat, files, batches, and models.
-    /// `None` preserves the original single-attempt, no-timeout behavior.
+    /// `None` uses default retries for chat and leaves other APIs unconfigured.
     pub resilience: Option<ResilienceConfig>,
     /// `X-Cerebras-Version-Patch` header. `None` opts into the current API
     /// default.
@@ -641,7 +641,7 @@ impl CerebrasConfig {
         self
     }
 
-    /// Enables request retries and timeouts for every Cerebras API surface.
+    /// Configures retries and timeouts for all Cerebras APIs.
     pub fn with_resilience(mut self, resilience: ResilienceConfig) -> Self {
         self.resilience = Some(resilience);
         self

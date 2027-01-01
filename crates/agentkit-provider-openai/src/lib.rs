@@ -90,7 +90,7 @@ pub struct OpenAIConfig {
     pub parallel_tool_calls: Option<bool>,
     /// Request SSE streaming responses. Defaults to `true`.
     pub streaming: bool,
-    /// Optional retry and timeout policy. `None` preserves single-attempt behavior.
+    /// Optional retry and timeout policy. `None` uses the default unbounded retry policy.
     pub resilience: Option<ResilienceConfig>,
 }
 

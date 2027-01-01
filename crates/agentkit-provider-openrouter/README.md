@@ -42,9 +42,9 @@ Create a config with `OpenRouterConfig::new(authentication, model)` and chain `.
 authentication. Use `.with_authentication_provider(...)` for a custom
 refresh-capable `AuthenticationProvider`.
 
-Resilience is opt-in: `resilience` is an `Option<ResilienceConfig>` that
-defaults to `None`. Calling `.with_resilience(...)` enables retries and
-timeouts; leaving it as `None` preserves the existing single-attempt behavior.
+Chat requests retry by default on the same provider and model. Set a retry
+budget or send limit with `.with_resilience(...)`, or use
+`.with_resilience(ResilienceConfig::no_retries())` for a single attempt.
 
 ## Examples
 

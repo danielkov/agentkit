@@ -65,10 +65,9 @@ impl Hedge {
             turn_state: turn_state.clone(),
             auth: context.auth.clone(),
             deadline: context.deadline.clone(),
-            retries: context.retries,
-            refreshed: context.refreshed,
             wire_bytes: context.wire_bytes,
-            tracker: context.tracker.for_copy(),
+            started_at: context.started_at,
+            recovery: context.recovery.clone(),
             websocket: Some(websocket::Lease::checkout(Arc::default())?),
             websocket_sent: false,
         };

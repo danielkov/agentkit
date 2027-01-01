@@ -36,7 +36,9 @@ mod stream;
 mod usage;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -44,9 +46,9 @@ use agentkit_core::TurnCancellation;
 use agentkit_http::{
     Authentication, AuthenticationAttempt, AuthenticationProvider, BodyStream, Bytes, Http,
     HttpError, HttpRejection, HttpResponse, LogicalDeadline, ResilienceConfig, RetryCause,
-    StatusCode, StreamIdleTimer, TruncatedStreamDetector, is_retryable_body_read,
-    is_retryable_status, retry_hint, run_bounded, sleep as resilience_sleep,
+    StreamIdleTimer, TruncatedStreamDetector, is_retryable_body_read, retry_hint, run_bounded,
 };
+use agentkit_loop::inference::{Action, Fault, Recovery, StopReason};
 use agentkit_loop::{
     LoopError, ModelAdapter, ModelSession, ModelTurn, ModelTurnEvent, ProviderFailureReason,
     RetryObserver, SessionConfig, TurnRequest, UpstreamErrorKind,
@@ -56,10 +58,7 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use futures_util::future::{BoxFuture, Either, select};
 
-use crate::retry::{
-    RetryTracker, classify_http_body, context_length_error, gemini_retry_hint, local_error,
-    provider_error,
-};
+use crate::retry::{classify_http_body, gemini_retry_hint, local_error, provider_error};
 use crate::stream::{EventTranslator, SseDecoder};
 
 pub use crate::config::{
@@ -114,7 +113,7 @@ impl GeminiAdapter {
         self.with_authentication(Authentication::new(provider))
     }
 
-    /// Enables request and pre-visible-output stream retries and timeouts.
+    /// Overrides retry and timeout defaults. Use [`ResilienceConfig::no_retries`] for one send.
     pub fn with_resilience(mut self, resilience: ResilienceConfig) -> Self {
         Arc::make_mut(&mut self.config).resilience = Some(resilience);
         self
@@ -126,7 +125,7 @@ pub struct GeminiSession {
     client: Http,
     config: Arc<GeminiConfig>,
     authentication: Authentication,
-    resilience: Option<ResilienceConfig>,
+    resilience: ResilienceConfig,
     retry_observer: Option<Arc<dyn RetryObserver>>,
     retry_after: Option<Duration>,
     can_supersede: bool,
@@ -136,7 +135,8 @@ pub struct GeminiSession {
 /// A turn in progress against the Gemini API.
 pub struct GeminiTurn {
     inner: TurnInner,
-    tracker: Arc<Mutex<RetryTracker>>,
+    recovery: Arc<Recovery>,
+    hint: Arc<Mutex<Option<Duration>>>,
 }
 
 enum TurnInner {
@@ -158,25 +158,11 @@ struct StreamingState {
     idle_timer: StreamIdleTimer,
     deadline: Option<LogicalDeadline>,
     integrity: TruncatedStreamDetector,
-    replay: Option<ReplayRequest>,
+    replay: ReplayRequest,
     pending_replay: Option<PendingReplay>,
     attempt_bytes: usize,
     wire_bytes: Arc<AtomicUsize>,
     limits: GeminiLimits,
-    tracker: Arc<Mutex<RetryTracker>>,
-}
-
-impl StreamingState {
-    /// Whether an upstream failure in the stream may be retried, whatever its
-    /// classification. Never repeats a completed response or a context overflow.
-    fn may_retry(&self, error: &LoopError) -> bool {
-        self.replay
-            .as_ref()
-            .is_some_and(|request| request.client.retries_upstream_failures())
-            && !self.translator.is_done()
-            && !self.translator.saw_terminal_signal()
-            && !error.is_context_length_exceeded()
-    }
 }
 
 #[derive(Clone)]
@@ -188,12 +174,11 @@ struct ReplayRequest {
     body: Bytes,
     authentication: Authentication,
     authentication_attempt: Arc<Mutex<Option<AuthenticationAttempt>>>,
-    reauthenticated: Arc<AtomicBool>,
-    resilience: Option<ResilienceConfig>,
+    resilience: ResilienceConfig,
     deadline: Option<LogicalDeadline>,
-    retries_used: Arc<AtomicUsize>,
     wire_bytes: Arc<AtomicUsize>,
-    tracker: Arc<Mutex<RetryTracker>>,
+    recovery: Arc<Recovery>,
+    hint: Arc<Mutex<Option<Duration>>>,
 }
 
 /// Keep the rejection until dispatch, even across refresh and backoff.
@@ -201,6 +186,7 @@ struct ReplayRequest {
 struct PendingRejection<'a> {
     request: &'a ReplayRequest,
     rejection: Option<HttpRejection>,
+    inspecting: bool,
 }
 
 impl Drop for PendingRejection<'_> {
@@ -208,6 +194,14 @@ impl Drop for PendingRejection<'_> {
         if !std::thread::panicking()
             && let Some(rejection) = self.rejection.take()
         {
+            if self.inspecting {
+                // The optional body read was cancelled before it could report the status.
+                let _ = self.request.recovery.decide(
+                    Fault::new(ProviderFailureReason::HttpStatus)
+                        .upstream(classify_http_body(None, rejection.status.as_u16()))
+                        .stop(StopReason::Cancelled),
+                );
+            }
             self.request
                 .client
                 .observe_rejection(self.request.started, rejection);
@@ -220,13 +214,8 @@ impl ReplayRequest {
         PendingRejection {
             request: self,
             rejection: None,
+            inspecting: false,
         }
-    }
-
-    fn attempt_timeout(&self) -> Option<Duration> {
-        self.resilience
-            .as_ref()
-            .and_then(|config| config.attempt_timeout)
     }
 
     async fn authentication_attempt(&self) -> Result<AuthenticationAttempt, LoopError> {
@@ -248,9 +237,11 @@ impl ReplayRequest {
         loop {
             let result = run_bounded(
                 self.authentication.authenticate(previous),
-                self.resilience
-                    .as_ref()
-                    .map(|config| config.attempt_timeout.unwrap_or(Duration::from_secs(30))),
+                Some(
+                    self.resilience
+                        .attempt_timeout
+                        .unwrap_or(Duration::from_secs(30)),
+                ),
                 self.deadline.as_ref(),
                 "authentication",
             )
@@ -259,8 +250,6 @@ impl ReplayRequest {
             match result {
                 Ok(attempt) => {
                     if let Some(previous) = previous
-                        && self.resilience.is_some()
-                        && self.client.retries_upstream_failures()
                         && previous.binding() != attempt.binding()
                     {
                         return Err(local_error(ProviderFailureReason::Authentication));
@@ -274,79 +263,19 @@ impl ReplayRequest {
                     return Ok(attempt);
                 }
                 Err(error)
-                    if self.resilience.is_some()
-                        && error.provider_failure().is_some_and(|failure| {
-                            failure.reason == ProviderFailureReason::AttemptTimeout
-                        }) =>
+                    if error.provider_failure().is_some_and(|failure| {
+                        failure.reason == ProviderFailureReason::AttemptTimeout
+                    }) =>
                 {
-                    let Some(number) = self.reserve_retry() else {
-                        return Err(local_error(ProviderFailureReason::RetryExhausted));
-                    };
-                    self.wait_for_retry_delay(&error, self.retry_delay(number, None))
-                        .await?;
+                    match self.recovery.decide(Fault::from_error(&error)) {
+                        Action::Retry(delay) => self.recovery.wait(delay).await?,
+                        Action::Stop(stop) => return Err(stop.error()),
+                        _ => return Err(error),
+                    }
                 }
                 Err(error) => return Err(error),
             }
         }
-    }
-
-    fn reserve_retry(&self) -> Option<usize> {
-        let maximum = self.resilience.as_ref()?.max_retries;
-        let mut current = self.retries_used.load(Ordering::SeqCst);
-        loop {
-            if current >= maximum {
-                return None;
-            }
-            match self.retries_used.compare_exchange(
-                current,
-                current + 1,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(prev) => return Some(prev),
-                Err(actual) => current = actual,
-            }
-        }
-    }
-
-    fn retry_delay(&self, retry_number: usize, hint: Option<Duration>) -> Duration {
-        let resilience = self
-            .resilience
-            .as_ref()
-            .expect("reserved retry requires resilience");
-        // A zero hint carries no wait, so back off instead of resending in a loop.
-        hint.filter(|hint| !hint.is_zero())
-            .unwrap_or_else(|| resilience.retry_delay(retry_number, None))
-    }
-
-    async fn wait_for_retry_delay(
-        &self,
-        error: &LoopError,
-        delay: Duration,
-    ) -> Result<(), LoopError> {
-        if let Ok(mut tracker) = self.tracker.lock() {
-            tracker.scheduled(error, delay);
-        }
-        run_bounded(
-            async {
-                resilience_sleep(delay).await;
-                // Both timers can be ready on the same poll. Do not lose the
-                // rejected attempt to a preflight timeout on the next send.
-                if let Some(deadline) = &self.deadline {
-                    deadline.remaining()?;
-                }
-                Ok(())
-            },
-            None,
-            self.deadline.as_ref(),
-            "retry backoff",
-        )
-        .await
-        .map_err(|error| map_http_error(&error, ProviderFailureReason::RetryBudget))?;
-        if let Ok(mut tracker) = self.tracker.lock() {
-            tracker.completed_wait(delay);
-        }
-        Ok(())
     }
 
     async fn execute_attempt(
@@ -354,19 +283,18 @@ impl ReplayRequest {
         request: agentkit_http::HttpRequest,
         pending: &mut PendingRejection<'_>,
     ) -> Result<HttpResponse, HttpError> {
-        if let Ok(mut tracker) = self.tracker.lock() {
-            tracker.accounting.attempts += 1;
-        }
         // Header setup is independent of the idle window between SSE chunks.
-        let setup = self
-            .resilience
-            .as_ref()
-            .map(|config| config.attempt_timeout.unwrap_or(Duration::from_secs(300)));
+        let setup = Some(
+            self.resilience
+                .attempt_timeout
+                .unwrap_or(Duration::from_secs(300)),
+        );
         let started = Instant::now();
         let response = run_bounded(
             async {
                 // run_bounded may fail preflight without polling this future.
                 pending.rejection = None;
+                self.recovery.started_attempt();
                 self.client.execute(request).await
             },
             setup,
@@ -376,29 +304,17 @@ impl ReplayRequest {
         .await?;
         if response.status().is_success()
             && self.config.streaming
-            && let Some(timeout) = self.attempt_timeout()
+            && let Some(timeout) = self.resilience.attempt_timeout
         {
             return Ok(response.with_attempt_timeout(started, timeout));
         }
         Ok(response)
     }
 
-    async fn inspect_rejection(
-        &self,
-        response: HttpResponse,
-        reason: ProviderFailureReason,
-    ) -> Result<Option<String>, LoopError> {
-        // Cancellation may drop this future during the optional body read.
-        if let Ok(mut tracker) = self.tracker.lock() {
-            tracker.note_failure(&provider_error(
-                reason,
-                classify_http_body(None, response.status().as_u16()),
-            ));
-        }
+    async fn inspect_rejection(&self, response: HttpResponse) -> Result<Option<String>, LoopError> {
         let timeout = self
             .resilience
-            .as_ref()
-            .and_then(|config| config.attempt_timeout)
+            .attempt_timeout
             .unwrap_or(Duration::from_secs(2))
             .min(Duration::from_secs(2));
         let max_attempt = self.config.limits.max_attempt_bytes;
@@ -414,12 +330,12 @@ impl ReplayRequest {
                 let Ok(chunk) = chunk else { return Ok(None) };
                 attempt_bytes = attempt_bytes.saturating_add(chunk.len());
                 let prev_wire = wire_bytes.fetch_add(chunk.len(), Ordering::SeqCst);
-                if attempt_bytes > max_attempt || prev_wire.saturating_add(chunk.len()) > max_wire {
+                if prev_wire.saturating_add(chunk.len()) > max_wire {
                     return Err(HttpError::Other(
                         "Gemini error response exceeded configured byte limit".into(),
                     ));
                 }
-                if bytes.len().saturating_add(chunk.len()) > MAX_ERROR_BODY_BYTES {
+                if attempt_bytes > max_attempt.min(MAX_ERROR_BODY_BYTES) {
                     return Ok(None);
                 }
                 bytes.extend_from_slice(&chunk);
@@ -442,20 +358,16 @@ impl ReplayRequest {
             Err(HttpError::Other(_)) => Err(local_error(ProviderFailureReason::Protocol)),
             Err(_) => Ok(None),
         }
-        .inspect_err(|_| {
-            if let Ok(mut tracker) = self.tracker.lock() {
-                tracker.preserve_last_attempt_reason();
-            }
-        })
     }
 
-    async fn read_response_text(&self, response: HttpResponse) -> Result<String, HttpError> {
+    /// `None` indicates a local transfer limit rather than a transport failure.
+    async fn read_response_text(
+        &self,
+        response: HttpResponse,
+    ) -> Result<Option<String>, HttpError> {
         const MAX_PREALLOC: usize = 16 * 1024 * 1024;
-        let timeout = self.attempt_timeout();
-        let idle = self
-            .resilience
-            .as_ref()
-            .and_then(|config| config.stream_idle_timeout);
+        let timeout = self.resilience.attempt_timeout;
+        let idle = self.resilience.stream_idle_timeout;
         let max_attempt = self.config.limits.max_attempt_bytes;
         let max_wire = self.config.limits.max_wire_bytes;
         let hint = response
@@ -478,10 +390,11 @@ impl ReplayRequest {
                 let next_attempt = bytes.len().saturating_add(chunk.len());
                 let prev_wire = wire_bytes.fetch_add(chunk.len(), Ordering::SeqCst);
                 let next_wire = prev_wire.saturating_add(chunk.len());
-                if next_attempt > max_attempt || next_wire > max_wire {
-                    return Err(HttpError::Other(
-                        "Gemini response exceeded configured byte limit".into(),
-                    ));
+                if next_wire > max_wire {
+                    return Ok(None);
+                }
+                if next_attempt > max_attempt {
+                    return Err(HttpError::Other("Gemini attempt too large".into()));
                 }
                 integrity.observe(&chunk);
                 if !chunk.is_empty() {
@@ -496,7 +409,7 @@ impl ReplayRequest {
                 drop(chunk);
             }
             integrity.finish()?;
-            String::from_utf8(bytes).map_err(|error| {
+            String::from_utf8(bytes).map(Some).map_err(|error| {
                 let utf8 = error.utf8_error();
                 if utf8.error_len().is_none() {
                     HttpError::body(utf8)
@@ -514,35 +427,60 @@ impl ReplayRequest {
         .await
     }
 
-    async fn rejection_error(&self, response: HttpResponse) -> LoopError {
-        let mut pending = self.pending_rejection();
-        let rejection = pending
-            .rejection
-            .insert(HttpRejection::from_response(&response));
-        let status = response.status();
-        let reason = match status {
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                ProviderFailureReason::Authentication
-            }
-            StatusCode::BAD_REQUEST => ProviderFailureReason::InvalidRequest,
-            _ => ProviderFailureReason::HttpStatus,
-        };
-        let body = match self.inspect_rejection(response, reason).await {
-            Ok(body) => body,
-            Err(error) => return error,
-        };
-        if status == StatusCode::BAD_REQUEST
-            && let Some(text) = body.as_deref()
-            && let Some(ctx_err) = context_length_error(text, Some(400))
+    async fn recover(
+        &self,
+        error: LoopError,
+        cause: RetryCause,
+        hint: Option<Duration>,
+        visible: bool,
+    ) -> Result<(), LoopError> {
+        if error.is_context_length_exceeded()
+            || error
+                .provider_failure()
+                .is_some_and(|f| f.reason == ProviderFailureReason::RetryBudget)
         {
-            rejection.error_type = Some("invalid_request_error");
-            rejection.classification = Some("context_length_exceeded");
-            return ctx_err;
+            return Err(error);
         }
-        let classification = classify_http_body(body.as_deref(), status.as_u16());
-        rejection.error_type = classification.error_type.diagnostic_label();
-        rejection.classification = classification.code.diagnostic_label();
-        provider_error(reason, classification)
+        let mut fault = Fault::from_error(&error).hint(hint);
+        if let Some(failure) = error.provider_failure() {
+            let upstream = failure.upstream;
+            if upstream.http_status == Some(401) || upstream.code == UpstreamErrorKind::Unauthorized
+            {
+                fault = fault.credentials();
+            } else if upstream.code == UpstreamErrorKind::InsufficientQuota {
+                // Google reports a zero allocation alongside generic retry hints.
+                fault = fault.hint(None);
+            }
+        }
+        match self.recovery.decide(fault.visible(visible)) {
+            Action::Retry(delay) => {
+                self.client.observe_retry(
+                    self.started,
+                    self.recovery.retries().saturating_sub(1),
+                    delay,
+                    cause,
+                );
+                self.recovery.wait(delay).await
+            }
+            Action::Refresh => {
+                let previous = self.authentication_attempt().await?;
+                self.authenticate(Some(&previous)).await?;
+                self.client.observe_retry(
+                    self.started,
+                    self.recovery.retries().saturating_sub(1),
+                    Duration::ZERO,
+                    cause,
+                );
+                Ok(())
+            }
+            Action::RepairContext => Err(error),
+            Action::Stop(stop) => {
+                if let Ok(mut last) = self.hint.lock() {
+                    *last = hint;
+                }
+                Err(stop.error())
+            }
+        }
     }
 
     async fn open_response(&self) -> Result<HttpResponse, LoopError> {
@@ -572,168 +510,69 @@ impl ReplayRequest {
             match self.execute_attempt(request, &mut pending).await {
                 Ok(response) => {
                     let status = response.status();
-                    if status == StatusCode::UNAUTHORIZED
-                        && !self.reauthenticated.swap(true, Ordering::SeqCst)
-                    {
-                        let auth_401 = classify_http_body(None, 401);
-                        let rejection = pending
-                            .rejection
-                            .insert(HttpRejection::from_response(&response));
-                        rejection.error_type = auth_401.error_type.diagnostic_label();
-                        drop(response);
-                        if let Ok(mut tracker) = self.tracker.lock() {
-                            tracker.scheduled_reauth(auth_401);
-                        }
-                        if let Err(refresh_err) = self.authenticate(Some(&authentication)).await {
-                            if let Ok(mut tracker) = self.tracker.lock() {
-                                tracker.note_failure(&provider_error(
-                                    ProviderFailureReason::Authentication,
-                                    auth_401,
-                                ));
-                            }
-                            return Err(refresh_err);
-                        }
-                        self.client.observe_retry(
-                            self.started,
-                            self.retries_used.load(Ordering::SeqCst),
-                            Duration::ZERO,
-                            RetryCause::HttpRejection(rejection.clone()),
-                        );
-                        continue;
+                    if status.is_success() {
+                        return Ok(response);
                     }
-                    let all_rejections =
-                        self.resilience.is_some() && self.client.retries_upstream_failures();
-                    if is_retryable_status(status) || (all_rejections && !status.is_success()) {
-                        let rejection = pending
-                            .rejection
-                            .insert(HttpRejection::from_response(&response));
-                        let headers = response.headers().clone();
-                        let body = self
-                            .inspect_rejection(response, ProviderFailureReason::HttpStatus)
-                            .await?;
-                        let bounded = self.resilience.as_ref().is_some_and(|policy| {
-                            !policy.is_unbounded() || policy.max_retries < usize::MAX
-                        });
-                        let classification = retry::classify_retryable_status(
-                            body.as_deref(),
-                            status.as_u16(),
-                            bounded,
-                        );
-                        rejection.error_type = classification.error_type.diagnostic_label();
-                        rejection.classification = classification.code.diagnostic_label();
-                        // Retrying the same oversized prompt would prevent compaction.
-                        if classification.code == UpstreamErrorKind::ContextLengthExceeded {
-                            return Err(provider_error(
-                                ProviderFailureReason::InvalidRequest,
-                                classification,
-                            ));
-                        }
-                        let attempt_err =
-                            provider_error(ProviderFailureReason::HttpStatus, classification);
-                        let hint =
-                            retry_hint(&headers).max(body.as_deref().and_then(gemini_retry_hint));
-                        if !all_rejections
-                            && matches!(
-                                classification.code,
-                                UpstreamErrorKind::InsufficientQuota
-                                    | UpstreamErrorKind::InvalidRequestError
-                                    | UpstreamErrorKind::PermissionDenied
-                                    | UpstreamErrorKind::Unauthorized
-                            )
-                        {
-                            return Err(attempt_err);
-                        }
-                        if let Some(retry_number) = self.reserve_retry() {
-                            let delay = self.retry_delay(retry_number, hint);
-                            self.client.observe_retry(
-                                self.started,
-                                retry_number,
-                                delay,
-                                RetryCause::HttpRejection(rejection.clone()),
-                            );
-                            self.wait_for_retry_delay(&attempt_err, delay).await?;
-                            // The first 401 gets the existing one-shot refresh. Any
-                            // later 401 needs a retry slot and its own rejected grant.
-                            if status == StatusCode::UNAUTHORIZED {
-                                self.authenticate(Some(&authentication)).await?;
-                            }
-                            continue;
-                        }
-                        if let Ok(mut tracker) = self.tracker.lock() {
-                            tracker.note_failure(&attempt_err);
-                            tracker.retry_after = hint;
-                        }
-                        return Err(if self.resilience.is_some() {
-                            local_error(ProviderFailureReason::RetryExhausted)
-                        } else {
-                            attempt_err
-                        });
-                    }
-                    return Ok(response);
-                }
-                Err(error) if error.is_retryable_transport() => {
-                    let attempt_err = map_http_error(&error, ProviderFailureReason::Transport);
-                    if let Some(retry_number) = self.reserve_retry() {
-                        let delay = self.retry_delay(retry_number, None);
-                        self.client.observe_retry(
-                            self.started,
-                            retry_number,
-                            delay,
-                            RetryCause::Transport,
-                        );
-                        self.wait_for_retry_delay(&attempt_err, delay).await?;
-                        continue;
-                    }
-                    if let Ok(mut tracker) = self.tracker.lock() {
-                        tracker.note_failure(&attempt_err);
-                    }
-                    return Err(if self.resilience.is_some() {
-                        match attempt_err.provider_failure().map(|f| f.reason) {
-                            Some(ProviderFailureReason::RetryBudget) => attempt_err,
-                            _ => local_error(ProviderFailureReason::RetryExhausted),
-                        }
+                    let rejection = pending
+                        .rejection
+                        .insert(HttpRejection::from_response(&response));
+                    let hint = retry_hint(response.headers());
+                    let reason = if matches!(status.as_u16(), 401 | 403) {
+                        ProviderFailureReason::Authentication
                     } else {
-                        attempt_err
-                    });
+                        ProviderFailureReason::HttpStatus
+                    };
+                    pending.inspecting = true;
+                    let inspected = self.inspect_rejection(response).await;
+                    pending.inspecting = false;
+                    let body = match inspected {
+                        Ok(body) => body,
+                        Err(error) => {
+                            let stop = if error
+                                .provider_failure()
+                                .is_some_and(|f| f.reason == ProviderFailureReason::RetryBudget)
+                            {
+                                StopReason::DeadlineReached
+                            } else {
+                                StopReason::TransferLimit
+                            };
+                            let _ = self.recovery.decide(
+                                Fault::new(reason)
+                                    .upstream(classify_http_body(None, status.as_u16()))
+                                    .stop(stop),
+                            );
+                            return Err(stop.error());
+                        }
+                    };
+                    let classification = classify_http_body(body.as_deref(), status.as_u16());
+                    rejection.error_type = classification.error_type.diagnostic_label();
+                    rejection.classification = classification.code.diagnostic_label();
+                    let hint = hint.max(body.as_deref().and_then(gemini_retry_hint));
+                    let reason = if classification.code == UpstreamErrorKind::ContextLengthExceeded
+                    {
+                        ProviderFailureReason::InvalidRequest
+                    } else {
+                        reason
+                    };
+                    self.recover(
+                        provider_error(reason, classification),
+                        RetryCause::HttpRejection(rejection.clone()),
+                        hint,
+                        false,
+                    )
+                    .await?;
                 }
                 Err(error) => {
-                    return Err(map_http_error(&error, ProviderFailureReason::Protocol));
+                    self.recover(
+                        map_http_error(&error, ProviderFailureReason::Transport),
+                        RetryCause::Transport,
+                        None,
+                        false,
+                    )
+                    .await?
                 }
             }
         }
-    }
-
-    async fn replay_stream(
-        &self,
-        cause: LoopError,
-        retry_cause: RetryCause,
-        hint: Option<Duration>,
-    ) -> Result<(BodyStream, TruncatedStreamDetector), LoopError> {
-        let Some(retry_number) = self.reserve_retry() else {
-            if let Ok(mut tracker) = self.tracker.lock() {
-                tracker.note_failure(&cause);
-                tracker.retry_after = hint;
-            }
-            return Err(local_error(ProviderFailureReason::RetryExhausted));
-        };
-        let delay = self.retry_delay(retry_number, hint);
-        self.client
-            .observe_retry(self.started, retry_number, delay, retry_cause);
-        self.wait_for_retry_delay(&cause, delay).await?;
-        if cause
-            .provider_failure()
-            .is_some_and(|failure| failure.upstream.http_status == Some(401))
-        {
-            // The stream rejected the cached grant, so replace it before resending.
-            let rejected = self.authentication_attempt().await?;
-            self.authenticate(Some(&rejected)).await?;
-        }
-        let response = self.open_response().await?;
-        if !response.status().is_success() {
-            return Err(self.rejection_error(response).await);
-        }
-        let integrity = TruncatedStreamDetector::from_headers(response.headers());
-        Ok((response.bytes_stream(), integrity))
     }
 }
 
@@ -774,7 +613,7 @@ impl ModelAdapter for GeminiAdapter {
             client: self.client.clone(),
             config: self.config.clone(),
             authentication: self.config.authentication.clone(),
-            resilience: self.config.resilience.clone(),
+            resilience: self.config.resilience.clone().unwrap_or_default(),
             retry_observer: None,
             retry_after: None,
             can_supersede: config.consumer_capabilities.response_attempt_supersession,
@@ -804,16 +643,17 @@ impl ModelSession for GeminiSession {
         cancellation: Option<&TurnCancellation>,
     ) -> Result<GeminiTurn, LoopError> {
         self.retry_after = None;
-        let tracker = Arc::new(Mutex::new(RetryTracker::new(self.retry_observer.clone())));
+        let policy = &self.resilience;
+        let recovery = Arc::new(Recovery::new(
+            agentkit_loop::ProviderRoute::Gemini,
+            self.retry_observer.clone(),
+            policy.max_retries,
+            policy.retry_budget,
+            policy.initial_backoff,
+            policy.max_backoff,
+        ));
+        let hint = Arc::new(Mutex::new(None));
         let config = self.config.clone();
-
-        if cancellation.is_some_and(TurnCancellation::is_cancelled) {
-            if let Ok(mut guard) = tracker.lock() {
-                return Err(guard.finish(LoopError::Cancelled));
-            }
-            return Err(LoopError::Cancelled);
-        }
-
         let request_future = async {
             let body = match request::encode_request_bytes_cached(
                 &config,
@@ -825,13 +665,12 @@ impl ModelSession for GeminiSession {
                 Err(request::EncodeBytesError::TooLarge) => {
                     return Err(local_error(ProviderFailureReason::InvalidRequest));
                 }
-                Err(request::EncodeBytesError::Build(err)) => return Err(err.into()),
+                Err(request::EncodeBytesError::Build(_error)) => {
+                    return Err(StopReason::InvalidInput.error());
+                }
             };
 
-            let deadline = self
-                .resilience
-                .as_ref()
-                .and_then(ResilienceConfig::logical_deadline);
+            let deadline = self.resilience.logical_deadline();
             let wire_bytes = Arc::new(AtomicUsize::new(0));
             let replay_request = ReplayRequest {
                 started: Instant::now(),
@@ -841,27 +680,19 @@ impl ModelSession for GeminiSession {
                 body,
                 authentication: self.authentication.clone(),
                 authentication_attempt: Arc::new(Mutex::new(None)),
-                reauthenticated: Arc::new(AtomicBool::new(false)),
                 resilience: self.resilience.clone(),
                 deadline: deadline.clone(),
-                retries_used: Arc::new(AtomicUsize::new(0)),
                 wire_bytes: wire_bytes.clone(),
-                tracker: tracker.clone(),
+                recovery: recovery.clone(),
+                hint: hint.clone(),
             };
 
             loop {
                 let response = replay_request.open_response().await?;
                 let status = response.status();
-                if !status.is_success() {
-                    return Err(replay_request.rejection_error(response).await);
-                }
-
                 if config.streaming {
                     let integrity = TruncatedStreamDetector::from_headers(response.headers());
-                    let idle_timeout = self
-                        .resilience
-                        .as_ref()
-                        .and_then(|resilience| resilience.stream_idle_timeout);
+                    let idle_timeout = self.resilience.stream_idle_timeout;
                     return Ok(GeminiTurn {
                         inner: TurnInner::Streaming(Box::new(StreamingState {
                             body: response.bytes_stream(),
@@ -875,73 +706,52 @@ impl ModelSession for GeminiSession {
                             idle_timer: StreamIdleTimer::new(),
                             deadline: deadline.clone(),
                             integrity,
-                            replay: self.resilience.as_ref().map(|_| replay_request),
+                            replay: replay_request,
                             pending_replay: None,
                             attempt_bytes: 0,
                             wire_bytes: wire_bytes.clone(),
                             limits: config.limits,
-                            tracker: tracker.clone(),
                         })),
-                        tracker: tracker.clone(),
+                        recovery: recovery.clone(),
+                        hint: hint.clone(),
                     });
                 }
 
-                let (buffered, retry_cause) =
-                    match replay_request.read_response_text(response).await {
-                        Ok(body) => (
-                            response::build_turn_from_response(&body),
-                            RetryCause::TruncatedStream,
-                        ),
-                        Err(error) if is_retryable_body_read(status, &error) => (
-                            Err(map_http_error(&error, ProviderFailureReason::Transport)),
-                            RetryCause::from_stream_error(&error),
-                        ),
-                        Err(error) => {
-                            return Err(map_http_error(&error, ProviderFailureReason::Protocol));
-                        }
-                    };
+                let (buffered, retry_hint) = match replay_request.read_response_text(response).await
+                {
+                    Ok(Some(body)) => {
+                        let events = response::build_turn_from_response(&body);
+                        let hint = if events.is_err() {
+                            gemini_retry_hint(&body)
+                        } else {
+                            None
+                        };
+                        (events, hint)
+                    }
+                    Ok(None) => return Err(StopReason::TransferLimit.error()),
+                    Err(error) => {
+                        let reason = if is_retryable_body_read(status, &error) {
+                            ProviderFailureReason::Transport
+                        } else {
+                            ProviderFailureReason::Protocol
+                        };
+                        (Err(map_http_error(&error, reason)), None)
+                    }
+                };
                 let events = match buffered {
                     Ok(events) => events,
-                    Err(attempt_err)
-                        if matches!(
-                            attempt_err.provider_failure().map(|f| f.reason),
-                            Some(
-                                ProviderFailureReason::Transport
-                                    | ProviderFailureReason::AttemptTimeout
-                                    | ProviderFailureReason::IdleTimeout
-                            )
-                        ) =>
-                    {
-                        if let Some(retry_number) = replay_request.reserve_retry() {
-                            let delay = replay_request.retry_delay(retry_number, None);
-                            replay_request.client.observe_retry(
-                                replay_request.started,
-                                retry_number,
-                                delay,
-                                retry_cause,
-                            );
-                            replay_request
-                                .wait_for_retry_delay(&attempt_err, delay)
-                                .await?;
-                            continue;
-                        }
-                        if let Ok(mut guard) = tracker.lock() {
-                            guard.note_failure(&attempt_err);
-                        }
-                        return Err(if self.resilience.is_some() {
-                            local_error(ProviderFailureReason::RetryExhausted)
-                        } else {
-                            attempt_err
-                        });
+                    Err(error) => {
+                        replay_request
+                            .recover(error, RetryCause::TruncatedStream, retry_hint, false)
+                            .await?;
+                        continue;
                     }
-                    Err(error) => return Err(error),
                 };
-                if let Ok(mut guard) = tracker.lock() {
-                    guard.succeed();
-                }
+                recovery.succeed();
                 return Ok(GeminiTurn {
                     inner: TurnInner::Buffered { events },
-                    tracker: tracker.clone(),
+                    recovery: recovery.clone(),
+                    hint: hint.clone(),
                 });
             }
         };
@@ -958,17 +768,8 @@ impl ModelSession for GeminiSession {
             request_future.await
         };
 
-        match result {
-            Ok(turn) => Ok(turn),
-            Err(error) => {
-                if let Ok(mut guard) = tracker.lock() {
-                    self.retry_after = guard.retry_after;
-                    Err(guard.finish(error))
-                } else {
-                    Err(error)
-                }
-            }
-        }
+        self.retry_after = hint.lock().ok().and_then(|v| *v);
+        result.map_err(|error| recovery.finish(error))
     }
 
     fn model_name(&self) -> Option<&str> {
@@ -982,16 +783,14 @@ impl ModelSession for GeminiSession {
 
 impl ModelTurn for GeminiTurn {
     fn retry_after(&self) -> Option<Duration> {
-        self.tracker.lock().ok()?.retry_after
+        *self.hint.lock().ok()?
     }
 
     fn on_cancelled(&mut self) {
         if let TurnInner::Streaming(state) = &mut self.inner {
             state.pending_replay = None;
         }
-        if let Ok(mut guard) = self.tracker.lock() {
-            let _ = guard.finish(LoopError::Cancelled);
-        }
+        let _ = self.recovery.finish(LoopError::Cancelled);
     }
 
     async fn next_event(
@@ -1006,29 +805,10 @@ impl ModelTurn for GeminiTurn {
             TurnInner::Buffered { events } => Ok(events.pop_front()),
             TurnInner::Streaming(state) => {
                 let result = next_streaming_event(state.as_mut(), cancellation).await;
-                match result {
-                    Ok(Some(event)) => {
-                        if matches!(event, ModelTurnEvent::Finished(_))
-                            && let Ok(mut guard) = self.tracker.lock()
-                        {
-                            guard.succeed();
-                        }
-                        Ok(Some(event))
-                    }
-                    Ok(None) => {
-                        if let Ok(mut guard) = self.tracker.lock() {
-                            guard.succeed();
-                        }
-                        Ok(None)
-                    }
-                    Err(error) => {
-                        if let Ok(mut guard) = self.tracker.lock() {
-                            Err(guard.finish(error))
-                        } else {
-                            Err(error)
-                        }
-                    }
+                if matches!(result, Ok(None | Some(ModelTurnEvent::Finished(_)))) {
+                    self.recovery.succeed();
                 }
+                result.map_err(|error| self.recovery.finish(error))
             }
         }
     }
@@ -1141,36 +921,38 @@ async fn next_streaming_event(
             Ok(Some(bytes)) => {
                 state.attempt_bytes = state.attempt_bytes.saturating_add(bytes.len());
                 let prev_wire = state.wire_bytes.fetch_add(bytes.len(), Ordering::SeqCst);
-                if state.attempt_bytes > state.limits.max_attempt_bytes
-                    || prev_wire.saturating_add(bytes.len()) > state.limits.max_wire_bytes
-                {
-                    return Err(local_error(ProviderFailureReason::Protocol));
+                if prev_wire.saturating_add(bytes.len()) > state.limits.max_wire_bytes {
+                    return Err(StopReason::TransferLimit.error());
                 }
-                state.integrity.observe(&bytes);
-                let result = state
-                    .decoder
-                    .feed_bytes(&bytes)
-                    .map_err(|_| local_error(ProviderFailureReason::Protocol))
-                    .and_then(|records| {
-                        records.iter().try_for_each(|sse| {
-                            state
-                                .translator
-                                .handle_into(sse, &mut state.pending)
-                                .inspect_err(|_| hint = gemini_retry_hint(&sse.data))
+                if state.attempt_bytes > state.limits.max_attempt_bytes {
+                    Some((
+                        local_error(ProviderFailureReason::Protocol),
+                        RetryCause::ProviderFailure,
+                    ))
+                } else {
+                    state.integrity.observe(&bytes);
+                    let result = state
+                        .decoder
+                        .feed_bytes(&bytes)
+                        .map_err(|_| local_error(ProviderFailureReason::Protocol))
+                        .and_then(|records| {
+                            records.iter().try_for_each(|sse| {
+                                state
+                                    .translator
+                                    .handle_into(sse, &mut state.pending)
+                                    .inspect_err(|_| hint = gemini_retry_hint(&sse.data))
+                            })
                         })
-                    })
-                    .and_then(|()| {
-                        if state.decoder.has_invalid_utf8() {
-                            return Err(local_error(ProviderFailureReason::Protocol));
-                        }
-                        Ok(())
-                    });
-                match result {
-                    Ok(()) => None,
-                    Err(error) if state.may_retry(&error) => {
-                        Some((error, RetryCause::ProviderFailure))
+                        .and_then(|()| {
+                            if state.decoder.has_invalid_utf8() {
+                                return Err(local_error(ProviderFailureReason::Protocol));
+                            }
+                            Ok(())
+                        });
+                    match result {
+                        Ok(()) => None,
+                        Err(error) => Some((error, RetryCause::ProviderFailure)),
                     }
-                    Err(error) => return Err(error),
                 }
             }
             Ok(None) => {
@@ -1197,9 +979,6 @@ async fn next_streaming_event(
                         break;
                     }
                     if let Err(error) = state.translator.handle_into(&sse, &mut state.pending) {
-                        if !state.may_retry(&error) {
-                            return Err(error);
-                        }
                         hint = gemini_retry_hint(&sse.data);
                         tail_error = Some(error);
                         break;
@@ -1224,9 +1003,7 @@ async fn next_streaming_event(
             }
             Err(error) if !error.is_retryable_transport() => {
                 let failure = map_http_error(&error, ProviderFailureReason::Protocol);
-                if !state.may_retry(&failure) {
-                    return Err(failure);
-                }
+
                 Some((failure, RetryCause::from_stream_error(&error)))
             }
             Err(error) => {
@@ -1245,27 +1022,17 @@ async fn next_streaming_event(
             continue;
         };
 
-        if state.visible_output && !state.can_supersede {
-            if let Ok(mut guard) = state.tracker.lock() {
-                guard.note_failure(&failure);
-            }
-            return Err(if state.replay.is_some() {
-                local_error(ProviderFailureReason::ReplayUnsafe)
-            } else {
-                failure
-            });
-        }
-        let Some(replay) = state.replay.as_ref() else {
+        if state.translator.is_done() || state.translator.saw_terminal_signal() {
             return Err(failure);
-        };
-
-        if let Ok(mut guard) = state.tracker.lock() {
-            guard.note_failure(&failure);
         }
+        let visible = state.visible_output && !state.can_supersede;
         state.body = Box::pin(futures_util::stream::empty());
-        let request = replay.clone();
+        let request = state.replay.clone();
         state.pending_replay = Some(Box::pin(async move {
-            request.replay_stream(failure, retry_cause, hint).await
+            request.recover(failure, retry_cause, hint, visible).await?;
+            let response = request.open_response().await?;
+            let integrity = TruncatedStreamDetector::from_headers(response.headers());
+            Ok((response.bytes_stream(), integrity))
         }));
     }
 }
@@ -1274,7 +1041,7 @@ async fn next_streaming_event(
 mod tests {
     use super::*;
     use agentkit_core::{CancellationController, FinishReason, Item, ItemKind, SessionId, TurnId};
-    use agentkit_http::{HeaderMap, HeaderValue, HttpClient, HttpRequest, HttpRetryPolicy};
+    use agentkit_http::{HeaderMap, HeaderValue, HttpClient, HttpRequest, StatusCode};
     use agentkit_loop::{ProviderRetryEvent, ProviderRoute};
     use futures_util::stream;
     use serde_json::json;
@@ -1559,7 +1326,10 @@ mod tests {
             }
         }
         let failure = *err.unwrap().provider_failure().unwrap();
-        assert_eq!(failure.reason, ProviderFailureReason::ReplayUnsafe);
+        assert_eq!(
+            failure.reason,
+            ProviderFailureReason::Stopped(StopReason::OutputIrrevocable)
+        );
         assert_eq!(client2.calls.load(Ordering::SeqCst), 1);
     }
 
@@ -1644,7 +1414,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stream_failures_retry_whatever_they_report_except_context_overflow() {
+    async fn stream_retries_ambiguous_failures_but_preserves_context_overflow() {
         for (last, overflow) in [
             (COMPLETE, false),
             (
@@ -1657,7 +1427,7 @@ mod tests {
         ] {
             let client = Arc::new(SequenceClient::new(vec![
                 ok_response(b"data: {\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\"}}\n\n"),
-                ok_response(b"data: {\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\"}}\n\n"),
+                ok_response(b"data: {\"error\":{\"code\":403,\"status\":\"UNKNOWN\"}}\n\n"),
                 ok_response(b"data: not-json\n\n"),
                 ok_response(b"\xff"),
                 ok_response(last),
@@ -1820,18 +1590,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn buffered_truncation_replays_but_malformed_json_stops() {
+    async fn buffered_truncation_then_malformed_json_exhausts_retry_limit() {
         let client = Arc::new(SequenceClient::new(vec![
             ok_response(br#"{"candidates":["#),
             ok_response(b"not json"),
         ]));
         let mut session = resilient_session(client.clone(), false).await;
+        session.resilience = fast_resilience(1);
         let Err(error) = session.begin_turn(sample_turn_request(), None).await else {
             panic!("expected protocol error")
         };
+        let failure = error.provider_failure().unwrap();
+        assert_eq!(failure.reason, ProviderFailureReason::RetryExhausted);
         assert_eq!(
-            error.provider_failure().unwrap().reason,
-            ProviderFailureReason::Protocol
+            failure.last_attempt_reason,
+            Some(ProviderFailureReason::Protocol)
         );
         assert_eq!(client.calls.load(Ordering::SeqCst), 2);
     }
@@ -1840,7 +1613,7 @@ mod tests {
     async fn zero_retries_stops_before_loop_fallback() {
         let client = Arc::new(SequenceClient::new(vec![ok_response(b"")]));
         let mut session = resilient_session(client.clone(), true).await;
-        session.resilience = Some(ResilienceConfig::no_retries());
+        session.resilience = ResilienceConfig::no_retries();
         let mut turn = session
             .begin_turn(sample_turn_request(), None)
             .await
@@ -1865,7 +1638,7 @@ mod tests {
             ok_response(COMPLETE),
         ]));
         let mut session = resilient_session(client, true).await;
-        session.resilience = None;
+        session.resilience = ResilienceConfig::no_retries();
         for seconds in [172800, 5] {
             assert!(
                 session
@@ -1893,7 +1666,7 @@ mod tests {
             ok_response(COMPLETE),
         ]));
         let mut session = resilient_session(client.clone(), true).await;
-        session.resilience = Some(fast_resilience(2));
+        session.resilience = fast_resilience(2);
         let mut turn = session
             .begin_turn(sample_turn_request(), None)
             .await
@@ -1915,7 +1688,7 @@ mod tests {
     #[tokio::test]
     async fn comments_do_not_extend_explicit_attempt_budget() {
         let comments = stream::iter(0..10).then(|_| async {
-            resilience_sleep(Duration::from_millis(5)).await;
+            agentkit_http::sleep(Duration::from_millis(5)).await;
             Ok(Bytes::from_static(b": ping\n\n"))
         });
         let client = Arc::new(SequenceClient::new(vec![Ok(HttpResponse::new(
@@ -1952,7 +1725,7 @@ mod tests {
     async fn comments_keep_stream_alive() {
         use futures_util::StreamExt;
         let comments = stream::iter(0..10).then(|_| async {
-            resilience_sleep(Duration::from_millis(5)).await;
+            agentkit_http::sleep(Duration::from_millis(5)).await;
             Ok(Bytes::from_static(b": ping\n\n"))
         });
         let body = comments.chain(stream::once(async { Ok(Bytes::from_static(COMPLETE)) }));
@@ -2003,7 +1776,7 @@ mod tests {
                 .client
                 .with_retry_observer(move |event| capture.lock().unwrap().push(event));
             session.authentication = Authentication::new(TimeoutAuth(calls.clone(), refresh));
-            session.resilience = Some(fast_resilience(retries));
+            session.resilience = fast_resilience(retries);
             let Err(error) = session.begin_turn(sample_turn_request(), None).await else {
                 panic!("expected authentication timeout")
             };
@@ -2011,7 +1784,10 @@ mod tests {
                 error.provider_failure().unwrap().reason,
                 ProviderFailureReason::RetryExhausted
             );
-            assert_eq!(calls.load(Ordering::SeqCst), retries + 1);
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                retries + usize::from(!refresh)
+            );
             let events = observations.lock().unwrap();
             assert_eq!(events.len(), usize::from(refresh));
             if refresh {
@@ -2032,7 +1808,7 @@ mod tests {
                 ok_response(COMPLETE),
             ]));
             let mut session = resilient_session(client.clone(), true).await;
-            session.resilience = Some(policy);
+            session.resilience = policy;
             session
                 .begin_turn(sample_turn_request(), None)
                 .await
@@ -2041,11 +1817,11 @@ mod tests {
         }
     }
 
-    async fn all_rejections_session(
+    async fn session_with_config(
         client: Arc<SequenceClient>,
         config: GeminiConfig,
     ) -> GeminiSession {
-        let http = Http::from_arc(client).with_retry_policy(HttpRetryPolicy::AllRejections);
+        let http = Http::from_arc(client);
         GeminiAdapter::with_client(config, http)
             .start_session(SessionConfig::new("s1"))
             .await
@@ -2053,7 +1829,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn all_rejections_cannot_switch_accounts_on_401() {
+    async fn cannot_switch_accounts_on_401() {
         struct Switch;
         #[async_trait]
         impl AuthenticationProvider for Switch {
@@ -2077,7 +1853,7 @@ mod tests {
             StatusCode::UNAUTHORIZED,
             b"",
         )]));
-        let mut session = all_rejections_session(client.clone(), config).await;
+        let mut session = session_with_config(client.clone(), config).await;
         let error = session
             .begin_turn(sample_turn_request(), None)
             .await
@@ -2091,7 +1867,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn all_rejections_refreshes_each_rejected_grant_only_with_a_retry_slot() {
+    async fn refreshes_once_only_with_a_retry_slot() {
         for retries in [0, 1] {
             let config = GeminiConfig::new("unused", "gemini-2.5-flash")
                 .unwrap()
@@ -2102,7 +1878,7 @@ mod tests {
                 status_response(StatusCode::UNAUTHORIZED, b""),
                 ok_response(COMPLETE),
             ]));
-            let mut session = all_rejections_session(client.clone(), config).await;
+            let mut session = session_with_config(client.clone(), config).await;
             let result = session.begin_turn(sample_turn_request(), None).await;
             if retries == 0 {
                 let Err(error) = result else {
@@ -2112,10 +1888,15 @@ mod tests {
                 assert_eq!(failure.reason, ProviderFailureReason::RetryExhausted);
                 assert_eq!(failure.upstream.http_status, Some(401));
             } else {
-                result.unwrap();
+                let error = result.err().unwrap();
                 assert_eq!(
-                    client.captured_headers.lock().unwrap()[2]["authorization"],
-                    "Bearer tok-2"
+                    error.provider_failure().unwrap().reason,
+                    ProviderFailureReason::Authentication
+                );
+                assert_eq!(client.calls.load(Ordering::SeqCst), 2);
+                assert_eq!(
+                    client.captured_headers.lock().unwrap()[1]["authorization"],
+                    "Bearer tok-1"
                 );
             }
         }
@@ -2140,7 +1921,7 @@ mod tests {
         let config = GeminiConfig::new("k", "gemini-2.5-flash")
             .unwrap()
             .with_resilience(fast_resilience(2));
-        let mut session = all_rejections_session(client, config).await;
+        let mut session = session_with_config(client, config).await;
         let events = Arc::new(Mutex::new(Vec::new()));
         let capture = events.clone();
         session.set_retry_observer(Some(Arc::new(move |event| {
@@ -2218,7 +1999,7 @@ mod tests {
         let config = GeminiConfig::new("k", "gemini-2.5-flash")
             .unwrap()
             .with_resilience(fast_resilience(1));
-        let mut session = all_rejections_session(client.clone(), config).await;
+        let mut session = session_with_config(client.clone(), config).await;
         let events = Arc::new(Mutex::new(Vec::new()));
         let capture = events.clone();
         session.set_retry_observer(Some(Arc::new(move |event| {
@@ -2235,8 +2016,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn all_rejections_retries_quota_and_arbitrary_status_with_native_hint() {
-        let quota = br#"{"error":{"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaValue":"0"}]},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"0.025s"}]}}"#;
+    async fn retries_replenishing_quota_and_arbitrary_status_with_native_hint() {
+        let quota = br#"{"error":{"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaValue":"12","quotaId":"RequestsPerMinute"}]},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"0.025s"}]}}"#;
         let client = Arc::new(SequenceClient::new(vec![
             status_response(StatusCode::TOO_MANY_REQUESTS, quota),
             status_response(StatusCode::from_u16(530).unwrap(), b"gateway"),
@@ -2249,7 +2030,7 @@ mod tests {
         let config = GeminiConfig::new("k", "gemini-2.5-flash")
             .unwrap()
             .with_resilience(fast_resilience(3));
-        let mut session = all_rejections_session(client.clone(), config).await;
+        let mut session = session_with_config(client.clone(), config).await;
         let events = Arc::new(Mutex::new(Vec::new()));
         let capture = events.clone();
         session.set_retry_observer(Some(Arc::new(move |event| {
@@ -2264,7 +2045,7 @@ mod tests {
         assert!(
             matches!(events.first(), Some(ProviderRetryEvent::Scheduled(progress))
             if progress.next_delay == Duration::from_millis(25)
-            && progress.upstream.code == UpstreamErrorKind::InsufficientQuota)
+            && progress.upstream.code == UpstreamErrorKind::RateLimitExceeded)
         );
         assert!(
             matches!(events.last(), Some(ProviderRetryEvent::Succeeded { accounting, .. }) if accounting.attempts == 4)
@@ -2272,7 +2053,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn all_rejections_requires_resilience_and_obeys_retry_limit() {
+    async fn structured_permission_denial_stops_with_default_and_limited_retries() {
         for retries in [None, Some(1)] {
             let mut config = GeminiConfig::new("k", "gemini-2.5-flash").unwrap();
             if let Some(max) = retries {
@@ -2284,7 +2065,7 @@ mod tests {
                 status_response(StatusCode::FORBIDDEN, denied),
                 ok_response(COMPLETE),
             ]));
-            let mut session = all_rejections_session(client.clone(), config).await;
+            let mut session = session_with_config(client.clone(), config).await;
             let Err(error) = session.begin_turn(sample_turn_request(), None).await else {
                 panic!("expected rejection");
             };
@@ -2292,21 +2073,14 @@ mod tests {
             assert_eq!(failure.upstream.http_status, Some(403));
             assert_eq!(
                 failure.reason,
-                if retries.is_some() {
-                    ProviderFailureReason::RetryExhausted
-                } else {
-                    ProviderFailureReason::Authentication
-                }
+                ProviderFailureReason::Stopped(StopReason::AccessDenied)
             );
-            assert_eq!(
-                client.calls.load(Ordering::SeqCst),
-                1 + retries.unwrap_or_default()
-            );
+            assert_eq!(client.calls.load(Ordering::SeqCst), 1);
         }
     }
 
     #[tokio::test]
-    async fn all_rejections_preserves_context_compaction_on_reopen() {
+    async fn preserves_context_compaction_on_reopen() {
         let overflow = br#"{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"The input token count (2000000) exceeds the maximum number of tokens allowed (1048576). SECRET-PROMPT"}}"#;
         let client = Arc::new(SequenceClient::new(vec![
             ok_response(b""),
@@ -2317,7 +2091,7 @@ mod tests {
         let config = GeminiConfig::new("k", "gemini-2.5-flash")
             .unwrap()
             .with_resilience(fast_resilience(3));
-        let mut session = all_rejections_session(client.clone(), config).await;
+        let mut session = session_with_config(client.clone(), config).await;
         let mut turn = session
             .begin_turn(sample_turn_request(), None)
             .await
@@ -2332,17 +2106,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn transient_policy_stops_on_zero_quota_despite_hint() {
-        let quota = br#"{"error":{"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"RequestsPerMinute","quotaValue":"0"}]},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"0s"}]}}"#;
+    async fn stops_on_zero_quota_despite_hint() {
+        let quota = br#"{"error":{"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"RequestsPerMinute","quotaValue":"0"}]},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"0.025s"}]}}"#;
         let client = Arc::new(SequenceClient::new(vec![status_response(
             StatusCode::TOO_MANY_REQUESTS,
             quota,
         )]));
         let mut session = resilient_session(client.clone(), true).await;
-        session.client = session
-            .client
-            .clone()
-            .with_retry_policy(HttpRetryPolicy::Transient);
         let Err(error) = session.begin_turn(sample_turn_request(), None).await else {
             panic!("expected quota error")
         };
@@ -2354,25 +2124,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn transient_policy_stops_on_structured_quota_failure() {
+    async fn ambiguous_quota_failure_recovers_by_default() {
         let quota = br#"{"error":{"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure"}]}}"#;
-        let client = Arc::new(SequenceClient::new(vec![status_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            quota,
-        )]));
-        let mut session = resilient_session(client.clone(), true).await;
-        session.client = session
-            .client
-            .clone()
-            .with_retry_policy(HttpRetryPolicy::Transient);
-        let Err(error) = session.begin_turn(sample_turn_request(), None).await else {
-            panic!("expected quota error")
-        };
-        assert_eq!(
-            error.provider_failure().unwrap().upstream.code,
-            UpstreamErrorKind::InsufficientQuota
-        );
-        assert_eq!(client.calls.load(Ordering::SeqCst), 1);
+        let client = Arc::new(SequenceClient::new(vec![
+            status_response(StatusCode::TOO_MANY_REQUESTS, quota),
+            ok_response(COMPLETE),
+        ]));
+        let mut session = session_with_config(
+            client.clone(),
+            GeminiConfig::new("k", "gemini-2.5-flash").unwrap(),
+        )
+        .await;
+        session
+            .begin_turn(sample_turn_request(), None)
+            .await
+            .unwrap();
+        assert_eq!(client.calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -2433,7 +2200,9 @@ mod tests {
             })),
         ));
         let client = Arc::new(SequenceClient::new(vec![incomplete]));
-        let config = GeminiConfig::new("k", "gemini-2.5-flash").unwrap();
+        let config = GeminiConfig::new("k", "gemini-2.5-flash")
+            .unwrap()
+            .with_resilience(ResilienceConfig::no_retries());
         let adapter = GeminiAdapter::with_client(config, Http::from_arc(client));
         let mut session = adapter
             .start_session(SessionConfig::new("s1"))
@@ -2570,7 +2339,8 @@ mod tests {
         ]));
         let config = GeminiConfig::new("k", "gemini-2.5-flash")
             .unwrap()
-            .with_streaming(false);
+            .with_streaming(false)
+            .with_resilience(fast_resilience(1));
         let adapter = GeminiAdapter::with_client(config, Http::from_arc(client));
         let mut session = adapter
             .start_session(SessionConfig::new("s1"))
@@ -2581,9 +2351,47 @@ mod tests {
             Ok(_) => panic!("expected transport error"),
         };
         let failure = *err.provider_failure().unwrap();
-        assert_eq!(failure.reason, ProviderFailureReason::Transport);
+        assert_eq!(failure.reason, ProviderFailureReason::RetryExhausted);
+        assert_eq!(
+            failure.last_attempt_reason,
+            Some(ProviderFailureReason::Transport)
+        );
         assert_eq!(failure.upstream.http_status, None);
         assert_eq!(failure.upstream.error_type, UpstreamErrorKind::Unknown);
+    }
+
+    #[tokio::test]
+    async fn attempt_limit_resets_without_an_implicit_transfer_cap() {
+        assert_eq!(GeminiLimits::default().max_wire_bytes, usize::MAX);
+        for streaming in [true, false] {
+            let success = if streaming { COMPLETE } else { &COMPLETE[6..] };
+            let client = Arc::new(SequenceClient::new(vec![
+                status_response(StatusCode::BAD_GATEWAY, &[0; 129]),
+                ok_response(&[0; 129]),
+                ok_response(success),
+            ]));
+            let config = GeminiConfig::new("k", "gemini-2.5-flash")
+                .unwrap()
+                .with_streaming(streaming)
+                .with_resilience(fast_resilience(2))
+                .with_limits(GeminiLimits {
+                    max_attempt_bytes: 128,
+                    ..Default::default()
+                });
+            let mut session = GeminiAdapter::with_client(config, Http::from_arc(client.clone()))
+                .start_session(SessionConfig::new("s"))
+                .await
+                .unwrap();
+            let mut turn = session
+                .begin_turn(sample_turn_request(), None)
+                .await
+                .unwrap();
+            while !matches!(
+                turn.next_event(None).await.unwrap().unwrap(),
+                ModelTurnEvent::Finished(_)
+            ) {}
+            assert_eq!(client.calls.load(Ordering::SeqCst), 3);
+        }
     }
 
     #[tokio::test]
@@ -2610,7 +2418,10 @@ mod tests {
             Ok(_) => panic!("expected byte limit failure"),
         };
         let failure = *err.provider_failure().unwrap();
-        assert_eq!(failure.reason, ProviderFailureReason::Protocol);
+        assert_eq!(
+            failure.reason,
+            ProviderFailureReason::Stopped(StopReason::TransferLimit)
+        );
         assert_eq!(
             failure.last_attempt_reason,
             Some(ProviderFailureReason::HttpStatus)
@@ -2637,7 +2448,7 @@ mod tests {
                 retry_budget: Duration::from_millis(80),
                 ..fast_resilience(1)
             });
-        let mut session = all_rejections_session(client.clone(), config).await;
+        let mut session = session_with_config(client.clone(), config).await;
         let observations = Arc::new(Mutex::new(Vec::new()));
         let capture = observations.clone();
         session.client = session
@@ -2685,9 +2496,9 @@ mod tests {
             .with_authentication_provider(RefreshAuth(AtomicUsize::new(0)))
             .with_resilience(ResilienceConfig {
                 retry_budget: budget,
-                ..fast_resilience(0)
+                ..fast_resilience(1)
             });
-        let mut session = all_rejections_session(client.clone(), config).await;
+        let mut session = session_with_config(client.clone(), config).await;
         let observations = Arc::new(Mutex::new(Vec::new()));
         let capture = observations.clone();
         session.client = session.client.with_retry_observer(move |event| {
@@ -2765,7 +2576,7 @@ mod tests {
                 .with_authentication_provider(FailingRefresh {
                     fail_next: AtomicBool::new(!budgeted),
                 });
-            let mut session = all_rejections_session(client.clone(), config).await;
+            let mut session = session_with_config(client.clone(), config).await;
             let observations = Arc::new(Mutex::new(Vec::new()));
             let capture = observations.clone();
             session.client = session
@@ -2782,11 +2593,10 @@ mod tests {
                 client.calls.load(Ordering::SeqCst),
                 if budgeted { 2 } else { 1 }
             );
-            assert_eq!(events.len(), if budgeted { 3 } else { 1 });
+            assert_eq!(events.len(), if budgeted { 2 } else { 1 });
             if budgeted {
                 assert_eq!(events[0].delay, Some(Duration::ZERO));
-                assert_eq!(events[1].retry_number, Some(0));
-                assert_eq!(events[1].cause, events[2].cause);
+                assert_eq!(events[0].retry_number, Some(0));
             }
             let terminal = events.last().unwrap();
             assert_eq!(terminal.retry_number, None);
@@ -2885,10 +2695,7 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":""#.to_vec();
         let config = GeminiConfig::new("k", "gemini-2.5-flash")
             .unwrap()
             .with_resilience(resilience);
-        let adapter = GeminiAdapter::with_client(
-            config,
-            Http::from_arc(client).with_retry_policy(HttpRetryPolicy::Transient),
-        );
+        let adapter = GeminiAdapter::with_client(config, Http::from_arc(client));
         let mut session = adapter
             .start_session(SessionConfig::new("s1"))
             .await
@@ -2929,7 +2736,10 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":""#.to_vec();
             Ok(_) => panic!("expected byte limit stop"),
         };
         let failure = *err.provider_failure().unwrap();
-        assert_eq!(failure.reason, ProviderFailureReason::Protocol);
+        assert_eq!(
+            failure.reason,
+            ProviderFailureReason::Stopped(StopReason::TransferLimit)
+        );
         assert_eq!(
             failure.last_attempt_reason,
             Some(ProviderFailureReason::Authentication)

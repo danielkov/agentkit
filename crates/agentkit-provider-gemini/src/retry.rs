@@ -1,182 +1,20 @@
 //! Sanitized retry observability, Google API error classification, and
 //! Gemini `RetryInfo` delay hint parsing.
 
+#[cfg(test)]
+use agentkit_loop::{
+    ProviderRetryEvent,
+    inference::{Fault, Recovery},
+};
+#[cfg(test)]
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use agentkit_loop::{
-    LoopError, ProviderClassification, ProviderFailure, ProviderFailureReason, ProviderRetryEvent,
-    ProviderRoute, RetryAccounting, RetryObserver, RetryProgress, UpstreamErrorKind,
+    LoopError, ProviderClassification, ProviderFailure, ProviderFailureReason, ProviderRoute,
+    RetryAccounting, UpstreamErrorKind,
 };
 use serde_json::Value;
-
-/// One accumulator per logical turn; no background task or unbounded queue.
-pub(crate) struct RetryTracker {
-    pub(crate) retry_after: Option<Duration>,
-    pub(crate) started_at: Instant,
-    pub(crate) accounting: RetryAccounting,
-    upstream: ProviderClassification,
-    last_attempt_reason: Option<ProviderFailureReason>,
-    preserve_attempt_reason: bool,
-    observer: Option<Arc<dyn RetryObserver>>,
-    last_progress: Option<Duration>,
-    finalized: bool,
-}
-
-impl RetryTracker {
-    pub(crate) fn new(observer: Option<Arc<dyn RetryObserver>>) -> Self {
-        Self {
-            retry_after: None,
-            started_at: Instant::now(),
-            accounting: RetryAccounting::default(),
-            upstream: ProviderClassification::default(),
-            last_attempt_reason: None,
-            preserve_attempt_reason: false,
-            observer,
-            last_progress: None,
-            finalized: false,
-        }
-    }
-
-    pub(crate) fn snapshot(&self) -> RetryAccounting {
-        self.snapshot_at(self.started_at.elapsed())
-    }
-
-    fn snapshot_at(&self, elapsed: Duration) -> RetryAccounting {
-        RetryAccounting {
-            elapsed,
-            ..self.accounting
-        }
-    }
-
-    pub(crate) fn preserve_last_attempt_reason(&mut self) {
-        self.preserve_attempt_reason = true;
-    }
-
-    pub(crate) fn note_failure(&mut self, error: &LoopError) {
-        let reason = failure_reason(error);
-        if !self.preserve_attempt_reason
-            && self.accounting.attempts > 0
-            && (matches!(
-                reason,
-                ProviderFailureReason::HttpStatus
-                    | ProviderFailureReason::Transport
-                    | ProviderFailureReason::ResponseFailed
-                    | ProviderFailureReason::Protocol
-                    | ProviderFailureReason::AttemptTimeout
-                    | ProviderFailureReason::IdleTimeout
-                    | ProviderFailureReason::InvalidRequest
-            ) || (reason == ProviderFailureReason::Authentication
-                && error
-                    .provider_failure()
-                    .is_some_and(|failure| failure.upstream.http_status.is_some())))
-        {
-            self.last_attempt_reason = Some(reason);
-        }
-        if let Some(failure) = error.provider_failure()
-            && (matches!(
-                failure.reason,
-                ProviderFailureReason::HttpStatus
-                    | ProviderFailureReason::ResponseFailed
-                    | ProviderFailureReason::InvalidRequest
-            ) || (failure.reason == ProviderFailureReason::Authentication
-                && failure.upstream.http_status.is_some()))
-        {
-            self.upstream = failure.upstream;
-        }
-    }
-
-    pub(crate) fn scheduled(&mut self, error: &LoopError, delay: Duration) {
-        self.note_failure(error);
-        self.scheduled_at(error, delay, self.started_at.elapsed());
-    }
-
-    /// Emits a nonterminal reactive-refresh notification without mutating the
-    /// retained terminal upstream classification, so a recovered 401 does not
-    /// label a later transport failure.
-    pub(crate) fn scheduled_reauth(&mut self, upstream: ProviderClassification) {
-        let elapsed = self.started_at.elapsed();
-        if self
-            .last_progress
-            .is_some_and(|last| elapsed.saturating_sub(last) < Duration::from_millis(250))
-        {
-            return;
-        }
-        self.last_progress = Some(elapsed);
-        self.emit(ProviderRetryEvent::Scheduled(RetryProgress {
-            route: ProviderRoute::Gemini,
-            reason: ProviderFailureReason::Authentication,
-            upstream,
-            accounting: self.snapshot_at(elapsed),
-            next_delay: Duration::ZERO,
-        }));
-    }
-
-    fn scheduled_at(&mut self, error: &LoopError, delay: Duration, elapsed: Duration) {
-        if self
-            .last_progress
-            .is_some_and(|last| elapsed.saturating_sub(last) < Duration::from_millis(250))
-        {
-            return;
-        }
-        self.last_progress = Some(elapsed);
-        self.emit(ProviderRetryEvent::Scheduled(RetryProgress {
-            route: ProviderRoute::Gemini,
-            reason: failure_reason(error),
-            upstream: self.upstream,
-            accounting: self.snapshot_at(elapsed),
-            next_delay: delay,
-        }));
-    }
-
-    pub(crate) fn completed_wait(&mut self, delay: Duration) {
-        self.accounting.completed_backoff = self.accounting.completed_backoff.saturating_add(delay);
-    }
-
-    pub(crate) fn finish(&mut self, error: LoopError) -> LoopError {
-        self.note_failure(&error);
-        let failure = ProviderFailure {
-            route: ProviderRoute::Gemini,
-            reason: failure_reason(&error),
-            last_attempt_reason: self.last_attempt_reason,
-            upstream: self.upstream,
-            accounting: self.snapshot(),
-        };
-        if !self.finalized {
-            self.finalized = true;
-            self.emit(ProviderRetryEvent::Stopped(failure));
-        }
-        if matches!(error, LoopError::Cancelled) {
-            error
-        } else {
-            LoopError::ProviderFailure(Box::new(failure))
-        }
-    }
-
-    pub(crate) fn succeed(&mut self) {
-        if !self.finalized {
-            self.finalized = true;
-            self.emit(ProviderRetryEvent::Succeeded {
-                route: ProviderRoute::Gemini,
-                accounting: self.snapshot(),
-            });
-        }
-    }
-
-    fn emit(&self, event: ProviderRetryEvent) {
-        if let Some(observer) = &self.observer {
-            observer.on_retry_event(event);
-        }
-    }
-}
-
-pub(crate) fn failure_reason(error: &LoopError) -> ProviderFailureReason {
-    match error {
-        LoopError::Cancelled => ProviderFailureReason::Cancelled,
-        LoopError::ProviderFailure(failure) => failure.reason,
-        _ => ProviderFailureReason::Protocol,
-    }
-}
 
 pub(crate) fn provider_error(
     reason: ProviderFailureReason,
@@ -211,16 +49,12 @@ fn google_status_kind(status: Option<&str>) -> UpstreamErrorKind {
 
 /// Produces a sanitized, payload-free [`ProviderClassification`] from a parsed Google API error JSON.
 pub(crate) fn classify_value(value: &Value, status: Option<u16>) -> ProviderClassification {
-    classify(value, status, false)
-}
-
-fn classify(value: &Value, status: Option<u16>, bounded: bool) -> ProviderClassification {
     let error = value.get("error").unwrap_or(&Value::Null);
     let raw_status = error.get("status").and_then(Value::as_str);
     let error_type = google_status_kind(raw_status);
     let mut code = error_type;
 
-    if raw_status == Some("RESOURCE_EXHAUSTED") && !quota_can_retry(error, bounded) {
+    if raw_status == Some("RESOURCE_EXHAUSTED") && !quota_can_retry(error) {
         code = UpstreamErrorKind::InsufficientQuota;
     }
 
@@ -250,23 +84,14 @@ fn classify(value: &Value, status: Option<u16>, bounded: bool) -> ProviderClassi
 }
 
 pub(crate) fn classify_http_body(body: Option<&str>, status: u16) -> ProviderClassification {
-    classify_retryable_status(body, status, false)
-}
-
-pub(crate) fn classify_retryable_status(
-    body: Option<&str>,
-    status: u16,
-    bounded: bool,
-) -> ProviderClassification {
     if let Some(body) = body
         && let Ok(value) = serde_json::from_str::<Value>(body)
     {
-        return classify(&value, Some(status), bounded);
+        return classify_value(&value, Some(status));
     }
     ProviderClassification {
         error_type: match status {
             401 => UpstreamErrorKind::Unauthorized,
-            403 => UpstreamErrorKind::PermissionDenied,
             429 => UpstreamErrorKind::RateLimitExceeded,
             500 => UpstreamErrorKind::ServerError,
             503 => UpstreamErrorKind::ServiceUnavailableError,
@@ -317,9 +142,8 @@ fn is_context_length_message(message: &str) -> bool {
         || lower.contains("request payload size exceeds the limit")
 }
 
-// Only explicit replenishment windows justify unlimited retries. A delay
-// hint schedules a retry but says nothing about whether quota can recover.
-fn quota_can_retry(error: &Value, bounded: bool) -> bool {
+// A generic quota failure may replenish. Stop only on evidence that it cannot.
+fn quota_can_retry(error: &Value) -> bool {
     let Some(details) = error.get("details").and_then(Value::as_array) else {
         return true;
     };
@@ -330,22 +154,19 @@ fn quota_can_retry(error: &Value, bounded: bool) -> bool {
         let violations = detail["violations"]
             .as_array()
             .map_or(&[][..], Vec::as_slice);
-        if violations.is_empty() && !bounded {
-            return false;
-        }
         for violation in violations {
             let limit = &violation["quotaValue"];
             if limit == "0" || limit == 0 {
                 return false;
             }
-            let mut replenishes = false;
+
             for field in ["quotaId", "quotaMetric", "description"] {
                 let Some(raw) = violation[field].as_str() else {
                     continue;
                 };
                 let text = raw.to_ascii_lowercase();
                 if [
-                    "billing",
+                    "billing disabled",
                     "disabled",
                     "limit: 0",
                     "limit is 0",
@@ -356,13 +177,6 @@ fn quota_can_retry(error: &Value, bounded: bool) -> bool {
                 {
                     return false;
                 }
-                let id = text.replace([' ', '_', '-'], "");
-                replenishes |= ["persecond", "perminute", "perhour", "perday"]
-                    .iter()
-                    .any(|window| id.contains(window));
-            }
-            if !replenishes && !bounded {
-                return false;
             }
         }
     }
@@ -459,17 +273,24 @@ mod tests {
     }
 
     #[test]
-    fn retry_tracker_throttles_scheduled_and_emits_idempotent_terminal() {
+    fn recovery_throttles_scheduled_and_emits_idempotent_terminal() {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let capture = events.clone();
-        let mut tracker = RetryTracker::new(Some(Arc::new(move |event| {
-            capture.lock().unwrap().push(event);
-        })));
+        let tracker = Recovery::new(
+            ProviderRoute::Gemini,
+            Some(Arc::new(move |event| {
+                capture.lock().unwrap().push(event);
+            })),
+            10,
+            Duration::MAX,
+            Duration::ZERO,
+            Duration::ZERO,
+        );
         let err = local_error(ProviderFailureReason::Transport);
-        for ms in [0, 100, 250, 400, 500] {
-            tracker.accounting.attempts += 1;
+        for _ in 0..5 {
+            tracker.started_attempt();
+            let _ = tracker.decide(Fault::from_error(&err));
             tracker.completed_wait(Duration::from_millis(10));
-            tracker.scheduled_at(&err, Duration::from_secs(1), Duration::from_millis(ms));
         }
         let terminal = tracker.finish(local_error(ProviderFailureReason::RetryBudget));
         assert_eq!(terminal.provider_failure().unwrap().accounting.attempts, 5);
@@ -479,24 +300,31 @@ mod tests {
         );
         tracker.succeed(); // idempotent
         let events = events.lock().unwrap();
-        assert_eq!(events.len(), 4); // 3 scheduled (0, 250, 500) + 1 stopped
-        assert!(matches!(events[3], ProviderRetryEvent::Stopped(_)));
+        assert_eq!(events.len(), 2);
+        assert!(matches!(events[1], ProviderRetryEvent::Stopped(_)));
     }
 
     #[test]
     fn terminal_http_auth_rejection_replaces_prior_upstream_status() {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let capture = events.clone();
-        let mut tracker = RetryTracker::new(Some(Arc::new(move |event| {
-            capture.lock().unwrap().push(event);
-        })));
-        tracker.accounting.attempts = 1;
+        let tracker = Recovery::new(
+            ProviderRoute::Gemini,
+            Some(Arc::new(move |event| {
+                capture.lock().unwrap().push(event);
+            })),
+            10,
+            Duration::MAX,
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        tracker.started_attempt();
         let prior = provider_error(
             ProviderFailureReason::HttpStatus,
             classify_http_body(None, 429),
         );
-        tracker.scheduled(&prior, Duration::from_secs(1));
-        tracker.accounting.attempts = 2;
+        let _ = tracker.decide(Fault::from_error(&prior));
+        tracker.started_attempt();
         let terminal = tracker.finish(provider_error(
             ProviderFailureReason::Authentication,
             classify_http_body(None, 403),

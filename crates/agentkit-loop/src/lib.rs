@@ -90,11 +90,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
+mod delivery;
+pub use delivery::{ManagedTurn, OutputDelivery};
+pub mod inference;
 mod retry;
 pub use retry::{
-    InferenceRecoveryPolicy, ProviderClassification, ProviderFailure, ProviderFailureReason,
-    ProviderRetryEvent, ProviderRoute, RetryAccounting, RetryObserver, RetryProgress,
-    UpstreamErrorKind,
+    ProviderClassification, ProviderFailure, ProviderFailureReason, ProviderRetryEvent,
+    ProviderRoute, RetryAccounting, RetryObserver, RetryProgress, UpstreamErrorKind,
 };
 
 const INTERRUPTED_METADATA_KEY: &str = "agentkit.interrupted";
@@ -1459,7 +1461,6 @@ where
     resources: Arc<dyn ToolResources>,
     cancellation: Option<CancellationHandle>,
     mutators: Vec<Arc<dyn LoopMutator>>,
-    inference_recovery: Option<InferenceRecoveryPolicy>,
     context_recovery: Option<ContextRecoveryPolicy>,
     observers: Vec<Arc<dyn LoopObserver>>,
     transcript_observers: Vec<Arc<dyn TranscriptObserver>>,
@@ -1528,7 +1529,6 @@ where
             resources: self.resources.clone(),
             cancellation: self.cancellation.clone(),
             mutators: self.mutators.clone(),
-            inference_recovery: self.inference_recovery,
             context_recovery: self.context_recovery,
             observers: self.observers.clone(),
             transcript_observers: self.transcript_observers.clone(),
@@ -1569,7 +1569,6 @@ where
     resources: Arc<dyn ToolResources>,
     cancellation: Option<CancellationHandle>,
     mutators: Vec<Arc<dyn LoopMutator>>,
-    inference_recovery: Option<InferenceRecoveryPolicy>,
     context_recovery: Option<ContextRecoveryPolicy>,
     observers: Vec<Arc<dyn LoopObserver>>,
     transcript_observers: Vec<Arc<dyn TranscriptObserver>>,
@@ -1592,7 +1591,6 @@ where
             resources: Arc::new(()),
             cancellation: None,
             mutators: Vec::new(),
-            inference_recovery: None,
             context_recovery: None,
             observers: Vec::new(),
             transcript_observers: Vec::new(),
@@ -1666,13 +1664,6 @@ where
     /// Attach a [`CancellationHandle`] for cooperative cancellation of turns.
     pub fn cancellation(mut self, handle: CancellationHandle) -> Self {
         self.cancellation = Some(handle);
-        self
-    }
-
-    /// Retry transient generation failures and premature stream ends. Off by default.
-    /// After visible events, requires response-attempt supersession consent.
-    pub fn inference_recovery(mut self, policy: InferenceRecoveryPolicy) -> Self {
-        self.inference_recovery = Some(policy);
         self
     }
 
@@ -1780,7 +1771,6 @@ where
             resources: self.resources,
             cancellation: self.cancellation,
             mutators: self.mutators,
-            inference_recovery: self.inference_recovery,
             context_recovery: self.context_recovery,
             observers: self.observers,
             transcript_observers: self.transcript_observers,
@@ -1839,7 +1829,6 @@ where
     resources: Arc<dyn ToolResources>,
     cancellation: Option<CancellationHandle>,
     mutators: Vec<Arc<dyn LoopMutator>>,
-    inference_recovery: Option<InferenceRecoveryPolicy>,
     context_recovery: Option<ContextRecoveryPolicy>,
     observers: Vec<Arc<dyn LoopObserver>>,
     transcript_observers: Vec<Arc<dyn TranscriptObserver>>,
@@ -2525,11 +2514,10 @@ where
         self.emit_tool_catalog_events(catalog_events);
 
         let available_tools = self.tool_executor.specs();
-        let mut cache = self
+        let cache = self
             .next_turn_cache
             .take()
             .or_else(|| self.default_cache.clone());
-        let may_retry = self.inference_recovery.is_some() || self.context_recovery.is_some();
 
         use tracing::Instrument;
         let mut recovery = None;
@@ -2540,7 +2528,7 @@ where
         let mut streamed_content = cancellation
             .is_some()
             .then(StreamedAssistantContent::default);
-        let mut backoff = self.inference_recovery;
+        let mut unmanaged = None;
         let (mut result, saw_tool_call, latest_usage, chat_span) = 'generation: loop {
             let session = self
                 .session
@@ -2609,11 +2597,7 @@ where
                 turn_id: turn_id.clone(),
                 transcript: self.transcript.clone(),
                 available_tools: Arc::clone(&available_tools),
-                cache: if may_retry {
-                    cache.clone()
-                } else {
-                    cache.take()
-                },
+                cache: cache.clone(),
                 metadata: MetadataMap::new(),
             };
             let mut turn = match recovery_bound(
@@ -2664,17 +2648,17 @@ where
                 Err(error) => {
                     record_inference_error(&chat_span, &error);
                     drop(chat_span);
-                    let retry = if let Some(policy) =
-                        backoff.as_mut().filter(|_| retry::retryable(&error))
+                    let hint = self.session.as_ref().and_then(ModelSession::retry_after);
+                    let retry = if let Some(wait) = inference::recover_raw(
+                        &mut unmanaged,
+                        &error,
+                        hint,
+                        recovery,
+                        cancellation.as_ref(),
+                    )
+                    .await
                     {
-                        let retry_after = self
-                            .session
-                            .as_ref()
-                            .expect("session checked above")
-                            .retry_after();
-                        policy
-                            .wait(retry_after, recovery, cancellation.clone())
-                            .await
+                        wait
                     } else if emitted_output {
                         return Err(error);
                     } else {
@@ -2682,7 +2666,17 @@ where
                             .await
                     };
                     match retry {
-                        Ok(true) => continue 'generation,
+                        Ok(true) => {
+                            // A detached result can unblock an interrupted raw session.
+                            // Never reuse a prepared request after changing the input.
+                            if unmanaged.is_some()
+                                && !emitted_output
+                                && let (_, Some(step)) = self.drain_pending_loop_updates().await?
+                            {
+                                return Ok(step);
+                            }
+                            continue 'generation;
+                        }
                         Ok(false) => return Err(error),
                         Err(LoopError::Cancelled) => {
                             self.task_manager
@@ -2782,8 +2776,6 @@ where
                         );
                     }
                     failure => {
-                        // Only a real EOF is retryable; never infer it from provider text.
-                        let premature_end = failure.is_ok();
                         let error = failure.err().unwrap_or_else(|| {
                             LoopError::Provider("model turn ended without a Finished event".into())
                         });
@@ -2795,13 +2787,16 @@ where
                         if visible && !self.allow_supersession {
                             return Err(error);
                         }
-                        let retry = if let Some(policy) = backoff
-                            .as_mut()
-                            .filter(|_| premature_end || retry::retryable(&error))
+                        let retry = if let Some(wait) = inference::recover_raw(
+                            &mut unmanaged,
+                            &error,
+                            retry_after,
+                            recovery,
+                            cancellation.as_ref(),
+                        )
+                        .await
                         {
-                            policy
-                                .wait(retry_after, recovery, cancellation.clone())
-                                .await
+                            wait
                         } else if !emitted_output {
                             self.recover_context(
                                 &error,
@@ -5588,13 +5583,20 @@ impl LoopError {
     pub fn is_context_length_exceeded(&self) -> bool {
         self.provider_failure().is_some_and(|failure| {
             failure.upstream.code == UpstreamErrorKind::ContextLengthExceeded
-                && !matches!(
+                && matches!(
                     failure.reason,
-                    ProviderFailureReason::Cancelled | ProviderFailureReason::ReplayUnsafe
+                    ProviderFailureReason::InvalidRequest
+                        | ProviderFailureReason::HttpStatus
+                        | ProviderFailureReason::ResponseFailed
+                        | ProviderFailureReason::Protocol
                 )
                 && !matches!(
                     failure.last_attempt_reason,
-                    Some(ProviderFailureReason::Cancelled | ProviderFailureReason::ReplayUnsafe)
+                    Some(
+                        ProviderFailureReason::Cancelled
+                            | ProviderFailureReason::ReplayUnsafe
+                            | ProviderFailureReason::Stopped(_)
+                    )
                 )
         })
     }
