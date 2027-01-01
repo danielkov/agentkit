@@ -4103,7 +4103,9 @@ async fn send_live_attempt(
             if !response.status().is_success() {
                 context.recovery.received_status(response.status().as_u16());
                 // A client rejection confirms non-delivery. A gateway failure does not.
-                if response.status().is_client_error() {
+                if response.status().is_client_error()
+                    && response.status() != StatusCode::REQUEST_TIMEOUT
+                {
                     context.generation_sent = false;
                 }
                 *http_cause = Some(RetryCause::HttpRejection(HttpRejection::from_response(
@@ -4818,9 +4820,12 @@ fn consume_json_into(
             .and_then(|s| u16::try_from(s).ok())
             .and_then(|s| StatusCode::from_u16(s).ok())
         {
-            // A wrapped HTTP error before response.created is an explicit
-            // request rejection. A failure of an accepted response is not.
-            *request_rejected = !state.created && !status.is_success();
+            // A gateway failure or timeout can hide an already stored generation.
+            *request_rejected = !state.created
+                && matches!(
+                    status.as_u16(),
+                    400 | 401 | 403 | 404 | 405 | 413 | 415 | 422 | 429
+                );
             let mut classification = stream_classification(&value, &kind);
             classification.http_status = Some(status.as_u16());
             *failure.error = provider_error(ProviderFailureReason::ResponseFailed, classification);

@@ -1169,6 +1169,16 @@ impl CompletionsProvider for NamedProvider {
     fn preprocess_response(&self, status: StatusCode, body: &str) -> Result<(), LoopError> {
         match self.0 {
             "cancel" | "buffered" => return Err(LoopError::Cancelled),
+            "nested" => {
+                let mut f = *StopReason::OutputIrrevocable
+                    .error()
+                    .provider_failure()
+                    .unwrap();
+                f.recovery_complete = false;
+                f.last_attempt_reason = Some(f.reason);
+                f.reason = ProviderFailureReason::Protocol;
+                return Err(LoopError::ProviderFailure(Box::new(f)));
+            }
             "unsafe" => return Err(StopReason::EffectUncertain.error()),
             "denied" => return Err(StopReason::AccessDenied.error()),
             _ => {}
@@ -1433,7 +1443,23 @@ fn router_rejection_signals_and_attempt_bound() {
                 .contains(&router_reset(&headers).unwrap())
         );
         headers.insert("x-ratelimit-reset", HeaderValue::from_static("0"));
-        assert_eq!(router_reset(&headers), Some(Duration::ZERO));
+        headers.insert("retry-after", HeaderValue::from_static("30"));
+        assert_eq!(
+            router_hints(&headers),
+            (Some(Duration::from_secs(30)), Some(Duration::ZERO))
+        );
+        let err = all_rejections("nested", vec![(502, "{}")], 1)
+            .await
+            .err()
+            .unwrap();
+        let failure = err.provider_failure().unwrap();
+        assert_eq!(failure.accounting.attempts, 1);
+        assert_eq!(
+            failure.last_attempt_reason,
+            Some(ProviderFailureReason::Stopped(
+                StopReason::OutputIrrevocable
+            ))
+        );
         let response = HttpResponse::new(
             StatusCode::BAD_REQUEST,
             headers,

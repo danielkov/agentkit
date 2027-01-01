@@ -96,6 +96,11 @@ pub fn is_retryable_body_read(status: StatusCode, error: &HttpError) -> bool {
 
 /// Parses Retry-After and common rate-limit reset headers into a delay.
 pub fn retry_hint(headers: &HeaderMap) -> Option<Duration> {
+    retry_after(headers).or_else(|| reset_hint(headers))
+}
+
+/// Parse only Retry-After, before applying provider-specific reset semantics.
+pub fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     if let Some(value) = headers
         .get("retry-after")
         .and_then(|value| value.to_str().ok())
@@ -113,6 +118,10 @@ pub fn retry_hint(headers: &HeaderMap) -> Option<Duration> {
             );
         }
     }
+    None
+}
+
+fn reset_hint(headers: &HeaderMap) -> Option<Duration> {
     for name in [
         "ratelimit-reset",
         "x-ratelimit-reset",

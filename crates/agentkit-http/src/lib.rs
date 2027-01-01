@@ -27,7 +27,7 @@ pub use request::{HttpRequest, HttpRequestBuilder};
 pub use resilience::{
     LogicalDeadline, ResilienceConfig, StreamIdleTimer, TruncatedStreamDetector,
     is_retryable_body_read, is_retryable_status, next_body_chunk, next_body_chunk_bounded,
-    retry_hint, run_bounded, sleep,
+    retry_after, retry_hint, run_bounded, sleep,
 };
 pub use response::{BodyStream, HttpResponse};
 

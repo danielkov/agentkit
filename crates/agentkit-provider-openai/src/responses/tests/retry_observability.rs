@@ -1547,11 +1547,19 @@ async fn controller_honors_wrapped_policy_codes_over_status() {
 #[tokio::test]
 async fn stored_http_generation_is_not_replayed_on_ambiguous_delivery() {
     for store in [Some(true), None] {
-        for status in [StatusCode::BAD_GATEWAY, StatusCode::OK] {
+        for (status, body) in [
+            (StatusCode::BAD_GATEWAY, ""),
+            (StatusCode::REQUEST_TIMEOUT, ""),
+            (StatusCode::OK, ""),
+            (
+                StatusCode::OK,
+                "event: error\ndata: {\"type\":\"error\",\"status\":502,\"error\":{\"message\":\"gateway\"}}\n\n",
+            ),
+        ] {
             let mut cfg = OpenAIResponsesConfig::new("secret", "gpt-test");
             cfg.request_policy.store = store;
             let (mut session, _, client) =
-                observed(cfg, vec![wire(status, ""), wire(StatusCode::OK, SUCCESS)]).await;
+                observed(cfg, vec![wire(status, body), wire(StatusCode::OK, SUCCESS)]).await;
             let error = match session.begin_turn(request(), None).await {
                 Ok(mut turn) => finish(&mut turn).await.unwrap_err(),
                 Err(error) => error,

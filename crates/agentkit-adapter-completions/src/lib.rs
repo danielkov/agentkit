@@ -507,11 +507,9 @@ fn hook_stop(error: &LoopError, source: Option<ProviderClassification>) -> bool 
     match error {
         LoopError::Provider(_) => false,
         LoopError::ProviderFailure(f) => {
-            use ProviderFailureReason::*;
-            !matches!(
-                f.reason,
-                Transport | ResponseFailed | Protocol | HttpStatus | AttemptTimeout | IdleTimeout
-            ) || matches!(f.last_attempt_reason, Some(ReplayUnsafe | Cancelled))
+            Fault::from_error(error).stop_reason().is_some()
+                || f.reason == ProviderFailureReason::Authentication
+                || f.recovery_complete
                 || [f.upstream.code, f.upstream.error_type]
                     .iter()
                     .any(|&k| refusal(k) || k == UpstreamErrorKind::InvalidRequestError)
@@ -573,6 +571,14 @@ async fn rejection_body(
     run_bounded(read, Some(limit), deadline, "rejection body")
         .await
         .ok()?
+}
+
+fn router_hints(headers: &agentkit_http::HeaderMap) -> (Option<Duration>, Option<Duration>) {
+    let reset = router_reset(headers);
+    let delay = agentkit_http::retry_after(headers)
+        .or(reset)
+        .or_else(|| retry_hint(headers));
+    (delay, reset)
 }
 
 // OpenRouter's reset timestamp is epoch milliseconds, not epoch seconds.
@@ -934,8 +940,11 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
                     .get("x-should-retry")
                     .and_then(|v| v.to_str().ok())
                     .is_some_and(|v| v.trim().eq_ignore_ascii_case("false"));
-            let reset = router.then(|| router_reset(response.headers())).flatten();
-            let hint = reset.or_else(|| retry_hint(response.headers()));
+            let (hint, reset) = if router {
+                router_hints(response.headers())
+            } else {
+                (retry_hint(response.headers()), None)
+            };
             let body = rejection_body(response, self.attempt_timeout(), self.deadline.as_ref())
                 .await
                 .unwrap_or_default();

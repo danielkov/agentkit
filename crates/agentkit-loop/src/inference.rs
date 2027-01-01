@@ -128,6 +128,9 @@ impl Fault {
             _ => Self::new(Reason::Protocol),
         }
     }
+    pub fn stop_reason(&self) -> Option<StopReason> {
+        self.stop
+    }
     pub fn upstream(mut self, value: ProviderClassification) -> Self {
         self.upstream = value;
         self
@@ -139,7 +142,8 @@ impl Fault {
     /// Only a provider-confirmed future reset can lift a hard quota refusal.
     pub fn quota_reset(mut self, delay: Duration) -> Self {
         self.quota_reset = !delay.is_zero();
-        self.hint(Some(delay))
+        self.hint.get_or_insert(delay);
+        self
     }
     pub fn stop(mut self, reason: StopReason) -> Self {
         self.stop = Some(reason);
@@ -424,15 +428,22 @@ impl Recovery {
             recovery_complete: true,
             route: self.route,
             reason: fault.reason,
-            last_attempt_reason: if fault.upstream != ProviderClassification::default()
-                && s.accounting.attempts > 0
-            {
-                Some(fault.reason)
-            } else {
-                s.last.or_else(|| {
-                    (s.accounting.attempts > 0 && fault.stop.is_none()).then_some(fault.reason)
-                })
-            },
+            last_attempt_reason: error
+                .provider_failure()
+                .and_then(|f| f.last_attempt_reason)
+                .filter(|reason| Fault::new(*reason).stop_reason().is_some())
+                .or_else(|| {
+                    if fault.upstream != ProviderClassification::default()
+                        && s.accounting.attempts > 0
+                    {
+                        Some(fault.reason)
+                    } else {
+                        s.last.or_else(|| {
+                            (s.accounting.attempts > 0 && fault.stop.is_none())
+                                .then_some(fault.reason)
+                        })
+                    }
+                }),
             upstream: if fault.upstream == ProviderClassification::default() {
                 s.upstream
             } else {
