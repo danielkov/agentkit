@@ -3800,3 +3800,101 @@ async fn dropped_polls_do_not_restart_the_originals_idle_window() {
     assert!(start.elapsed() >= IDLE);
     peer.join().unwrap();
 }
+
+// A call that closes too early, then blanks for as long as the client listens.
+fn runaway_call(ws: &mut Socket) {
+    created(ws);
+    let call = r#"{"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"id":"call-1","type":"function_call"}}"#;
+    ws.send(Message::Text(call.into())).unwrap();
+    let start = Instant::now();
+    for (at, delta) in std::iter::once(r#"{"script":"return 1"}"#)
+        .chain(std::iter::repeat("\n\n\n\n\n\n\n\n"))
+        .enumerate()
+    {
+        let event = json!({"type":"response.function_call_arguments.delta","sequence_number":at + 3,"item_id":"call-1","output_index":0,"delta":delta});
+        if ws.send(Message::Text(event.to_string().into())).is_err() {
+            return;
+        }
+        assert!(start.elapsed() < WAIT, "client kept reading blanks");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[tokio::test]
+async fn runaway_tool_call_is_cut_off_and_sampled_again() {
+    let (endpoint, peer) = server(|listener| {
+        let mut first = socket(&listener);
+        let original = receive(&mut first);
+        runaway_call(&mut first);
+        let mut second = socket(&listener);
+        assert_eq!(receive(&mut second), original);
+        answer(&mut second, "resp-2", "recovered");
+    });
+    let mut session = hedge_session(stall_config(&endpoint)).await;
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    answered_by(&drain(&mut turn).await.unwrap(), "recovered");
+    assert_eq!(turn.context.retries, 1);
+    peer.join().unwrap();
+}
+
+#[tokio::test]
+async fn runaway_tool_call_over_http_is_sampled_again() {
+    let (endpoint, peer) = server(|listener| {
+        let frames = [
+            json!({"type":"response.created","sequence_number":1,"response":{"id":"resp-0","model":"gpt-test"}}),
+            json!({"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"id":"call-1","type":"function_call"}}),
+            json!({"type":"response.function_call_arguments.delta","sequence_number":3,"item_id":"call-1","output_index":0,"delta":format!("{{}}{}", "\n".repeat(5000))}),
+        ];
+        let body: String = frames
+            .iter()
+            .map(|frame| {
+                format!(
+                    "event: {}\ndata: {frame}\n\n",
+                    frame["type"].as_str().unwrap()
+                )
+            })
+            .collect();
+        let (_, original) = http(&listener, "200 OK", &body);
+        let (_, retry) = http(&listener, "200 OK", SUCCESS);
+        assert_eq!(retry, original);
+    });
+    let mut cfg = config(&endpoint, OpenAIResponsesTransport::Http);
+    cfg.resilience = stall_config(&endpoint).resilience;
+    let mut session = hedge_session(cfg).await;
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    finished(&drain(&mut turn).await.unwrap());
+    assert_eq!(turn.context.retries, 1);
+    peer.join().unwrap();
+}
+
+#[tokio::test]
+async fn repeated_runaways_end_the_turn_despite_unbounded_retries() {
+    for private in [true, false] {
+        let (endpoint, peer) = server(|listener| {
+            for _ in 0..6 {
+                runaway_call(&mut socket_after_request(&listener));
+            }
+            no_connection_within(&listener, HEDGE * 3);
+        });
+        let mut cfg = stall_config(&endpoint);
+        if !private {
+            cfg.profile = OpenAIResponsesProfile::Public;
+        }
+        let mut resilience = ResilienceConfig::unbounded();
+        resilience.initial_backoff = Duration::ZERO;
+        resilience.max_backoff = Duration::ZERO;
+        cfg.resilience = Some(resilience);
+        let mut session = hedge_session(cfg).await;
+        let mut turn = session.begin_turn(request(), None).await.unwrap();
+        let error = drain(&mut turn).await.unwrap_err();
+        let failure = error.provider_failure().unwrap();
+        assert_eq!(failure.reason, ProviderFailureReason::RetryExhausted);
+        assert_eq!(failure.accounting.attempts, 6);
+        peer.join().unwrap();
+    }
+}
+fn socket_after_request(listener: &TcpListener) -> Socket {
+    let mut ws = socket(listener);
+    receive(&mut ws);
+    ws
+}

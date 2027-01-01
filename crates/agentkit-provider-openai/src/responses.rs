@@ -32,6 +32,7 @@ use serde_json::{Map, Value, json};
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
+mod blanks;
 mod hedge;
 mod retry;
 mod websocket;
@@ -1123,6 +1124,13 @@ impl OpenAIResponsesTurn {
                 // existing retry budget, observer and cancellation-safe reopen path.
                 if missing_previous {
                     failure.retryable = true;
+                } else if self
+                    .attempt
+                    .as_ref()
+                    .is_some_and(|attempt| attempt.decoder.state.runaway)
+                {
+                    // Every sample is billed, so no policy may repeat this forever.
+                    unclassified = true;
                 } else if !retry_all
                     && let Some(provider) = failure.error.provider_failure()
                     && provider.reason == ProviderFailureReason::ResponseFailed
@@ -5052,6 +5060,7 @@ struct OutputItemState {
     done: bool,
     argument_done: bool,
     function_arguments: Option<String>,
+    blanks: blanks::BlankRun,
     content_added: BTreeSet<u64>,
     content_done: BTreeSet<u64>,
     summary_added: BTreeSet<u64>,
@@ -5068,6 +5077,7 @@ impl OutputItemState {
             done: false,
             argument_done: false,
             function_arguments: None,
+            blanks: blanks::BlankRun::default(),
             content_added: BTreeSet::new(),
             content_done: BTreeSet::new(),
             summary_added: BTreeSet::new(),
@@ -5090,6 +5100,8 @@ struct ResponsesState {
     created: bool,
     /// The provider ended this response, whether or not its output is valid.
     completed: bool,
+    /// A tool call stopped making sense and was cut off. Only a new sample can help.
+    runaway: bool,
     terminal: bool,
     response_id: Option<String>,
     response_model: Option<String>,
@@ -5127,6 +5139,7 @@ impl ResponsesState {
             sequence: None,
             created: false,
             completed: false,
+            runaway: false,
             terminal: false,
             response_id: None,
             response_model: None,
@@ -5258,6 +5271,15 @@ impl ResponsesState {
             ));
         }
         entry.push_str(delta);
+        if item.blanks.is_runaway(delta) {
+            self.runaway = true;
+            return Err(AttemptFailure {
+                error: Box::new(local_error(ProviderFailureReason::ResponseFailed)),
+                retryable: true,
+                local: false,
+                headers: None,
+            });
+        }
         Ok(())
     }
 

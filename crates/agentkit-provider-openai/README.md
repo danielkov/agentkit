@@ -175,6 +175,10 @@ a retry, so a failure that would not be retried ends the turn. The loser's bytes
 count towards the aggregate wire bound. Both copies may count against usage limits, but
 only the winner's usage is reported.
 
+Models occasionally close a tool call's JSON string too early and then stream blanks
+without end. The adapter cuts such a response off after 4,096 blanks between JSON tokens,
+or 64 KiB within a valid string, and samples it again at most five times per turn.
+
 After an HTTP terminal event, the adapter validates trailing frames and waits for
 EOF for at most 30 seconds, subject to any shorter configured deadlines. Comments
 cannot extend this drain. If the drain times out after a completed response, the
