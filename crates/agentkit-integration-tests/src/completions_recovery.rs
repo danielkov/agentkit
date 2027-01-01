@@ -6,9 +6,7 @@ use agentkit_core::{FinishReason, Item, ItemKind, Part, ToolOutput};
 use agentkit_http::{
     Bytes, HeaderMap, Http, HttpClient, HttpError, HttpRequest, HttpResponse, StatusCode,
 };
-use agentkit_loop::{
-    Agent, InferenceRecoveryPolicy, LoopError, LoopInterrupt, LoopStep, SessionConfig, TurnRequest,
-};
+use agentkit_loop::{Agent, LoopError, LoopInterrupt, LoopStep, SessionConfig, TurnRequest};
 use agentkit_tools_core::ToolRegistry;
 use async_trait::async_trait;
 use futures_util::stream;
@@ -70,7 +68,9 @@ impl HttpClient for PostToolEof {
             }
             // Clean EOF without a finish reason or [DONE].
             2 => event(json!({"content": "partial"}), None),
-            3 => {
+            3 => "data: {broken\n\n".into(),
+            4 => String::new(),
+            5 => {
                 event(json!({"content": "done"}), None)
                     + &event(json!({}), Some("stop"))
                     + "data: [DONE]\n\n"
@@ -78,7 +78,11 @@ impl HttpClient for PostToolEof {
             _ => panic!("unexpected extra request"),
         };
         Ok(HttpResponse::new(
-            StatusCode::OK,
+            if requests.len() == 4 {
+                StatusCode::BAD_GATEWAY
+            } else {
+                StatusCode::OK
+            },
             HeaderMap::new(),
             request.url,
             Box::pin(stream::iter([Ok(Bytes::from(body))])),
@@ -96,11 +100,14 @@ async fn loop_retries_post_tool_eof_with_exact_committed_history() {
             turns: turns.clone(),
         },
         Http::from_arc(transport.clone()),
-    );
+    )
+    .with_resilience(agentkit_http::ResilienceConfig {
+        max_backoff: Duration::ZERO,
+        ..Default::default()
+    });
     let tool = StaticTool::new("increment", "Increment counter", ToolOutput::text("1"));
     let agent = Agent::builder()
         .model(model)
-        .inference_recovery(InferenceRecoveryPolicy::unbounded())
         .add_tool_source(ToolRegistry::new().with(tool.clone()))
         .build()
         .unwrap();
@@ -127,12 +134,12 @@ async fn loop_retries_post_tool_eof_with_exact_committed_history() {
     assert_eq!(tool.invocations()[0].call_id.as_str(), "committed");
 
     let turns = turns.lock().unwrap();
-    assert_eq!(turns.len(), 3);
+    // Replay the encoded input. No second projection or tool execution.
+    assert_eq!(turns.len(), 2);
     assert_eq!(turns[1].transcript, committed);
-    assert_eq!(turns[1], turns[2]);
     let requests = transport.0.lock().unwrap();
-    assert_eq!(requests.len(), 3);
-    assert_eq!(requests[1], requests[2]);
+    assert_eq!(requests.len(), 5);
+    assert!(requests[2..].iter().all(|next| next == &requests[1]));
     let messages = requests[1]["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 3);
     assert_eq!(messages[1]["tool_calls"][0]["id"], "committed");

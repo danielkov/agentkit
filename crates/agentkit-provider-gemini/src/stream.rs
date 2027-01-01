@@ -603,6 +603,7 @@ impl EventTranslator {
 
     /// Finalizes the stream at EOF once a terminal signal (`finishReason` or
     /// `promptFeedback.blockReason`) has been observed.
+    #[cfg(test)]
     pub(crate) fn finalize(&mut self) -> Vec<ModelTurnEvent> {
         let mut events = VecDeque::new();
         self.finalize_into(&mut events);

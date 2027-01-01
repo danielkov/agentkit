@@ -22,7 +22,7 @@ mod error;
 mod media;
 mod request;
 mod response;
-mod retry;
+
 mod sse;
 mod stream;
 
@@ -30,7 +30,7 @@ mod stream;
 mod resilience_tests;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -38,8 +38,7 @@ use agentkit_core::{MetadataMap, TurnCancellation, Usage};
 use agentkit_http::{
     Authentication, AuthenticationAttempt, BodyStream, Bytes, Http, HttpError, HttpRejection,
     HttpRequestBuilder, HttpResponse, LogicalDeadline, ResilienceConfig, RetryCause, StatusCode,
-    StreamIdleTimer, TruncatedStreamDetector, is_retryable_body_read, is_retryable_status,
-    run_bounded, sleep as resilience_sleep,
+    StreamIdleTimer, TruncatedStreamDetector, retry_hint, run_bounded,
 };
 use agentkit_loop::{
     LoopError, ModelAdapter, ModelSession, ModelTurn, ModelTurnEvent, PromptCacheBreakpoint,
@@ -51,8 +50,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use crate::error::CompletionsError;
-use crate::retry::RetryTracker;
 use crate::stream::{EventTranslator, PostprocessResponse, SseDecoder};
+use agentkit_loop::inference::{Action, Fault, Recovery, StopReason};
 
 /// Typed `stream_options` object for streaming chat completions requests.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,8 +195,7 @@ pub trait CompletionsProvider: Send + Sync + Clone {
         None
     }
 
-    /// Optional retry and timeout policy. `None` preserves the original single-
-    /// attempt, no-timeout behavior.
+    /// Retry and timeout overrides. `None` uses `ResilienceConfig::default()`.
     fn resilience_config(&self) -> Option<ResilienceConfig> {
         None
     }
@@ -284,7 +282,7 @@ pub struct CompletionsAdapter<P: CompletionsProvider> {
     /// conventions.
     provider_label: String,
     authentication: Option<Authentication>,
-    resilience: Option<ResilienceConfig>,
+    resilience: ResilienceConfig,
 }
 
 impl<P: CompletionsProvider> CompletionsAdapter<P> {
@@ -298,7 +296,7 @@ impl<P: CompletionsProvider> CompletionsAdapter<P> {
             .map_err(|error| CompletionsError::HttpClient(HttpError::request(error)))?;
 
         let authentication = provider.authentication();
-        let resilience = provider.resilience_config();
+        let resilience = provider.resilience_config().unwrap_or_default();
         Ok(Self {
             client,
             provider_label: provider.provider_name().to_lowercase(),
@@ -313,7 +311,7 @@ impl<P: CompletionsProvider> CompletionsAdapter<P> {
     /// or plug in a non-reqwest backend.
     pub fn with_client(provider: P, client: Http) -> Self {
         let authentication = provider.authentication();
-        let resilience = provider.resilience_config();
+        let resilience = provider.resilience_config().unwrap_or_default();
         Self {
             client,
             provider_label: provider.provider_name().to_lowercase(),
@@ -329,10 +327,10 @@ impl<P: CompletionsProvider> CompletionsAdapter<P> {
         self
     }
 
-    /// Enables request and stream retries and timeouts. Replaying visible output
+    /// Overrides request and stream retries and timeouts. Replaying visible output
     /// requires a session consumer that supports response attempt supersession.
     pub fn with_resilience(mut self, resilience: ResilienceConfig) -> Self {
-        self.resilience = Some(resilience);
+        self.resilience = resilience;
         self
     }
 }
@@ -346,7 +344,7 @@ pub struct CompletionsSession<P: CompletionsProvider> {
     model: Option<String>,
     provider_label: String,
     authentication: Option<Authentication>,
-    resilience: Option<ResilienceConfig>,
+    resilience: ResilienceConfig,
     recovery: StreamRecovery,
     wire_cache: request::WireFragmentCache,
     retry_observer: Option<Arc<dyn RetryObserver>>,
@@ -355,7 +353,7 @@ pub struct CompletionsSession<P: CompletionsProvider> {
 /// A turn from a chat completion response.
 pub struct CompletionsTurn {
     inner: TurnInner,
-    tracker: Option<Arc<RetryTracker>>,
+    tracker: Option<Arc<Recovery>>,
 }
 
 enum TurnInner {
@@ -365,13 +363,11 @@ enum TurnInner {
 
 type Replacement = BoxFuture<'static, Result<(BodyStream, TruncatedStreamDetector), LoopError>>;
 /// Returns the typed error when an error frame reports a context overflow.
-type ContextOverflow = Arc<dyn Fn(&sse::SseEvent) -> Option<LoopError> + Send + Sync>;
-type StreamReplay =
-    Box<dyn FnMut(RetryCause, Option<ProviderClassification>) -> Replacement + Send>;
+type ResponseHook = Arc<dyn Fn(&sse::SseEvent) -> Option<LoopError> + Send + Sync>;
+type StreamReplay = Box<dyn FnMut(RetryCause, Fault) -> Replacement + Send>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StreamRecovery {
-    Legacy,
     BeforeOutput,
     Supersede,
 }
@@ -384,9 +380,7 @@ struct StreamingState {
     eof: bool,
     visible_output: bool,
     recovery: StreamRecovery,
-    /// Set to retry any upstream failure in the stream, whatever its
-    /// classification, except the context overflows it identifies.
-    retry_all: Option<ContextOverflow>,
+    response_hook: Option<ResponseHook>,
     idle_timeout: Option<Duration>,
     idle_timer: StreamIdleTimer,
     deadline: Option<LogicalDeadline>,
@@ -422,7 +416,7 @@ impl CompletionsTurn {
                 eof: false,
                 visible_output: false,
                 recovery,
-                retry_all: None,
+                response_hook: None,
                 idle_timeout,
                 idle_timer: StreamIdleTimer::new(),
                 deadline,
@@ -435,14 +429,14 @@ impl CompletionsTurn {
         }
     }
 
-    fn tracked(mut self, tracker: Arc<RetryTracker>) -> Self {
+    fn tracked(mut self, tracker: Arc<Recovery>) -> Self {
         self.tracker = Some(tracker);
         self
     }
 
-    fn retrying_all(mut self, context_overflow: Option<ContextOverflow>) -> Self {
+    fn with_response_hook(mut self, response_hook: Option<ResponseHook>) -> Self {
         if let TurnInner::Streaming(state) = &mut self.inner {
-            state.retry_all = context_overflow;
+            state.response_hook = response_hook;
         }
         self
     }
@@ -456,18 +450,16 @@ struct ReplayRequest<P: CompletionsProvider> {
     authentication: Option<Authentication>,
     authentication_attempt: Arc<std::sync::Mutex<Option<AuthenticationAttempt>>>,
     initial_binding: Arc<OnceLock<Option<String>>>,
-    reauthenticated: Arc<AtomicBool>,
-    resilience: Option<ResilienceConfig>,
+    resilience: ResilienceConfig,
     deadline: Option<LogicalDeadline>,
     started: Instant,
-    retries_used: Arc<AtomicUsize>,
-    tracker: Arc<RetryTracker>,
-    unknown_throttles: Arc<AtomicUsize>,
+    tracker: Arc<Recovery>,
 }
 
 fn provider_failure(reason: ProviderFailureReason, upstream: ProviderClassification) -> LoopError {
     LoopError::ProviderFailure(Box::new(ProviderFailure {
-        route: ProviderRoute::Unknown,
+        recovery_complete: false,
+        route: ProviderRoute::Completions,
         reason,
         last_attempt_reason: Some(reason),
         upstream,
@@ -488,30 +480,68 @@ fn classify_error_frame(sse: &sse::SseEvent) -> Option<ProviderClassification> {
     if sse.name.as_deref() != Some("error") && value.get("error").is_none() {
         return None;
     }
-    let mut upstream = classify_rejection(&value, StatusCode::OK);
+    let mut upstream = rejection_source(&value, StatusCode::OK);
     upstream.http_status = value
         .get("status_code")
         .and_then(Value::as_u64)
         .and_then(|status| u16::try_from(status).ok());
-    // Only the provider hook may report a context overflow.
-    for kind in [&mut upstream.code, &mut upstream.error_type] {
-        if *kind == UpstreamErrorKind::ContextLengthExceeded {
-            *kind = UpstreamErrorKind::Unknown;
-        }
-    }
     Some(upstream)
+}
+
+fn denial(kind: UpstreamErrorKind) -> bool {
+    use UpstreamErrorKind::*;
+    matches!(kind, PermissionDenied | ContentPolicyViolation)
+}
+
+fn refusal(kind: UpstreamErrorKind) -> bool {
+    denial(kind) || kind == UpstreamErrorKind::InsufficientQuota
+}
+
+// Provider strings are diagnostic only; preserve explicit decisions from hooks.
+fn hook_stop(error: &LoopError, source: Option<ProviderClassification>) -> bool {
+    if error.is_context_length_exceeded()
+        && source.is_some_and(|s| refusal(s.code) || refusal(s.error_type))
+    {
+        return false;
+    }
+    match error {
+        LoopError::Provider(_) => false,
+        LoopError::ProviderFailure(f) => {
+            Fault::from_error(error).stop_reason().is_some()
+                || f.reason == ProviderFailureReason::Authentication
+                || f.recovery_complete
+                || [f.upstream.code, f.upstream.error_type]
+                    .iter()
+                    .any(|&k| refusal(k) || k == UpstreamErrorKind::InvalidRequestError)
+                || error.is_context_length_exceeded()
+        }
+        _ => true,
+    }
 }
 
 fn classify_rejection(value: &Value, status: StatusCode) -> ProviderClassification {
     let error = value.get("error").unwrap_or(value);
-    let kind = |field: &str| match error.get(field) {
+    let kind = |field: &str| match error.pointer(field) {
+        Some(value) if value == "model_not_found" || value == 404 => {
+            UpstreamErrorKind::InvalidRequestError
+        }
+        Some(value) if value == "content_filter" => UpstreamErrorKind::ContentPolicyViolation,
         Some(value) if value == "invalid_key" => UpstreamErrorKind::InvalidApiKey,
         Some(value @ Value::String(_)) => serde_json::from_value(value.clone()).unwrap_or_default(),
         _ => UpstreamErrorKind::Unknown,
     };
+    let canonical = kind("/metadata/error_type");
+    let native = kind("/type");
     ProviderClassification {
-        code: kind("code"),
-        error_type: kind("type"),
+        code: kind("/code"),
+        error_type: if canonical == UpstreamErrorKind::Unknown
+            || denial(native)
+            || (refusal(native) && !denial(canonical))
+        {
+            native
+        } else {
+            canonical
+        },
         http_status: Some(status.as_u16()),
     }
 }
@@ -519,17 +549,14 @@ fn classify_rejection(value: &Value, status: StatusCode) -> ProviderClassificati
 // Bound both the time and memory spent inspecting a rejected request.
 async fn rejection_body(
     response: HttpResponse,
-    config: &ResilienceConfig,
+    attempt_timeout: Option<Duration>,
     deadline: Option<&LogicalDeadline>,
 ) -> Option<String> {
     let read = async move {
         let mut body = response.bytes_stream();
         let mut idle_timer = StreamIdleTimer::new();
         let mut bytes = Vec::new();
-        while let Some(chunk) = idle_timer
-            .next_chunk(&mut body, config.stream_idle_timeout, deadline)
-            .await?
-        {
+        while let Some(chunk) = idle_timer.next_chunk(&mut body, None, deadline).await? {
             if bytes.len().saturating_add(chunk.len()) > 64 * 1024 {
                 return Ok(None);
             }
@@ -537,11 +564,33 @@ async fn rejection_body(
         }
         Ok(String::from_utf8(bytes).ok())
     };
-    let limit = Duration::from_secs(2);
-    let timeout = config.attempt_timeout.unwrap_or(limit).min(limit);
-    run_bounded(read, Some(timeout), deadline, "rejection body")
+    // A rejection is not a live stream. Bound classification by its own
+    // two-second cap and the operation deadline, not the generation idle gap.
+    let cap = Duration::from_secs(2);
+    let limit = attempt_timeout.unwrap_or(cap).min(cap);
+    run_bounded(read, Some(limit), deadline, "rejection body")
         .await
         .ok()?
+}
+
+fn router_hints(headers: &agentkit_http::HeaderMap) -> (Option<Duration>, Option<Duration>) {
+    let reset = router_reset(headers);
+    let delay = agentkit_http::retry_after(headers)
+        .or(reset)
+        .or_else(|| retry_hint(headers));
+    (delay, reset)
+}
+
+// OpenRouter's reset timestamp is epoch milliseconds, not epoch seconds.
+fn router_reset(headers: &agentkit_http::HeaderMap) -> Option<Duration> {
+    let timestamp = headers
+        .get("x-ratelimit-reset")?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(Duration::from_millis(timestamp).saturating_sub(std::time::UNIX_EPOCH.elapsed().ok()?))
 }
 
 // OpenRouter wraps the provider error in metadata.raw, often as encoded JSON.
@@ -562,67 +611,84 @@ fn rejection_kinds(
     (outer, inner)
 }
 
-// In the default policy, retry only explicitly transient rejections indefinitely.
-async fn check_rate_limit(
-    response: HttpResponse,
-    config: &ResilienceConfig,
-    unknown_throttles: &AtomicUsize,
-    rejection: &mut HttpRejection,
-) -> Result<(), LoopError> {
-    use UpstreamErrorKind as Kind;
-    // Plain-text and empty 429s are common at gateways. Give them a few
-    // retries without assuming an unknown billing refusal will ever clear.
-    let unknown = || {
-        if unknown_throttles.fetch_add(1, Ordering::Relaxed) < 3 {
-            Ok(())
-        } else {
-            Err(LoopError::Provider(
-                "unclassified completions rate limit (429)".into(),
-            ))
-        }
-    };
-    let Some(value) = rejection_body(response, config, None)
-        .await
-        .and_then(|body| serde_json::from_str(&body).ok())
-    else {
-        return unknown();
-    };
-    let (outer, inner) = rejection_kinds(&value, StatusCode::TOO_MANY_REQUESTS);
-    for upstream in [Some(outer), inner].into_iter().flatten() {
-        for kind in [upstream.code, upstream.error_type] {
-            match kind {
-                Kind::Unknown
-                | Kind::RateLimitExceeded
-                | Kind::RateLimitError
-                | Kind::TemporarilyUnavailable
-                | Kind::ServerIsOverloaded
-                | Kind::ServiceUnavailableError
-                | Kind::ServerError => {}
-                _ => {
-                    rejection.error_type = upstream.error_type.diagnostic_label();
-                    rejection.classification = kind.diagnostic_label();
-                    return Err(provider_failure(
-                        ProviderFailureReason::HttpStatus,
-                        upstream,
-                    ));
-                }
-            }
-        }
+fn recovery(config: &ResilienceConfig, observer: Option<Arc<dyn RetryObserver>>) -> Arc<Recovery> {
+    Arc::new(Recovery::new(
+        ProviderRoute::Completions,
+        observer,
+        config.max_retries,
+        config.retry_budget,
+        config.initial_backoff,
+        config.max_backoff,
+    ))
+}
+
+fn upstream_fault(reason: ProviderFailureReason, source: ProviderClassification) -> Fault {
+    use agentkit_loop::UpstreamErrorKind as Kind;
+    let fault = Fault::new(reason).upstream(source);
+    // Unknown gateway errors (including 400 and 403) may be transient.
+    if matches!(
+        source.http_status,
+        Some(404 | 405 | 410 | 413 | 414 | 415 | 422)
+    ) && source.code == Kind::Unknown
+        && source.error_type == Kind::Unknown
+    {
+        return fault.stop(StopReason::InvalidInput);
     }
-    let source = inner.unwrap_or(outer);
-    rejection.error_type = source.error_type.diagnostic_label();
-    rejection.classification = source.code.diagnostic_label();
-    if source.code == Kind::Unknown && source.error_type == Kind::Unknown {
-        return unknown();
+    if source.http_status == Some(401)
+        || [source.code, source.error_type].iter().any(|kind| {
+            matches!(
+                kind,
+                Kind::InvalidApiKey
+                    | Kind::InvalidAuthentication
+                    | Kind::AuthenticationError
+                    | Kind::Unauthorized
+            )
+        })
+    {
+        fault.credentials()
+    } else {
+        fault
     }
-    Ok(())
+}
+
+fn http_fault(error: &HttpError) -> Fault {
+    if let HttpError::Request(source) = error
+        && let Some(status) = source
+            .downcast_ref::<reqwest::Error>()
+            .and_then(reqwest::Error::status)
+    {
+        return upstream_fault(
+            ProviderFailureReason::HttpStatus,
+            ProviderClassification {
+                http_status: Some(status.as_u16()),
+                ..Default::default()
+            },
+        );
+    }
+    match error {
+        HttpError::Timeout {
+            operation: "logical request retry budget",
+            ..
+        } => Fault::new(ProviderFailureReason::RetryBudget).stop(StopReason::DeadlineReached),
+        HttpError::Timeout {
+            operation: "response stream idle",
+            ..
+        } => Fault::new(ProviderFailureReason::IdleTimeout),
+        HttpError::Timeout { .. } => Fault::new(ProviderFailureReason::AttemptTimeout),
+        HttpError::InvalidUrl(_) | HttpError::InvalidHeader(_) | HttpError::Serialize(_) => {
+            Fault::new(ProviderFailureReason::InvalidRequest)
+        }
+        HttpError::Other(_) | HttpError::Deserialize(_) => {
+            Fault::new(ProviderFailureReason::Protocol)
+        }
+        _ if error.is_retryable_transport() => Fault::new(ProviderFailureReason::Transport),
+        _ => Fault::new(ProviderFailureReason::InvalidRequest),
+    }
 }
 
 impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
     fn attempt_timeout(&self) -> Option<Duration> {
-        self.resilience
-            .as_ref()
-            .and_then(|config| config.attempt_timeout)
+        self.resilience.attempt_timeout
     }
 
     async fn authentication_attempt(&self) -> Result<Option<AuthenticationAttempt>, LoopError> {
@@ -631,7 +697,13 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
             .lock()
             .map_err(|_| LoopError::Provider("authentication state lock poisoned".into()))?
             .clone();
-        if existing.is_some() || self.authentication.is_none() {
+        if self.authentication.is_none()
+            || (existing.is_some()
+                && !self
+                    .authentication
+                    .as_ref()
+                    .is_some_and(Authentication::refresh_before_retry))
+        {
             return Ok(existing);
         }
         self.acquire_credentials(None).await.map(Some)
@@ -660,17 +732,19 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
         loop {
             match run_bounded(
                 authentication.authenticate(previous),
-                self.resilience
-                    .as_ref()
-                    .map(|config| config.attempt_timeout.unwrap_or(Duration::from_secs(30))),
+                Some(
+                    self.resilience
+                        .attempt_timeout
+                        .unwrap_or(Duration::from_secs(30)),
+                ),
                 self.deadline.as_ref(),
                 operation,
             )
             .await
             {
                 Ok(attempt) => {
-                    // A proactive provider supplies a fresh attempt on every send.
-                    if !authentication.refresh_before_retry() {
+                    // Keep the exact rejected grant for a possible reactive refresh.
+                    {
                         let prior = self
                             .authentication_attempt
                             .lock()
@@ -682,98 +756,47 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
                     }
                     return Ok(attempt);
                 }
-                Err(error) => {
-                    if matches!(error, HttpError::Timeout { operation: timed_out, .. } if timed_out == operation)
-                        && let Some(retry) = self.reserve_retry()
-                    {
-                        let delay = self.retry_delay(retry, None);
-                        self.tracker.publish(
-                            ProviderFailureReason::AttemptTimeout,
-                            ProviderClassification::default(),
-                            delay,
-                        );
-                        self.wait_for_retry_delay(delay).await?;
-                        continue;
-                    }
-                    self.tracker.stop(match error {
-                        HttpError::Timeout {
-                            operation: "logical request retry budget",
-                            ..
-                        } => ProviderFailureReason::RetryBudget,
-                        _ => ProviderFailureReason::Authentication,
-                    });
-                    return Err(LoopError::Provider(format!("{operation} failed: {error}")));
+
+                Err(error @ HttpError::Timeout { .. }) => {
+                    self.recover(http_fault(&error), None).await?;
                 }
+                Err(_) => return Err(StopReason::CredentialsRequired.error()),
             }
         }
     }
 
-    fn reserve_retry(&self) -> Option<usize> {
-        let maximum = self.resilience.as_ref()?.max_retries;
-        let reserved = self
-            .retries_used
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
-                (used < maximum).then(|| used + 1)
-            })
-            .ok();
-        if reserved.is_none() {
-            self.tracker.stop(ProviderFailureReason::RetryExhausted);
+    async fn recover(&self, fault: Fault, cause: Option<RetryCause>) -> Result<bool, LoopError> {
+        let number = self.tracker.retries();
+        let action = self.tracker.decide(fault);
+        let delay = match action {
+            Action::Refresh if self.authentication.is_none() => {
+                return Err(StopReason::CredentialsRequired.error());
+            }
+            Action::Refresh => Duration::ZERO,
+            Action::Retry(delay) => delay,
+            Action::Stop(stop) => return Err(stop.error()),
+            Action::RepairContext => return Err(StopReason::ContextUnrepairable.error()),
+        };
+        if let Some(cause) = cause {
+            self.client
+                .observe_retry(self.started, number, delay, cause);
         }
-        reserved
+        if matches!(action, Action::Refresh) {
+            return Ok(true);
+        }
+        self.tracker.wait(delay).await?;
+        Ok(false)
     }
-
-    fn retry_delay(
-        &self,
-        retry_number: usize,
-        headers: Option<&agentkit_http::HeaderMap>,
-    ) -> Duration {
-        self.resilience
-            .as_ref()
-            .expect("a reserved retry has resilience")
-            .retry_delay(retry_number, headers)
-    }
-
-    async fn wait_before_retry(
-        &self,
-        retry_number: usize,
-        headers: Option<&agentkit_http::HeaderMap>,
-        cause: RetryCause,
-    ) -> Result<(), LoopError> {
-        let delay = self.retry_delay(retry_number, headers);
-        self.tracker.scheduled(delay);
-        self.client
-            .observe_retry(self.started, retry_number, delay, cause);
-        self.wait_for_retry_delay(delay).await
-    }
-
-    async fn wait_for_retry_delay(&self, delay: Duration) -> Result<(), LoopError> {
-        run_bounded(
-            async {
-                resilience_sleep(delay).await;
-                Ok(())
-            },
-            None,
-            self.deadline.as_ref(),
-            "retry backoff",
-        )
-        .await
-        .map_err(|error| {
-            self.tracker.failed_http(&error);
-            LoopError::Provider(format!("retry backoff failed: {error}"))
-        })?;
-        self.tracker.completed_wait(delay);
-        Ok(())
-    }
-
     async fn execute_attempt(
         &self,
         request: agentkit_http::HttpRequest,
     ) -> Result<HttpResponse, HttpError> {
         // Header setup is independent of the idle window between SSE chunks.
-        let setup = self
-            .resilience
-            .as_ref()
-            .map(|config| config.attempt_timeout.unwrap_or(Duration::from_secs(300)));
+        let setup = Some(
+            self.resilience
+                .attempt_timeout
+                .unwrap_or(Duration::from_secs(300)),
+        );
         let started = Instant::now();
         let response = run_bounded(
             async {
@@ -797,10 +820,7 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
     async fn read_response_text(&self, response: HttpResponse) -> Result<String, HttpError> {
         const MAX_PREALLOC: usize = 16 * 1024 * 1024;
         let timeout = self.attempt_timeout();
-        let idle = self
-            .resilience
-            .as_ref()
-            .and_then(|config| config.stream_idle_timeout);
+        let idle = self.resilience.stream_idle_timeout;
         let hint = response
             .headers()
             .get("content-length")
@@ -847,116 +867,41 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
         status: StatusCode,
         body: &str,
     ) -> Result<ProviderClassification, LoopError> {
-        use UpstreamErrorKind::{ContextLengthExceeded, Unknown};
+        let value = serde_json::from_str::<Value>(body).unwrap_or_default();
+        let source = rejection_source(&value, status);
         if let Err(error) = self.provider.preprocess_response(status, body)
-            && error.is_context_length_exceeded()
+            && hook_stop(&error, Some(source))
         {
             return Err(error);
         }
-
-        let value = serde_json::from_str::<Value>(body).unwrap_or_default();
-        let (outer, inner) = rejection_kinds(&value, status);
-        // An unrecognized envelope must not trigger compaction via the
-        // retained code on an exhausted request either.
-        let mut upstream = inner
-            .filter(|v| v.code != Unknown || v.error_type != Unknown)
-            .unwrap_or(outer);
-        if upstream.code == ContextLengthExceeded {
-            upstream.code = Unknown;
-        }
-        if upstream.error_type == ContextLengthExceeded {
-            upstream.error_type = Unknown;
-        }
-        Ok(upstream)
+        Ok(source)
     }
 
-    async fn retry_rejection(
-        &self,
-        response: HttpResponse,
-        config: &ResilienceConfig,
-    ) -> Result<HttpRejection, LoopError> {
-        let status = response.status();
-        let mut rejection = HttpRejection::from_response(&response);
-        let headers = response.headers().clone();
-        let upstream = match rejection_body(response, config, self.deadline.as_ref()).await {
-            Some(body) => self.classify_status(status, &body).inspect_err(|_| {
-                rejection.classification = Some("context_length_exceeded");
-                self.client
-                    .observe_rejection(self.started, rejection.clone());
-            })?,
-            None => ProviderClassification {
-                http_status: Some(status.as_u16()),
-                ..Default::default()
-            },
+    async fn open_response(&self, refresh: bool) -> Result<HttpResponse, LoopError> {
+        let mut refreshed = if refresh {
+            let attempt = self
+                .authentication_attempt
+                .lock()
+                .map_err(|_| StopReason::InvariantBroken.error())?
+                .clone()
+                .ok_or_else(|| StopReason::CredentialsRequired.error())?;
+            Some(self.reauthenticate(attempt).await?)
+        } else {
+            None
         };
-        self.tracker
-            .failed(ProviderFailureReason::HttpStatus, upstream);
-        rejection.error_type = upstream.error_type.diagnostic_label();
-        rejection.classification = upstream.code.diagnostic_label();
-        let Some(retry) = self.reserve_retry() else {
-            self.client.observe_rejection(self.started, rejection);
-            return Err(LoopError::ProviderFailure(Box::new(ProviderFailure {
-                route: ProviderRoute::Unknown,
-                reason: ProviderFailureReason::RetryExhausted,
-                last_attempt_reason: Some(ProviderFailureReason::HttpStatus),
-                upstream,
-                accounting: self.tracker.accounting(),
-            })));
-        };
-        self.wait_before_retry(
-            retry,
-            Some(&headers),
-            RetryCause::HttpRejection(rejection.clone()),
-        )
-        .await?;
-        Ok(rejection)
-    }
-
-    async fn open_response(&self) -> Result<HttpResponse, LoopError> {
-        let provider_name = self.provider.provider_name().to_owned();
-        let proactive = self
-            .authentication
-            .as_ref()
-            .is_some_and(Authentication::refresh_before_retry);
-        let all_rejections = self
-            .resilience
-            .as_ref()
-            .filter(|_| self.client.retries_upstream_failures());
-        let mut refreshed = None;
         loop {
-            let (authentication, refresh_rejection) = match refreshed.take() {
-                Some((attempt, rejection)) => (Some(attempt), Some(rejection)),
-                None => (self.authentication_attempt().await?, None),
+            let authentication = match refreshed.take() {
+                Some(attempt) => Some(attempt),
+                None => self.authentication_attempt().await?,
             };
-            // Preserve the original identity across retries and stream reopens.
-            // None is also a binding: it cannot silently become a named account.
-            if (proactive || all_rejections.is_some())
-                && let Some(attempt) = &authentication
-            {
+            // None is also a binding; retries cannot silently switch accounts.
+            if let Some(attempt) = &authentication {
                 let binding = self
                     .initial_binding
                     .get_or_init(|| attempt.binding().map(str::to_owned));
                 if binding.as_deref() != attempt.binding() {
-                    if let Some(rejection) = refresh_rejection {
-                        self.client.observe_rejection(self.started, rejection);
-                    }
-                    return Err(provider_failure(
-                        ProviderFailureReason::Authentication,
-                        ProviderClassification::default(),
-                    ));
+                    return Err(StopReason::CredentialsRequired.error());
                 }
-            }
-            // A reactive refresh uses no backoff reservation. Report it only once
-            // the refreshed credentials have passed the identity check.
-            if all_rejections.is_none()
-                && let Some(rejection) = refresh_rejection
-            {
-                self.client.observe_retry(
-                    self.started,
-                    self.retries_used.load(Ordering::SeqCst),
-                    Duration::ZERO,
-                    RetryCause::HttpRejection(rejection),
-                );
             }
             let mut builder = self
                 .client
@@ -969,104 +914,73 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
             if let Some(authentication) = authentication.as_ref() {
                 builder = builder.headers(authentication.headers().clone());
             }
-            let request = builder.body(self.body.clone()).build().map_err(|error| {
-                LoopError::Provider(format!("{provider_name} request failed: {error}"))
-            })?;
-
-            match self.execute_attempt(request).await {
-                Ok(response) => {
-                    let status = response.status();
-                    if status.is_success() {
-                        return Ok(response);
-                    }
-                    let upstream = ProviderClassification {
-                        http_status: Some(status.as_u16()),
-                        ..Default::default()
-                    };
-                    self.tracker
-                        .failed(ProviderFailureReason::HttpStatus, upstream);
-                    let refresh = authentication.filter(|_| {
-                        status == StatusCode::UNAUTHORIZED
-                            && ((proactive && all_rejections.is_some())
-                                || !self.reauthenticated.swap(true, Ordering::SeqCst))
-                    });
-                    let rejection = if let Some(config) = all_rejections {
-                        self.retry_rejection(response, config).await?
-                    } else if refresh.is_some() {
-                        let rejection = HttpRejection::from_response(&response);
-                        drop(response);
-                        self.tracker.publish(
-                            ProviderFailureReason::Authentication,
-                            upstream,
-                            Duration::ZERO,
-                        );
-                        rejection
-                    } else if is_retryable_status(response.status())
-                        && let Some(retry_number) = self.reserve_retry()
-                    {
-                        let mut rejection = HttpRejection::from_response(&response);
-                        let delay = self.retry_delay(retry_number, Some(response.headers()));
-                        if response.status() == StatusCode::TOO_MANY_REQUESTS
-                            && let Some(config) =
-                                self.resilience.as_ref().filter(|c| c.is_unbounded())
-                        {
-                            if let Err(error) = check_rate_limit(
-                                response,
-                                config,
-                                &self.unknown_throttles,
-                                &mut rejection,
-                            )
-                            .await
-                            {
-                                self.client.observe_rejection(self.started, rejection);
-                                return Err(error);
-                            }
-                        } else {
-                            drop(response);
-                        }
-                        self.tracker.scheduled(delay);
-                        self.client.observe_retry(
-                            self.started,
-                            retry_number,
-                            delay,
-                            RetryCause::HttpRejection(rejection),
-                        );
-                        self.wait_for_retry_delay(delay).await?;
-                        continue;
-                    } else {
-                        // The caller may still classify this rejection from its body.
-                        return Ok(response);
-                    };
-                    if let Some(previous) = refresh {
-                        match self.reauthenticate(previous).await {
-                            Ok(attempt) => refreshed = Some((attempt, rejection)),
-                            Err(error) => {
-                                self.client.observe_rejection(self.started, rejection);
-                                return Err(error);
-                            }
-                        }
-                    }
-                }
-                Err(error) if error.is_retryable_transport() => {
-                    self.tracker.failed_http(&error);
-                    if let Some(retry_number) = self.reserve_retry() {
-                        self.wait_before_retry(retry_number, None, RetryCause::Transport)
-                            .await?;
-                        continue;
-                    }
-                    if self.resilience.is_none() {
-                        return Err(transport_failure());
-                    }
-                    return Err(LoopError::Provider(format!(
-                        "{provider_name} request failed: {error}"
-                    )));
-                }
+            let request = builder
+                .body(self.body.clone())
+                .build()
+                .map_err(|_| StopReason::InvalidInput.error())?;
+            let response = match self.execute_attempt(request).await {
+                Ok(response) if response.status().is_success() => return Ok(response),
+                Ok(response) => response,
                 Err(error) => {
-                    self.tracker.failed_http(&error);
-                    return Err(LoopError::Provider(format!(
-                        "{provider_name} request failed: {error}"
-                    )));
+                    self.recover(http_fault(&error), Some(RetryCause::Transport))
+                        .await?;
+                    continue;
                 }
+            };
+            let status = response.status();
+            self.tracker.received_status(status.as_u16());
+            let mut rejection = HttpRejection::from_response(&response);
+            let router = self
+                .provider
+                .provider_name()
+                .eq_ignore_ascii_case("OpenRouter");
+            let stop = router
+                && response
+                    .headers()
+                    .get("x-should-retry")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("false"));
+            let (hint, reset) = if router {
+                router_hints(response.headers())
+            } else {
+                (retry_hint(response.headers()), None)
+            };
+            let body = rejection_body(response, self.attempt_timeout(), self.deadline.as_ref())
+                .await
+                .unwrap_or_default();
+            let upstream = if stop {
+                rejection_source(&serde_json::from_str(&body).unwrap_or_default(), status)
+            } else {
+                self.classify_status(status, &body).inspect_err(|error| {
+                    if error.is_context_length_exceeded() {
+                        rejection.classification = Some("context_length_exceeded");
+                    }
+                    self.client
+                        .observe_rejection(self.started, rejection.clone());
+                })?
+            };
+            rejection.error_type = upstream.error_type.diagnostic_label();
+            rejection.classification = upstream.code.diagnostic_label();
+            let fault = upstream_fault(ProviderFailureReason::HttpStatus, upstream).hint(hint);
+            let fault = if stop {
+                fault.stop(StopReason::InvalidInput)
+            } else if let Some(delay) = reset {
+                fault.quota_reset(delay)
+            } else {
+                fault
+            };
+            let terminal = |_: &LoopError| {
+                self.client
+                    .observe_rejection(self.started, rejection.clone())
+            };
+            if self
+                .recover(fault, Some(RetryCause::HttpRejection(rejection.clone())))
+                .await
+                .inspect_err(terminal)?
+            {
+                let previous =
+                    authentication.ok_or_else(|| StopReason::CredentialsRequired.error())?;
+                refreshed = Some(self.reauthenticate(previous).await.inspect_err(terminal)?);
             }
         }
     }
@@ -1074,32 +988,44 @@ impl<P: CompletionsProvider + 'static> ReplayRequest<P> {
     async fn replay_stream(
         &self,
         cause: RetryCause,
-        upstream: Option<ProviderClassification>,
+        fault: Fault,
     ) -> Result<(BodyStream, TruncatedStreamDetector), LoopError> {
-        let retry_number = self.reserve_retry().ok_or_else(|| match upstream {
-            Some(upstream) => LoopError::ProviderFailure(Box::new(ProviderFailure {
-                route: ProviderRoute::Unknown,
-                reason: ProviderFailureReason::RetryExhausted,
-                last_attempt_reason: Some(ProviderFailureReason::ResponseFailed),
-                upstream,
-                accounting: self.tracker.accounting(),
-            })),
-            None => LoopError::Provider("completions stream retry budget is exhausted".into()),
-        })?;
-        self.wait_before_retry(retry_number, None, cause).await?;
-        let response = self.open_response().await?;
-        if !response.status().is_success() {
-            self.client
-                .observe_rejection(self.started, HttpRejection::from_response(&response));
-            return Err(LoopError::Provider(format!(
-                "{} stream replay failed with status {}",
-                self.provider.provider_name(),
-                response.status()
-            )));
-        }
+        let refresh = self.recover(fault, Some(cause)).await?;
+        let response = self.open_response(refresh).await?;
         let integrity = TruncatedStreamDetector::from_headers(response.headers());
         Ok((response.bytes_stream(), integrity))
     }
+}
+
+fn rejection_source(value: &Value, status: StatusCode) -> ProviderClassification {
+    use UpstreamErrorKind::{ContextLengthExceeded, Unknown};
+    let (outer, inner) = rejection_kinds(value, status);
+    // An explicit denial must win even when a quota reset permits another send.
+    let priority = |source: &ProviderClassification| {
+        let kinds = [source.code, source.error_type];
+        if kinds.into_iter().any(denial) {
+            4
+        } else if kinds.into_iter().any(refusal) {
+            3
+        } else if kinds.contains(&UpstreamErrorKind::InvalidRequestError) {
+            2
+        } else if kinds != [Unknown; 2] {
+            1
+        } else {
+            0
+        }
+    };
+    let mut upstream = inner
+        .filter(|v| priority(v) >= priority(&outer))
+        .unwrap_or(outer);
+    // Only the provider hook can authorize compaction for its own envelopes.
+    if upstream.code == ContextLengthExceeded {
+        upstream.code = Unknown;
+    }
+    if upstream.error_type == ContextLengthExceeded {
+        upstream.error_type = Unknown;
+    }
+    upstream
 }
 
 impl<P: CompletionsProvider + 'static> ModelAdapter for CompletionsAdapter<P> {
@@ -1124,9 +1050,7 @@ impl<P: CompletionsProvider + 'static> ModelAdapter for CompletionsAdapter<P> {
             provider_label: self.provider_label.clone(),
             authentication: self.authentication.clone(),
             resilience: self.resilience.clone(),
-            recovery: if self.resilience.is_none() {
-                StreamRecovery::Legacy
-            } else if config.consumer_capabilities.response_attempt_supersession {
+            recovery: if config.consumer_capabilities.response_attempt_supersession {
                 StreamRecovery::Supersede
             } else {
                 StreamRecovery::BeforeOutput
@@ -1155,12 +1079,8 @@ impl<P: CompletionsProvider + 'static> ModelSession for CompletionsSession<P> {
     ) -> Result<CompletionsTurn, LoopError> {
         let started = Instant::now();
         let provider = self.provider.clone();
-        let provider_name = provider.provider_name().to_owned();
-        let deadline = self
-            .resilience
-            .as_ref()
-            .and_then(ResilienceConfig::logical_deadline);
-        let tracker = Arc::new(RetryTracker::new(self.retry_observer.clone(), started));
+        let deadline = self.resilience.logical_deadline();
+        let tracker = recovery(&self.resilience, self.retry_observer.clone());
 
         let request_future = async {
             let body = request::build_request_bytes_cached(
@@ -1169,7 +1089,7 @@ impl<P: CompletionsProvider + 'static> ModelSession for CompletionsSession<P> {
                 &mut self.wire_cache,
             )
             .map(Bytes::from)
-            .map_err(|e| LoopError::Provider(e.to_string()))?;
+            .map_err(|_| StopReason::InvalidInput.error())?;
             let replay_request = ReplayRequest {
                 client: self.client.clone(),
                 provider: provider.clone(),
@@ -1177,19 +1097,19 @@ impl<P: CompletionsProvider + 'static> ModelSession for CompletionsSession<P> {
                 authentication: self.authentication.clone(),
                 authentication_attempt: Arc::new(std::sync::Mutex::new(None)),
                 initial_binding: Arc::default(),
-                reauthenticated: Arc::new(AtomicBool::new(false)),
                 resilience: self.resilience.clone(),
                 deadline: deadline.clone(),
                 started,
-                retries_used: Arc::new(AtomicUsize::new(0)),
                 tracker: tracker.clone(),
-                unknown_throttles: Arc::default(),
             };
 
+            let mut refresh = false;
             loop {
-                let response = replay_request.open_response().await?;
+                let response = replay_request
+                    .open_response(std::mem::take(&mut refresh))
+                    .await?;
                 let status = response.status();
-                if provider.streaming() && status.is_success() {
+                if provider.streaming() {
                     let provider_for_postprocess = provider.clone();
                     let postprocess: PostprocessResponse = Arc::new(move |usage, metadata, raw| {
                         provider_for_postprocess.postprocess_response(usage, metadata, raw);
@@ -1197,30 +1117,26 @@ impl<P: CompletionsProvider + 'static> ModelSession for CompletionsSession<P> {
                     let integrity = TruncatedStreamDetector::from_headers(response.headers());
                     let idle_timeout = self
                         .resilience
-                        .as_ref()
-                        .and_then(|config| config.stream_idle_timeout.or(config.attempt_timeout));
-                    let replay = self.resilience.as_ref().and_then(|config| {
-                        (config.max_retries > 0).then(|| {
+                        .stream_idle_timeout
+                        .or(self.resilience.attempt_timeout);
+                    let replay = Some({
+                        let replay_request = replay_request.clone();
+                        Box::new(move |cause, fault| {
                             let replay_request = replay_request.clone();
-                            Box::new(move |cause, upstream| {
-                                let replay_request = replay_request.clone();
-                                Box::pin(async move {
-                                    replay_request.replay_stream(cause, upstream).await
-                                }) as BoxFuture<'static, _>
-                            }) as StreamReplay
-                        })
+                            Box::pin(
+                                async move { replay_request.replay_stream(cause, fault).await },
+                            ) as BoxFuture<'static, _>
+                        }) as StreamReplay
                     });
-                    let retry_all = (self.resilience.is_some()
-                        && self.client.retries_upstream_failures())
-                    .then(|| {
+                    let response_hook = Some({
                         let provider = provider.clone();
                         Arc::new(move |sse: &sse::SseEvent| {
-                            // Provider hooks identify context overflows on 400s.
+                            // Provider hooks expect a rejection status for in-band errors.
                             let inspect = |body: &str| {
                                 provider
                                     .preprocess_response(StatusCode::BAD_REQUEST, body)
                                     .err()
-                                    .filter(LoopError::is_context_length_exceeded)
+                                    .filter(|error| hook_stop(error, None))
                             };
                             // They expect an envelope, which a named error frame may omit.
                             inspect(&sse.data).or_else(|| {
@@ -1228,7 +1144,7 @@ impl<P: CompletionsProvider + 'static> ModelSession for CompletionsSession<P> {
                                     .then(|| inspect(&format!(r#"{{"error":{}}}"#, sse.data)))
                                     .flatten()
                             })
-                        }) as ContextOverflow
+                        }) as ResponseHook
                     });
                     return Ok(CompletionsTurn::streaming(
                         response.bytes_stream(),
@@ -1239,87 +1155,56 @@ impl<P: CompletionsProvider + 'static> ModelSession for CompletionsSession<P> {
                         integrity,
                         replay,
                     )
-                    .retrying_all(retry_all));
+                    .with_response_hook(response_hook));
                 }
 
-                let rejection =
-                    (!status.is_success()).then(|| HttpRejection::from_response(&response));
-                let body_result = replay_request.read_response_text(response).await;
-                let body = match body_result {
+                let body = match replay_request.read_response_text(response).await {
                     Ok(body) => body,
-                    Err(error) if is_retryable_body_read(status, &error) => {
-                        tracker.failed_http(&error);
-                        if let Some(retry_number) = replay_request.reserve_retry() {
-                            replay_request
-                                .wait_before_retry(
-                                    retry_number,
-                                    None,
-                                    RetryCause::from_stream_error(&error),
-                                )
-                                .await?;
-                            continue;
-                        }
-                        if self.resilience.is_none() {
-                            return Err(transport_failure());
-                        }
-                        return Err(LoopError::Provider(format!(
-                            "failed to read {provider_name} response body: {error}"
-                        )));
-                    }
                     Err(error) => {
-                        tracker.failed_http(&error);
-                        if let Some(rejection) = rejection {
-                            self.client.observe_rejection(started, rejection);
-                        }
-                        return Err(LoopError::Provider(format!(
-                            "failed to read {provider_name} response body: {error}"
-                        )));
+                        replay_request
+                            .recover(
+                                http_fault(&error),
+                                Some(RetryCause::from_stream_error(&error)),
+                            )
+                            .await?;
+                        continue;
                     }
                 };
-
-                let inspected = provider.preprocess_response(status, &body);
-                if let Some(mut rejection) = rejection {
-                    if let Err(error) = &inspected {
-                        if let Some(failure) = error.provider_failure() {
-                            rejection.error_type = failure.upstream.error_type.diagnostic_label();
-                            rejection.classification = failure.upstream.code.diagnostic_label();
-                        }
-                        if error.is_context_length_exceeded() {
-                            rejection.classification = Some("context_length_exceeded");
-                        }
+                let error = match provider.preprocess_response(status, &body) {
+                    Err(error) => Some(error),
+                    Ok(()) => match response::build_turn_from_response(provider.as_ref(), &body) {
+                        Ok((events, _)) => return Ok(CompletionsTurn::buffered(events)),
+                        Err(_) => None,
+                    },
+                };
+                let upstream = serde_json::from_str::<Value>(&body)
+                    .ok()
+                    .filter(|v| v.get("error").is_some())
+                    .map(|v| rejection_source(&v, status));
+                let fault = match error {
+                    Some(error) if hook_stop(&error, upstream) => {
+                        return Err(error);
                     }
-                    self.client.observe_rejection(started, rejection);
-                }
-                if status.is_success() && inspected.is_err() {
-                    tracker.failed(
-                        ProviderFailureReason::ResponseFailed,
-                        ProviderClassification::default(),
-                    );
-                }
-                inspected?;
-                if !status.is_success() {
-                    return Err(LoopError::Provider(format!(
-                        "{provider_name} request failed with status {status}: {body}"
-                    )));
-                }
-                let (events, _raw) = response::build_turn_from_response(provider.as_ref(), &body)
-                    .map_err(|e| {
-                    tracker.failed(
-                        ProviderFailureReason::Protocol,
-                        ProviderClassification::default(),
-                    );
-                    LoopError::Provider(e.to_string())
-                })?;
-                return Ok(CompletionsTurn::buffered(events));
+                    Some(error) if error.provider_failure().is_some() && upstream.is_none() => {
+                        Fault::from_error(&error)
+                    }
+                    _ => match upstream {
+                        Some(source) => {
+                            upstream_fault(ProviderFailureReason::ResponseFailed, source)
+                        }
+                        None => Fault::new(ProviderFailureReason::Protocol),
+                    },
+                };
+                refresh = replay_request
+                    .recover(fault, Some(RetryCause::ProviderFailure))
+                    .await?;
             }
         };
-
         cancellable(request_future, cancellation)
             .await
             .map(|turn| turn.tracked(tracker.clone()))
-            .inspect_err(|error| tracker.stopped(error))
+            .map_err(|error| tracker.finish(error))
     }
-
     fn model_name(&self) -> Option<&str> {
         self.model.as_deref()
     }
@@ -1346,11 +1231,7 @@ impl CompletionsTurn {
                     state.visible_output = true;
                     return Ok(Some(event));
                 }
-                cancellable(
-                    next_streaming_event(state, self.tracker.as_deref(), cancellation),
-                    cancellation,
-                )
-                .await
+                cancellable(next_streaming_event(state, cancellation), cancellation).await
             }
         }
     }
@@ -1358,8 +1239,12 @@ impl CompletionsTurn {
 
 impl ModelTurn for CompletionsTurn {
     fn on_cancelled(&mut self) {
+        self.on_stopped(StopReason::Cancelled);
+    }
+
+    fn on_stopped(&mut self, reason: StopReason) {
         if let Some(tracker) = &self.tracker {
-            tracker.stopped(&LoopError::Cancelled);
+            let _ = tracker.finish(reason.error());
         }
     }
 
@@ -1369,17 +1254,13 @@ impl ModelTurn for CompletionsTurn {
     ) -> Result<Option<ModelTurnEvent>, LoopError> {
         let result = self.advance(cancellation).await;
         if let Some(tracker) = &self.tracker {
-            match &result {
-                Ok(Some(ModelTurnEvent::Finished(_))) => tracker.succeeded(),
-                // The caller treats a missing terminal event as a premature end.
-                Ok(None) => tracker.stopped(&transport_failure()),
-                Err(error) => tracker.stopped(error),
-                Ok(Some(_)) => {}
+            if matches!(result, Ok(Some(ModelTurnEvent::Finished(_)))) {
+                tracker.succeed();
             }
+            return result.map_err(|error| tracker.finish(error));
         }
         result
     }
-
     fn drain_ready(&mut self, out: &mut VecDeque<ModelTurnEvent>) {
         match &mut self.inner {
             TurnInner::Buffered { events } => {
@@ -1431,7 +1312,6 @@ async fn cancellable<T>(
 
 async fn next_streaming_event(
     state: &mut StreamingState,
-    tracker: Option<&RetryTracker>,
     cancellation: Option<&TurnCancellation>,
 ) -> Result<Option<ModelTurnEvent>, LoopError> {
     let StreamingState {
@@ -1442,7 +1322,7 @@ async fn next_streaming_event(
         eof,
         visible_output,
         recovery,
-        retry_all,
+        response_hook,
         idle_timeout,
         idle_timer,
         deadline,
@@ -1451,11 +1331,6 @@ async fn next_streaming_event(
         replacement,
         postprocess,
     } = state;
-    let failed = |reason, upstream: Option<ProviderClassification>| {
-        if let Some(tracker) = tracker {
-            tracker.failed(reason, upstream.unwrap_or_default());
-        }
-    };
     loop {
         if cancellation.is_some_and(TurnCancellation::is_cancelled) {
             return Err(LoopError::Cancelled);
@@ -1490,101 +1365,72 @@ async fn next_streaming_event(
                 let records = decoder.feed_bytes(&bytes).map_err(|e| {
                     LoopError::Provider(format!("invalid UTF-8 in completions stream: {e}"))
                 });
-                // The record limit is local; a resend cannot satisfy it.
-                decoder.check_pending_record()?;
+                decoder
+                    .check_pending_record()
+                    .map_err(|_| StopReason::BufferLimit.error())?;
                 let result = records.and_then(|records| {
                     records.iter().try_for_each(|sse| {
                         translator
                             .handle_into(sse, postprocess, pending)
                             .map(|_| ())
-                            .map_err(|e| {
+                            .map_err(|error| {
                                 upstream = classify_error_frame(sse);
-                                retry_all
+                                response_hook
                                     .as_ref()
-                                    .and_then(|context_overflow| context_overflow(sse))
-                                    .unwrap_or_else(|| LoopError::Provider(e.to_string()))
+                                    .and_then(|check| check(sse))
+                                    .unwrap_or_else(|| LoopError::Provider(error.to_string()))
                             })
                     })
                 });
-                if result.is_err() {
-                    let reason = if upstream.is_some() {
-                        ProviderFailureReason::ResponseFailed
-                    } else {
-                        ProviderFailureReason::Protocol
-                    };
-                    failed(reason, upstream);
-                }
                 match result {
-                    Ok(()) => None,
-                    // Never repeat a completed response or a context overflow.
-                    Err(error)
-                        if retry_all.is_none()
-                            || translator.is_done()
-                            || translator.exceeded_refusal_limit()
-                            || error.is_context_length_exceeded() =>
-                    {
+                    Ok(()) => continue,
+                    Err(error) if hook_stop(&error, upstream) && !translator.has_refusal() => {
                         return Err(error);
                     }
-                    Err(error) => Some((error, RetryCause::ProviderFailure)),
+                    Err(_) if translator.is_done() => {
+                        return Err(StopReason::AlreadyCompleted.error());
+                    }
+                    Err(_) if translator.exceeded_refusal_limit() => {
+                        return Err(StopReason::BufferLimit.error());
+                    }
+                    Err(_) => {
+                        let fault = match upstream {
+                            Some(source) => {
+                                upstream_fault(ProviderFailureReason::ResponseFailed, source)
+                            }
+                            None => Fault::new(ProviderFailureReason::Protocol),
+                        };
+                        (RetryCause::ProviderFailure, fault)
+                    }
                 }
-            }
-            Ok(None) if *recovery == StreamRecovery::Legacy => {
-                if integrity.finish().is_err() {
-                    return Err(transport_failure());
-                }
-                if decoder.has_partial_utf8() {
-                    return Err(LoopError::Provider(
-                        "incomplete UTF-8 in completions stream".into(),
-                    ));
-                }
-                *eof = true;
-                None
             }
             Ok(None) => {
                 *eof = true;
-                failed(ProviderFailureReason::Transport, None);
-                let message = match integrity.finish() {
-                    Ok(()) => "completions stream ended before its terminal event".to_owned(),
-                    Err(error) => format!("completions stream body error: {error}"),
+                let reason = if integrity.finish().is_ok() && decoder.has_partial_utf8() {
+                    ProviderFailureReason::Protocol
+                } else {
+                    ProviderFailureReason::Transport
                 };
-                Some((LoopError::Provider(message), RetryCause::TruncatedStream))
+                (RetryCause::TruncatedStream, Fault::new(reason))
             }
-            Err(error) if !error.is_retryable_transport() && retry_all.is_none() => {
-                if let Some(tracker) = tracker {
-                    tracker.failed_http(&error);
-                }
-                return Err(LoopError::Provider(format!(
-                    "completions stream body error: {error}"
-                )));
-            }
-            Err(_) if *recovery == StreamRecovery::Legacy => return Err(transport_failure()),
-            Err(error) => {
-                if let Some(tracker) = tracker {
-                    tracker.failed_http(&error);
-                }
-                Some((
-                    LoopError::Provider(format!("completions stream body error: {error}")),
-                    RetryCause::from_stream_error(&error),
-                ))
-            }
+            Err(error) => (RetryCause::from_stream_error(&error), http_fault(&error)),
         };
-
-        let Some((failure, cause)) = failure else {
-            continue;
-        };
-        let Some(replay) = replay.as_mut() else {
-            return Err(failure);
-        };
-        if *visible_output && *recovery != StreamRecovery::Supersede {
-            if let Some(tracker) = tracker {
-                tracker.stop(ProviderFailureReason::ReplayUnsafe);
-            }
-            return Err(failure);
+        if translator.has_refusal() {
+            return Err(StopReason::AccessDenied.error());
         }
-
-        // Release a stalled connection before opening the replacement.
+        let Some(replay) = replay.as_mut() else {
+            return Err(
+                if deadline.as_ref().is_some_and(|d| d.remaining().is_err()) {
+                    StopReason::DeadlineReached.error()
+                } else {
+                    transport_failure()
+                },
+            );
+        };
+        let (cause, fault) = failure;
+        let irrevocable = *visible_output && *recovery != StreamRecovery::Supersede;
         *body = Box::pin(futures_util::stream::empty());
         // Keep the reservation and backoff alive if next_event is dropped.
-        *replacement = Some(replay(cause, upstream));
+        *replacement = Some(replay(cause, fault.visible(irrevocable)));
     }
 }

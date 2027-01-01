@@ -52,6 +52,7 @@ mod context_recovery {
 
     fn failure(reason: ProviderFailureReason) -> LoopError {
         LoopError::ProviderFailure(Box::new(ProviderFailure {
+            recovery_complete: false,
             route: ProviderRoute::Unknown,
             reason,
             last_attempt_reason: None,
@@ -59,12 +60,13 @@ mod context_recovery {
                 http_status: (reason == ProviderFailureReason::HttpStatus).then_some(503),
                 ..Default::default()
             },
-            accounting: RetryAccounting::default(),
+            accounting: RetryAccounting {attempts: 1,..Default::default()},
         }))
     }
 
     fn rejection() -> LoopError {
         LoopError::ProviderFailure(Box::new(ProviderFailure {
+            recovery_complete: false,
             route: ProviderRoute::Unknown,
             reason: ProviderFailureReason::InvalidRequest,
             last_attempt_reason: None,
@@ -402,18 +404,7 @@ mod context_recovery {
             })
             .transcript_observer(Replacements(replacements.clone()))
             .cancellation(controller.handle());
-        let agent = if matches!(
-            site,
-            FailureSite::LongBeginDelay
-                | FailureSite::Partial(_)
-                | FailureSite::Transient(_)
-                | FailureSite::Eof
-                | FailureSite::ContextThenTransport
-        ) {
-            builder.inference_recovery(InferenceRecoveryPolicy::unbounded())
-        } else {
-            builder
-        }
+        let agent = builder
         .build()
         .unwrap();
         (
@@ -433,7 +424,7 @@ mod context_recovery {
     }
 
     #[tokio::test]
-    async fn inference_recovery_is_opt_in() {
+    async fn inference_recovery_is_the_default() {
         let requests = StdArc::new(StdMutex::new(Vec::new()));
         let agent = Agent::builder()
             .model(RecoveryAdapter {
@@ -445,17 +436,24 @@ mod context_recovery {
             .build()
             .unwrap();
         let mut driver = agent.start(SessionConfig::new("default")).await.unwrap();
+        let background = Item::text(ItemKind::Notification, "unrelated");
+        driver.pending_loop_updates.push_back(TaskResolution::Item(background));
         assert!(matches!(
             driver.next().await,
-            Err(LoopError::ProviderFailure(_))
+            Ok(LoopStep::Finished(_))
         ));
-        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        assert_eq!(driver.pending_loop_updates.len(), 1);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests[0].transcript, requests[1].transcript);
     }
 
     #[tokio::test]
     async fn transient_generation_reuses_input_without_mutation() {
         use ProviderFailureReason as Reason;
         for reason in [
+            Reason::Protocol,
+            Reason::ResponseFailed,
             Reason::Transport,
             Reason::AttemptTimeout,
             Reason::IdleTimeout,
@@ -496,7 +494,7 @@ mod context_recovery {
                 };
                 assert!(result.usage.is_none());
             } else {
-                assert!(matches!(result, Err(LoopError::Provider(_))));
+                assert!(matches!(result, Err(LoopError::ProviderFailure(_))));
             }
             assert_eq!(requests.lock().unwrap().len(), 1 + usize::from(consent));
             assert_eq!(
@@ -670,10 +668,17 @@ mod context_recovery {
         }
     }
     #[tokio::test]
-    async fn refuses_noop_noncontext_and_visible_output() {
+    async fn untyped_context_message_cannot_authorize_replay() {
+        let (mut driver, requests, calls, replacements, _) = driver(FailureSite::NonContext,Edit::Change,2,Duration::from_secs(1)).await;
+        assert!(matches!(driver.next().await, Err(LoopError::Provider(_))));
+        assert_eq!(requests.lock().unwrap().len(),1);
+        assert_eq!(calls.load(Ordering::SeqCst),0);
+        assert!(replacements.lock().unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn refuses_noop_and_visible_output() {
         for (site, edit, attempts, expected_calls) in [
             (FailureSite::Begin, Edit::Noop, 2, 1),
-            (FailureSite::NonContext, Edit::Change, 2, 0),
             (FailureSite::AfterDelta, Edit::Change, 2, 0),
             (FailureSite::AfterSuperseded, Edit::Change, 2, 0),
             (FailureSite::AfterTool, Edit::Change, 2, 0),
@@ -846,9 +851,15 @@ mod context_recovery {
                 .is_context_length_exceeded()
         );
         failure.upstream.code = UpstreamErrorKind::ContextLengthExceeded;
+        failure.upstream.error_type = UpstreamErrorKind::ContentPolicyViolation;
+        assert!(!LoopError::ProviderFailure(Box::new(failure)).is_context_length_exceeded());
+        failure.upstream.error_type = UpstreamErrorKind::InvalidRequestError;
         for reason in [
             ProviderFailureReason::Cancelled,
             ProviderFailureReason::ReplayUnsafe,
+            ProviderFailureReason::RetryBudget,
+            ProviderFailureReason::RetryExhausted,
+            ProviderFailureReason::Stopped(crate::inference::StopReason::OutputIrrevocable),
         ] {
             failure.reason = reason;
             assert!(!LoopError::ProviderFailure(Box::new(failure)).is_context_length_exceeded());

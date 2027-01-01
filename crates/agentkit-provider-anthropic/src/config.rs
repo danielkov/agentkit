@@ -316,7 +316,7 @@ pub struct AnthropicConfig {
     /// [`AnthropicConfig::with_streaming`] for debugging or when an upstream
     /// proxy doesn't forward SSE bodies.
     pub streaming: bool,
-    /// Optional retry and timeout policy. `None` preserves single-attempt behavior.
+    /// Retry and timeout overrides. `None` uses [`ResilienceConfig::default`].
     pub resilience: Option<ResilienceConfig>,
 }
 
@@ -454,7 +454,7 @@ impl AnthropicConfig {
         self.with_authentication(Authentication::new(provider))
     }
 
-    /// Enables request and stream retries and timeouts.
+    /// Overrides retry and timeout defaults. Use [`ResilienceConfig::no_retries`] for one send.
     pub fn with_resilience(mut self, resilience: ResilienceConfig) -> Self {
         self.resilience = Some(resilience);
         self

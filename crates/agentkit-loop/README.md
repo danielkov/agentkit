@@ -21,18 +21,28 @@ Use it as the central coordinator between model providers, tool execution, and a
 
 ## Recover interrupted generations
 
-For unattended sessions, set `AgentBuilder::inference_recovery(InferenceRecoveryPolicy::unbounded())`
-and provide a cancellation handle. The loop backs off and retries transient typed failures
-and streams that end before `Finished`. Explicit adapter stops, including budget exhaustion,
-remain terminal. The loop waits at least as long as the provider requests through
-`ModelSession::retry_after` or `ModelTurn::retry_after`, even beyond the 30-second local
-backoff cap. Configure the adapter's own retry policy separately.
+Inference retries by default. Supply a cancellation handle for unattended work.
+To bound a request, set the adapter's `ResilienceConfig`. A failure with a named
+stop reason does not start a second retry budget. Only a finished generation
+can dispatch tools. Retrying it never reruns earlier tool invocations.
 
-If your consumer can discard partial text, reasoning, provisional tool calls and usage,
-set `SessionConfig::with_response_attempt_supersession()` and clear that output on
-`AgentEvent::ResponseAttemptSuperseded`. Otherwise recovery stops after visible output.
-Partial output stays visible until the replacement produces its first event.
-Only the current generation is replaced; tools run from the finished response.
+For custom sessions, report transient failures with a typed `ProviderFailure`
+and `recovery_complete: false`. The loop can replay that generation even if the
+adapter counted a send. Set `recovery_complete: true` after handling recovery
+inside the adapter. A plain `LoopError::Provider` cannot authorize a resend.
+
+When streaming to a UI, start the session with
+`SessionConfig::with_response_attempt_supersession()`. Handle
+`ResponseAttemptSuperseded` by discarding provisional output and usage. To keep
+matching text on screen, wrap a direct turn before assigning message IDs with
+`OutputDelivery::Reconcile { max_bytes }.wrap(turn)`. A single text or reasoning
+part can continue across different chunk boundaries. Other changes, including
+text beyond the retention limit, use full replacement.
+
+For consumers without message replacement, enable supersession upstream and
+use `OutputDelivery::Buffered { max_bytes }.wrap(turn)`. The wrapper withholds
+provisional events until completion and limits their combined serialized size.
+If publication is irreversible, leave supersession disabled instead.
 
 ## Quick start
 

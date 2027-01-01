@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 pub enum ProviderRoute {
     #[default]
     Unknown,
+    Anthropic,
+    Completions,
+    Cerebras,
     OpenAiResponses,
     OpenAiChatGptResponses,
     Gemini,
@@ -92,6 +95,7 @@ pub enum ProviderFailureReason {
     RetryBudget,
     RetryDisabled,
     ReplayUnsafe,
+    Stopped(crate::inference::StopReason),
     Cancelled,
 }
 
@@ -124,6 +128,9 @@ pub struct RetryProgress {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[error("provider request failed ({reason:?}; attempts: {attempts})", attempts = .accounting.attempts)]
 pub struct ProviderFailure {
+    /// Runtime ownership only. A completed controller must not be restarted by the loop.
+    #[serde(skip, default = "terminal_observation")]
+    pub recovery_complete: bool,
     pub route: ProviderRoute,
     pub reason: ProviderFailureReason,
     /// Last failed request-attempt category, retained across local budget/limit stops.
@@ -131,6 +138,11 @@ pub struct ProviderFailure {
     pub last_attempt_reason: Option<ProviderFailureReason>,
     pub upstream: ProviderClassification,
     pub accounting: RetryAccounting,
+}
+
+// Persisted failures are observations, never fresh permission to send.
+fn terminal_observation() -> bool {
+    true
 }
 
 /// Observational lifecycle; never a second model result or a tool-effects record.
@@ -168,122 +180,10 @@ impl<F: Fn(ProviderRetryEvent) + Send + Sync> RetryObserver for F {
     }
 }
 
-/// Optional fallback for upstream failures that escape adapter-level retries.
-#[derive(Clone, Copy, Debug)]
-pub struct InferenceRecoveryPolicy {
-    delay: Duration,
-}
-
-impl InferenceRecoveryPolicy {
-    /// Retry without an attempt limit, backing off from 250 ms to 30 seconds.
-    /// Longer provider retry delays take precedence over local backoff.
-    /// Cancellation, exhausted adapter retries and context recovery deadlines still apply.
-    /// This policy is independent of the adapter's HTTP retry policy: it also repeats
-    /// rejections that an adapter limited to transient failures returned without retrying.
-    pub fn unbounded() -> Self {
-        Self {
-            delay: Duration::from_millis(250),
-        }
-    }
-
-    pub(super) async fn wait(
-        &mut self,
-        retry_after: Option<Duration>,
-        recovery: Option<super::ContextRecoveryInfo>,
-        cancellation: Option<super::TurnCancellation>,
-    ) -> Result<bool, super::LoopError> {
-        let mut delay = self.delay.max(retry_after.unwrap_or_default());
-        self.delay = (self.delay * 2).min(Duration::from_secs(30));
-        super::cancellable_recovery(
-            async {
-                // A server hint may exceed the timer's representable deadline.
-                while !delay.is_zero() {
-                    let segment = delay.min(Duration::from_secs(86_400));
-                    futures_timer::Delay::new(segment).await;
-                    delay -= segment;
-                }
-                Ok(true)
-            },
-            recovery,
-            cancellation.as_ref(),
-        )
-        .await
-    }
-}
-
-/// Whether an unretried inference failure may be repeated. The upstream status,
-/// type and code are irrelevant; the policy and cancellation set the limits.
-/// Context overflow belongs to compaction, and an adapter's terminal decision
-/// (exhaustion, replay safety, a failed stream) stays terminal.
-pub(super) fn retryable(error: &super::LoopError) -> bool {
-    use ProviderFailureReason as Reason;
-    let Some(failure) = error.provider_failure() else {
-        return false;
-    };
-    let retryable = |reason| {
-        matches!(
-            reason,
-            Reason::Transport | Reason::AttemptTimeout | Reason::IdleTimeout | Reason::HttpStatus
-        )
-    };
-    !error.is_context_length_exceeded()
-        && retryable(failure.reason)
-        && failure.last_attempt_reason.is_none_or(retryable)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::AgentEvent;
-
-    #[test]
-    fn fallback_ignores_status_and_code_but_keeps_terminal_decisions() {
-        use crate::LoopError;
-        use ProviderFailureReason as Reason;
-        let mut failure = ProviderFailure {
-            route: ProviderRoute::Unknown,
-            reason: Reason::HttpStatus,
-            last_attempt_reason: Some(Reason::Transport),
-            upstream: ProviderClassification::default(),
-            accounting: RetryAccounting::default(),
-        };
-        assert!(retryable(&LoopError::ProviderFailure(Box::new(failure))));
-        for status in 300..=599 {
-            failure.upstream.http_status = Some(status);
-            for code in [
-                UpstreamErrorKind::Unknown,
-                UpstreamErrorKind::InvalidRequestError,
-                UpstreamErrorKind::InsufficientQuota,
-                UpstreamErrorKind::PermissionDenied,
-            ] {
-                failure.upstream.code = code;
-                assert!(retryable(&LoopError::ProviderFailure(Box::new(failure))));
-            }
-        }
-        failure.upstream.code = UpstreamErrorKind::ContextLengthExceeded;
-        assert!(!retryable(&LoopError::ProviderFailure(Box::new(failure))));
-        failure.upstream = ProviderClassification::default();
-        for reason in [
-            Reason::Authentication,
-            Reason::Protocol,
-            Reason::InvalidRequest,
-            Reason::ResponseFailed,
-            Reason::RetryBudget,
-            Reason::RetryDisabled,
-            Reason::RetryExhausted,
-            Reason::ReplayUnsafe,
-            Reason::Cancelled,
-        ] {
-            failure.reason = reason;
-            assert!(!retryable(&LoopError::ProviderFailure(Box::new(failure))));
-        }
-        failure.reason = Reason::Transport;
-        failure.last_attempt_reason = Some(Reason::ReplayUnsafe);
-        assert!(!retryable(&LoopError::ProviderFailure(Box::new(failure))));
-        assert!(!retryable(&LoopError::Provider(
-            "model turn ended without a Finished event".into()
-        )));
-    }
 
     #[test]
     fn context_length_kind_uses_stable_wire_name() {
@@ -304,6 +204,7 @@ mod tests {
         let event: AgentEvent = serde_json::from_str(old).unwrap();
         assert_eq!(serde_json::to_string(&event).unwrap(), old);
         let current = AgentEvent::ProviderRetry(ProviderRetryEvent::Stopped(ProviderFailure {
+            recovery_complete: true,
             route: ProviderRoute::OpenAiChatGptResponses,
             reason: ProviderFailureReason::RetryExhausted,
             last_attempt_reason: Some(ProviderFailureReason::ResponseFailed),

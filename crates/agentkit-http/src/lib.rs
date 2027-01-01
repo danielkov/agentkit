@@ -20,14 +20,14 @@ mod reqwest_impl;
 mod reqwest_middleware_impl;
 
 pub use authentication::{Authentication, AuthenticationAttempt, AuthenticationProvider};
-pub use client::{Http, HttpClient, HttpRetryPolicy};
+pub use client::{Http, HttpClient};
 pub use error::{BoxError, HttpError};
 pub use observation::{HttpRejection, RetryCause, RetryObservation};
 pub use request::{HttpRequest, HttpRequestBuilder};
 pub use resilience::{
     LogicalDeadline, ResilienceConfig, StreamIdleTimer, TruncatedStreamDetector,
     is_retryable_body_read, is_retryable_status, next_body_chunk, next_body_chunk_bounded,
-    retry_hint, run_bounded, sleep,
+    retry_after, retry_hint, run_bounded, sleep,
 };
 pub use response::{BodyStream, HttpResponse};
 
@@ -303,17 +303,7 @@ mod tests {
         };
         let stub = Arc::new(stub);
         let http = Http::from_arc(stub.clone());
-        let transient = http.clone().with_retry_policy(HttpRetryPolicy::Transient);
-        let all = http
-            .clone()
-            .with_retry_policy(HttpRetryPolicy::AllRejections);
-        assert!(http.retries_upstream_failures() && all.retries_upstream_failures());
-        assert!(!transient.retries_upstream_failures());
-        // Adapters released before the broader default keep their classifications.
-        assert!(!http.retries_all_rejections() && !transient.retries_all_rejections());
-        assert!(all.retries_all_rejections());
-
-        // A raw request never replays, whatever the policy.
+        // Raw HTTP requests never replay.
         let resp = http.get("https://example.test").send().await.unwrap();
         assert!(resp.error_for_status().is_err());
         assert_eq!(stub.calls.load(Ordering::SeqCst), 1);

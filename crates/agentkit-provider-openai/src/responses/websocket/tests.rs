@@ -265,11 +265,7 @@ async fn http_and_websocket_have_identical_text_tool_reasoning_usage_events() {
         OpenAIResponsesTransport::WebSocket,
         OpenAIResponsesTransport::Http,
     ] {
-        let adapter = OpenAIResponsesAdapter::new(base.clone().with_transport(transport)).unwrap();
-        let mut session = adapter
-            .start_session(SessionConfig::new("session"))
-            .await
-            .unwrap();
+        let mut session = socket_session(base.clone().with_transport(transport)).await;
         let mut turn = session.begin_turn(request(), None).await.unwrap();
         let events = drain(&mut turn).await.unwrap();
         finished(&events);
@@ -294,12 +290,7 @@ async fn auto_reports_rejected_upgrade_and_any_rejected_fallback_post() {
                 assert!(headers.starts_with("POST /v1/responses"));
             }
         });
-        let adapter =
-            OpenAIResponsesAdapter::new(config(&endpoint, OpenAIResponsesTransport::Auto)).unwrap();
-        let mut session = adapter
-            .start_session(SessionConfig::new("session"))
-            .await
-            .unwrap();
+        let mut session = socket_session(config(&endpoint, OpenAIResponsesTransport::Auto)).await;
         let observations = Arc::new(Mutex::new(Vec::new()));
         let captured = observations.clone();
         session.client = session.client.clone().with_retry_observer(move |event| {
@@ -392,11 +383,7 @@ async fn eof_malformed_binary_and_oversized_frames_never_complete() {
         let mut cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket);
         cfg.limits.max_attempt_bytes = 1024;
         cfg.limits.max_text_bytes = 1024;
-        let adapter = OpenAIResponsesAdapter::new(cfg).unwrap();
-        let mut session = adapter
-            .start_session(SessionConfig::new("session"))
-            .await
-            .unwrap();
+        let mut session = socket_session(cfg).await;
         let mut turn = session.begin_turn(request(), None).await.unwrap();
         assert!(drain(&mut turn).await.is_err());
         let mut fresh = session.begin_turn(request(), None).await.unwrap();
@@ -481,11 +468,7 @@ async fn attempt_and_logical_deadlines_bound_silent_socket() {
             initial_backoff: Duration::ZERO,
             max_backoff: Duration::ZERO,
         });
-        let adapter = OpenAIResponsesAdapter::new(cfg).unwrap();
-        let mut session = adapter
-            .start_session(SessionConfig::new("session"))
-            .await
-            .unwrap();
+        let mut session = socket_session(cfg).await;
         let mut turn = session.begin_turn(request(), None).await.unwrap();
         let start = Instant::now();
         let error = drain(&mut turn).await.unwrap_err();
@@ -512,11 +495,7 @@ async fn wrapped_retryable_error_reconnects_before_and_after_acceptance() {
         });
         let mut cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket);
         cfg.resilience.as_mut().unwrap().max_retries = 1;
-        let adapter = OpenAIResponsesAdapter::new(cfg).unwrap();
-        let mut session = adapter
-            .start_session(SessionConfig::new("session"))
-            .await
-            .unwrap();
+        let mut session = socket_session(cfg).await;
         let mut turn = session.begin_turn(request(), None).await.unwrap();
         let result = drain(&mut turn).await;
         finished(&result.unwrap());
@@ -636,11 +615,7 @@ async fn uncorrelated_failures_preserve_store_and_supersession_guards() {
                 "unspecified_store" => None,
                 _ => Some(false),
             };
-            let adapter = OpenAIResponsesAdapter::new(cfg).unwrap();
-            let mut session = adapter
-                .start_session(SessionConfig::new("session"))
-                .await
-                .unwrap();
+            let mut session = socket_session(cfg).await;
             let mut turn = session.begin_turn(request(), None).await.unwrap();
             let error = drain(&mut turn).await.expect_err(case);
             assert_eq!(
@@ -671,11 +646,7 @@ async fn uncorrelated_overload_stops_on_budget_or_cancellation() {
         resilience.retry_budget = retry_budget;
         resilience.initial_backoff = Duration::from_secs(1);
         resilience.max_backoff = Duration::from_secs(1);
-        let adapter = OpenAIResponsesAdapter::new(cfg).unwrap();
-        let mut session = adapter
-            .start_session(SessionConfig::new("session"))
-            .await
-            .unwrap();
+        let mut session = socket_session(cfg).await;
         let controller = Arc::new(CancellationController::new());
         let interrupt = controller.clone();
         session.set_retry_observer(Some(Arc::new(move |event| {
@@ -794,11 +765,7 @@ async fn uncorrelated_response_failed_continuation_resends_authoritative_history
     let mut cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket);
     cfg.profile = OpenAIResponsesProfile::ChatGptPrivate;
     cfg.resilience.as_mut().unwrap().max_retries = 1;
-    let adapter = OpenAIResponsesAdapter::new(cfg).unwrap();
-    let mut session = adapter
-        .start_session(SessionConfig::new("session"))
-        .await
-        .unwrap();
+    let mut session = socket_session(cfg).await;
     let mut request = request();
     let mut turn = session.begin_turn(request.clone(), None).await.unwrap();
     append_completed(&mut turn, &mut request).await;
@@ -824,11 +791,7 @@ async fn response_failed_unsafe_attempts_are_not_replayed() {
         if case == "stored" {
             cfg.request_policy.store = Some(true);
         }
-        let adapter = OpenAIResponsesAdapter::new(cfg).unwrap();
-        let mut session = adapter
-            .start_session(SessionConfig::new("session"))
-            .await
-            .unwrap();
+        let mut session = socket_session(cfg).await;
         let mut turn = session.begin_turn(request(), None).await.unwrap();
         let error = drain(&mut turn).await.expect_err(case);
         assert_eq!(
@@ -923,11 +886,7 @@ async fn observer_unwind_does_not_poison_session_or_strand_lease() {
     });
     let mut cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket);
     cfg.resilience.as_mut().unwrap().max_retries = 1;
-    let adapter = OpenAIResponsesAdapter::new(cfg).unwrap();
-    let mut session = adapter
-        .start_session(SessionConfig::new("session"))
-        .await
-        .unwrap();
+    let mut session = socket_session(cfg).await;
     let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let callback_armed = armed.clone();
     session.set_retry_observer(Some(Arc::new(move |_: ProviderRetryEvent| {
@@ -1037,13 +996,10 @@ async fn handshake_and_wrapped_401_refresh_credentials_on_fresh_connection() {
             }
             success(&mut refreshed);
         });
-        let cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket)
+        let mut cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket)
             .with_authentication_provider(RefreshAuth);
-        let adapter = OpenAIResponsesAdapter::new(cfg).unwrap();
-        let mut session = adapter
-            .start_session(SessionConfig::new("session"))
-            .await
-            .unwrap();
+        cfg.resilience.as_mut().unwrap().max_retries = 1;
+        let mut session = socket_session(cfg).await;
         let mut turn = session.begin_turn(request(), None).await.unwrap();
         finished(&drain(&mut turn).await.unwrap());
         peer.join().unwrap();
@@ -1055,7 +1011,7 @@ async fn handshake_and_wrapped_401_refresh_credentials_on_fresh_connection() {
     clippy::result_large_err,
     reason = "tungstenite fixes the handshake callback error type"
 )]
-async fn wrapped_401s_refresh_only_when_correlated_and_again_after_backoff() {
+async fn wrapped_401s_refresh_once_only_when_correlated() {
     const REJECTED: &str = r#"{"type":"error","status":401,"error":{"type":"authentication_error","code":"invalid_api_key"}}"#;
     fn expecting(listener: &TcpListener, authorization: &'static str) -> Socket {
         tungstenite::accept_hdr(
@@ -1095,23 +1051,21 @@ async fn wrapped_401s_refresh_only_when_correlated_and_again_after_backoff() {
             receive(&mut ws);
             ws.send(Message::Text(REJECTED.into())).unwrap();
         }
-        let mut ws = expecting(&listener, "Bearer 2");
-        receive(&mut ws);
-        success(&mut ws);
+        no_connection_within(&listener, HEDGE);
     });
     let mut cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket)
         .with_authentication_provider(Counted(Default::default()));
     cfg.request_policy.store = Some(false);
     cfg.resilience.as_mut().unwrap().max_retries = 2;
-    let mut session = OpenAIResponsesAdapter::new(cfg)
-        .unwrap()
-        .start_session(SessionConfig::new("session"))
-        .await
-        .unwrap();
-    for _ in 0..2 {
-        let mut turn = session.begin_turn(request(), None).await.unwrap();
-        finished(&drain(&mut turn).await.unwrap());
-    }
+    let mut session = socket_session(cfg).await;
+    let mut first = session.begin_turn(request(), None).await.unwrap();
+    finished(&drain(&mut first).await.unwrap());
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    let error = drain(&mut turn).await.unwrap_err();
+    assert_eq!(
+        error.provider_failure().unwrap().reason,
+        ProviderFailureReason::Authentication
+    );
     peer.join().unwrap();
 }
 
@@ -1171,11 +1125,7 @@ async fn partial_stale_error_on_reused_socket_replaces_with_fresh_request() {
     });
     let mut cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket);
     cfg.resilience.as_mut().unwrap().max_retries = 1;
-    let adapter = OpenAIResponsesAdapter::new(cfg).unwrap();
-    let mut session = adapter
-        .start_session(SessionConfig::new("session"))
-        .await
-        .unwrap();
+    let mut session = socket_session(cfg).await;
     let mut first = session.begin_turn(request(), None).await.unwrap();
     finished(&drain(&mut first).await.unwrap());
     partial_rx.await.unwrap();
@@ -1251,12 +1201,8 @@ async fn dropped_refresh_future_repolls_safely_without_replaying_stale_credentia
                 started: started.clone(),
                 calls: calls.clone(),
             });
-        cfg.resilience.as_mut().unwrap().max_retries = 1;
-        let adapter = OpenAIResponsesAdapter::new(cfg).unwrap();
-        let mut session = adapter
-            .start_session(SessionConfig::new("session"))
-            .await
-            .unwrap();
+        cfg.resilience.as_mut().unwrap().max_retries = 2;
+        let mut session = socket_session(cfg).await;
         let mut turn = session.begin_turn(request(), None).await.unwrap();
         let mut pending = Box::pin(turn.next_event(None));
         tokio::time::timeout(
@@ -1531,16 +1477,8 @@ async fn continuation_missing_previous_recovers_once_on_fresh_socket() {
                 );
             });
         let mut cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket);
-        cfg.resilience.as_mut().unwrap().max_retries = 3;
-        let adapter = OpenAIResponsesAdapter::new(cfg).unwrap();
-        let mut session = adapter
-            .start_session(SessionConfig::new("session"))
-            .await
-            .unwrap();
-        session.client = session
-            .client
-            .clone()
-            .with_retry_policy(agentkit_http::HttpRetryPolicy::Transient);
+        cfg.resilience.as_mut().unwrap().max_retries = 1;
+        let mut session = socket_session(cfg).await;
         let mut request = request();
         let mut turn = session.begin_turn(request.clone(), None).await.unwrap();
         append_completed(&mut turn, &mut request).await;
@@ -1612,16 +1550,9 @@ async fn continuation_missing_previous_after_created_or_output_never_replays() {
             );
         });
         let mut cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket);
+        cfg.request_policy.store = Some(true);
         cfg.resilience.as_mut().unwrap().max_retries = 3;
-        let adapter = OpenAIResponsesAdapter::new(cfg).unwrap();
-        let mut session = adapter
-            .start_session(SessionConfig::new("session"))
-            .await
-            .unwrap();
-        session.client = session
-            .client
-            .clone()
-            .with_retry_policy(agentkit_http::HttpRetryPolicy::Transient);
+        let mut session = socket_session(cfg).await;
         let mut request = request();
         let mut turn = session.begin_turn(request.clone(), None).await.unwrap();
         append_completed(&mut turn, &mut request).await;
@@ -1669,11 +1600,7 @@ async fn continuation_raw_output_is_bounded_and_overflow_uses_full_request() {
         let mut cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket);
         cfg.limits.max_request_bytes = 4096;
         cfg.limits.max_text_bytes = 4096;
-        let adapter = OpenAIResponsesAdapter::new(cfg).unwrap();
-        let mut session = adapter
-            .start_session(SessionConfig::new("session"))
-            .await
-            .unwrap();
+        let mut session = socket_session(cfg).await;
         let mut request = request();
         let mut turn = session.begin_turn(request.clone(), None).await.unwrap();
         append_completed(&mut turn, &mut request).await;
@@ -1968,11 +1895,7 @@ async fn continuation_reconnect_or_rotated_headers_sends_full_reduced_history() 
                 change_binding: false,
             });
         }
-        let adapter = OpenAIResponsesAdapter::new(cfg).unwrap();
-        let mut session = adapter
-            .start_session(SessionConfig::new("session"))
-            .await
-            .unwrap();
+        let mut session = socket_session(cfg).await;
         let mut request = request();
         let mut turn = session.begin_turn(request.clone(), None).await.unwrap();
         append_completed(&mut turn, &mut request).await;
@@ -2042,11 +1965,7 @@ async fn continuation_changed_binding_reconnects_with_full_text_history() {
             change_binding: true,
         },
     );
-    let adapter = OpenAIResponsesAdapter::new(cfg).unwrap();
-    let mut session = adapter
-        .start_session(SessionConfig::new("session"))
-        .await
-        .unwrap();
+    let mut session = socket_session(cfg).await;
     let mut request = request();
     let mut turn = session.begin_turn(request.clone(), None).await.unwrap();
     let events = drain(&mut turn).await.unwrap();
@@ -2109,11 +2028,7 @@ async fn interrupted_missing_previous_backoff_releases_session_without_replay() 
         resilience.initial_backoff = Duration::from_secs(3600);
         resilience.max_backoff = Duration::from_secs(3600);
         resilience.retry_budget = Duration::from_secs(7200);
-        let adapter = OpenAIResponsesAdapter::new(cfg).unwrap();
-        let mut session = adapter
-            .start_session(SessionConfig::new("session"))
-            .await
-            .unwrap();
+        let mut session = socket_session(cfg).await;
         let mut history = request();
         let mut first = session.begin_turn(history.clone(), None).await.unwrap();
         append_completed(&mut first, &mut history).await;
@@ -2391,11 +2306,7 @@ async fn non_progress_traffic_stalls_attempt_and_retries_full_request_on_fresh_s
             assert_eq!(receive(&mut second), original);
             success(&mut second);
         });
-        let adapter = OpenAIResponsesAdapter::new(stall_config(&endpoint)).unwrap();
-        let mut session = adapter
-            .start_session(SessionConfig::new("session"))
-            .await
-            .unwrap();
+        let mut session = socket_session(stall_config(&endpoint)).await;
         let mut turn = session.begin_turn(request(), None).await.unwrap();
         finished(&drain(&mut turn).await.unwrap());
         peer.join().unwrap();
@@ -2419,11 +2330,7 @@ async fn ambiguous_delivery_without_store_false_blocks_loop_recovery() {
         });
         let mut cfg = stall_config(&endpoint);
         cfg.request_policy.store = store;
-        let adapter = OpenAIResponsesAdapter::new(cfg).unwrap();
-        let mut session = adapter
-            .start_session(SessionConfig::new("session"))
-            .await
-            .unwrap();
+        let mut session = socket_session(cfg).await;
         let mut turn = session.begin_turn(request(), None).await.unwrap();
         let error = drain(&mut turn).await.unwrap_err();
         let failure = error.provider_failure().unwrap();
@@ -2444,11 +2351,7 @@ async fn silent_socket_after_send_is_retried_on_fresh_socket() {
         success(&mut second);
         drop(first);
     });
-    let adapter = OpenAIResponsesAdapter::new(stall_config(&endpoint)).unwrap();
-    let mut session = adapter
-        .start_session(SessionConfig::new("session"))
-        .await
-        .unwrap();
+    let mut session = socket_session(stall_config(&endpoint)).await;
     let start = Instant::now();
     let mut turn = session.begin_turn(request(), None).await.unwrap();
     finished(&drain(&mut turn).await.unwrap());
@@ -2472,16 +2375,12 @@ async fn stall_after_visible_output_fails_without_retry() {
         keepalive_until_closed(&mut ws);
         no_connection_within(&listener, Duration::from_millis(500));
     });
-    let adapter = OpenAIResponsesAdapter::new(stall_config(&endpoint)).unwrap();
-    let mut session = adapter
-        .start_session(SessionConfig::new("session"))
-        .await
-        .unwrap();
+    let mut session = socket_session(stall_config(&endpoint)).await;
     let mut turn = session.begin_turn(request(), None).await.unwrap();
     let error = drain(&mut turn).await.unwrap_err();
     assert_eq!(
         error.provider_failure().unwrap().reason,
-        ProviderFailureReason::IdleTimeout
+        ProviderFailureReason::Stopped(StopReason::OutputIrrevocable)
     );
     peer.join().unwrap();
 }
@@ -2561,11 +2460,7 @@ async fn control_and_data_frames_share_the_attempt_wire_budget() {
         let mut cfg = private_config(&endpoint);
         cfg.limits.max_attempt_bytes = data_bytes + allowance;
         cfg.limits.max_text_bytes = data_bytes;
-        let mut session = OpenAIResponsesAdapter::new(cfg)
-            .unwrap()
-            .start_session(SessionConfig::new("session"))
-            .await
-            .unwrap();
+        let mut session = socket_session(cfg).await;
         let mut turn = session.begin_turn(request(), None).await.unwrap();
         let result = drain(&mut turn).await;
         if allowance == 4 {
@@ -2573,7 +2468,7 @@ async fn control_and_data_frames_share_the_attempt_wire_budget() {
         } else {
             assert_eq!(
                 result.unwrap_err().provider_failure().unwrap().reason,
-                ProviderFailureReason::Protocol
+                ProviderFailureReason::Stopped(StopReason::OutputIrrevocable)
             );
         }
         peer.join().unwrap();
@@ -2614,11 +2509,7 @@ async fn server_heartbeats_keep_an_attempt_alive_without_model_output() {
         attempt_timeout: None,
         ..ResilienceConfig::unbounded()
     });
-    let mut session = OpenAIResponsesAdapter::new(cfg)
-        .unwrap()
-        .start_session(SessionConfig::new("session"))
-        .await
-        .unwrap();
+    let mut session = socket_session(cfg).await;
     let mut turn = session.begin_turn(request(), None).await.unwrap();
     finished(&drain(&mut turn).await.unwrap());
     peer.join().unwrap();
@@ -2640,11 +2531,7 @@ async fn slow_progressing_stream_outlives_progress_gap() {
         }
         no_connection_within(&listener, Duration::from_millis(100));
     });
-    let adapter = OpenAIResponsesAdapter::new(stall_config(&endpoint)).unwrap();
-    let mut session = adapter
-        .start_session(SessionConfig::new("session"))
-        .await
-        .unwrap();
+    let mut session = socket_session(stall_config(&endpoint)).await;
     let mut turn = session.begin_turn(request(), None).await.unwrap();
     let start = Instant::now();
     finished(&drain(&mut turn).await.unwrap());
@@ -2671,11 +2558,7 @@ async fn websocket_context_length_rejection_is_typed_and_payload_free() {
             config(&endpoint, OpenAIResponsesTransport::WebSocket)
         };
         cfg.resilience.as_mut().unwrap().max_retries = 2;
-        let adapter = OpenAIResponsesAdapter::new(cfg).unwrap();
-        let mut session = adapter
-            .start_session(SessionConfig::new("session"))
-            .await
-            .unwrap();
+        let mut session = socket_session(cfg).await;
         let mut turn = session.begin_turn(request(), None).await.unwrap();
         let error = drain(&mut turn).await.unwrap_err();
         let failure = error.provider_failure().unwrap();
@@ -2727,14 +2610,10 @@ async fn unbounded_private_websocket_recovers_unclassified_response_failure() {
             max_backoff: Duration::ZERO,
             ..ResilienceConfig::unbounded()
         });
-    let mut session = OpenAIResponsesAdapter::new(cfg)
-        .unwrap()
-        .start_session(SessionConfig::new("session"))
-        .await
-        .unwrap();
+    let mut session = socket_session(cfg).await;
     let mut turn = session.begin_turn(request(), None).await.unwrap();
     finished(&drain(&mut turn).await.unwrap());
-    assert_eq!(turn.context.tracker.snapshot().attempts, 2);
+    assert_eq!(turn.context.recovery.accounting().attempts, 2);
     peer.join().unwrap();
 }
 
@@ -2786,7 +2665,7 @@ async fn unbounded_websocket_recovers_disconnects_and_idle_on_fresh_sockets() {
             .count(),
         1
     );
-    assert_eq!(turn.context.tracker.snapshot().attempts, 4);
+    assert_eq!(turn.context.recovery.accounting().attempts, 4);
     peer.join().unwrap();
 }
 
@@ -2807,11 +2686,7 @@ async fn upstream_failures_resend_the_full_request_on_a_fresh_socket() {
                     "message":"Responses websocket connection limit reached (60 minutes)."
                 }}));
             }
-            "permanent" => {
-                failed["response"]["error"] = json!({
-                    "code":"invalid_request_error","type":"invalid_request_error","status":400
-                })
-            }
+
             "mismatched_id" => failed["response"]["id"] = json!("another-response"),
             "regressed_sequence" => failed["sequence_number"] = json!(1),
             "malformed_sequence" => failed["sequence_number"] = json!("invalid"),
@@ -2828,7 +2703,6 @@ async fn upstream_failures_resend_the_full_request_on_a_fresh_socket() {
     }
     for case in [
         "connection_limit",
-        "permanent",
         "mismatched_id",
         "regressed_sequence",
         "malformed_sequence",
@@ -2863,11 +2737,7 @@ async fn upstream_failures_resend_the_full_request_on_a_fresh_socket() {
             cfg.profile = OpenAIResponsesProfile::ChatGptPrivate;
             cfg.request_policy.store = Some(false);
             cfg.resilience.as_mut().unwrap().max_retries = 1;
-            let mut session = OpenAIResponsesAdapter::new(cfg)
-                .unwrap()
-                .start_session(SessionConfig::new("session"))
-                .await
-                .unwrap();
+            let mut session = socket_session(cfg).await;
             for _ in 0..=usize::from(reused) {
                 let mut turn = session.begin_turn(request(), None).await.unwrap();
                 let events = drain(&mut turn)
@@ -2881,33 +2751,114 @@ async fn upstream_failures_resend_the_full_request_on_a_fresh_socket() {
 }
 
 #[tokio::test]
-async fn oversized_frames_are_a_local_limit_and_never_retried() {
+async fn oversized_frames_stop_with_a_finite_wire_budget() {
     let (endpoint, peer) = server(|listener| {
         let mut ws = socket(&listener);
         receive(&mut ws);
         ws.send(Message::Text("x".repeat(64 * 1024).into()))
             .unwrap();
-        no_connection_within(&listener, Duration::from_millis(100));
     });
     let mut cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket)
         .with_resilience(ResilienceConfig::unbounded());
     cfg.limits.max_text_bytes = 16 * 1024;
     cfg.limits.max_attempt_bytes = 16 * 1024;
-    let mut session = OpenAIResponsesAdapter::new(cfg)
-        .unwrap()
-        .start_session(SessionConfig::new("session"))
-        .await
-        .unwrap();
+    cfg.limits.max_wire_bytes = 128 * 1024;
+    let mut session = socket_session(cfg).await;
     let mut turn = session.begin_turn(request(), None).await.unwrap();
-    assert!(drain(&mut turn).await.is_err());
-    assert_eq!(turn.context.tracker.snapshot().attempts, 1);
+    let error = drain(&mut turn).await.unwrap_err();
+    assert_eq!(
+        error.provider_failure().unwrap().reason,
+        ProviderFailureReason::Stopped(StopReason::TransferLimit)
+    );
+    assert_eq!(turn.context.recovery.accounting().attempts, 1);
+    peer.join().unwrap();
+}
+
+#[tokio::test]
+async fn oversized_frames_retry_on_a_fresh_socket() {
+    let (endpoint, peer) = server(|listener| {
+        let mut ws = socket(&listener);
+        receive(&mut ws);
+        ws.send(Message::Text("x".repeat(64 * 1024).into()))
+            .unwrap();
+        let mut fresh = socket(&listener);
+        receive(&mut fresh);
+        success(&mut fresh);
+    });
+    let mut cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket)
+        .with_resilience(ResilienceConfig::unbounded());
+    cfg.limits.max_text_bytes = 16 * 1024;
+    cfg.limits.max_attempt_bytes = 16 * 1024;
+    let mut session = socket_session(cfg).await;
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    finished(&drain(&mut turn).await.unwrap());
+    assert_eq!(turn.context.recovery.accounting().attempts, 2);
+    peer.join().unwrap();
+}
+
+#[tokio::test]
+async fn rejected_oauth_grant_and_builder_errors_are_not_disconnects() {
+    struct OAuth(String);
+    #[async_trait]
+    impl AuthenticationProvider for OAuth {
+        async fn authenticate(
+            &self,
+            _: Option<&AuthenticationAttempt>,
+        ) -> Result<AuthenticationAttempt, HttpError> {
+            let response = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap()
+                .get(&self.0)
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status);
+            Err(HttpError::request(response.unwrap_err()))
+        }
+    }
+    let (endpoint, peer) = server(|listener| {
+        http(&listener, "401 Unauthorized", "");
+    });
+    for url in [endpoint.clone(), "relative".into()] {
+        let mut cfg = config(&endpoint, OpenAIResponsesTransport::Http)
+            .with_authentication_provider(OAuth(url));
+        cfg.resilience.as_mut().unwrap().max_retries = 1;
+        let mut session = socket_session(cfg).await;
+        let error = session.begin_turn(request(), None).await.err().unwrap();
+        let failure = error.provider_failure().unwrap();
+        assert_eq!(failure.reason, ProviderFailureReason::Authentication);
+        assert_eq!(failure.accounting.attempts, 0);
+    }
+    peer.join().unwrap();
+}
+
+#[tokio::test]
+async fn stored_http_post_is_not_replayed_if_headers_are_lost() {
+    let (endpoint, peer) = server(|listener| {
+        let mut connection = accept(&listener);
+        let mut prefix = [0; 5];
+        connection.read_exact(&mut prefix).unwrap();
+        assert_eq!(&prefix, b"POST ");
+        drop(connection);
+        no_connection_within(&listener, HEDGE * 2);
+    });
+    let mut cfg = config(&endpoint, OpenAIResponsesTransport::Http);
+    cfg.request_policy.store = Some(true);
+    cfg.resilience.as_mut().unwrap().max_retries = 1;
+    let mut session = socket_session(cfg).await;
+    let error = session.begin_turn(request(), None).await.err().unwrap();
+    assert_eq!(
+        error.provider_failure().unwrap().reason,
+        ProviderFailureReason::ReplayUnsafe
+    );
+    assert_eq!(error.provider_failure().unwrap().accounting.attempts, 1);
     peer.join().unwrap();
 }
 
 #[tokio::test]
 async fn opt_in_rejections_honor_private_delays_on_both_transports() {
     use agentkit_core::CancellationController;
-    use agentkit_http::HttpRetryPolicy;
+
     for transport in [
         OpenAIResponsesTransport::Http,
         OpenAIResponsesTransport::Auto,
@@ -2941,7 +2892,7 @@ async fn opt_in_rejections_honor_private_delays_on_both_transports() {
                 let (headers, _) = http(
                     &listener,
                     response,
-                    r#"{"error":{"code":"insufficient_quota", "message":"private-message"}}"#,
+                    r#"{"error":{"code":"rate_limit_exceeded", "message":"private-message"}}"#,
                 );
                 let method = if transport == OpenAIResponsesTransport::Http {
                     "POST "
@@ -2954,8 +2905,7 @@ async fn opt_in_rejections_honor_private_delays_on_both_transports() {
                 .with_transport(transport)
                 .with_websocket_no_proxy(true)
                 .with_resilience(ResilienceConfig::unbounded());
-            let client = Http::new(reqwest::Client::builder().no_proxy().build().unwrap())
-                .with_retry_policy(HttpRetryPolicy::AllRejections);
+            let client = Http::new(reqwest::Client::builder().no_proxy().build().unwrap());
             let mut session = OpenAIResponsesAdapter::with_client(config, client)
                 .start_session(SessionConfig::new("session"))
                 .await
@@ -3048,7 +2998,8 @@ fn upgrade_client_does_not_pool_rejected_keep_alive_connection_across_runtimes()
     let config = OpenAIResponsesConfig::new("test-key", "gpt-test")
         .with_endpoint(endpoint)
         .with_transport(OpenAIResponsesTransport::WebSocket)
-        .with_websocket_no_proxy(true);
+        .with_websocket_no_proxy(true)
+        .with_resilience(ResilienceConfig::no_retries());
     let client = Http::new(reqwest::Client::builder().no_proxy().build().unwrap());
     let adapter = OpenAIResponsesAdapter::with_client(config, client);
 
@@ -3126,11 +3077,7 @@ async fn continuation_checkpoint_handles_reordered_terminal_output_keys() {
     });
 
     let cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket);
-    let adapter = OpenAIResponsesAdapter::new(cfg).unwrap();
-    let mut session = adapter
-        .start_session(SessionConfig::new("session"))
-        .await
-        .unwrap();
+    let mut session = socket_session(cfg).await;
     let mut request = request();
     let mut turn = session.begin_turn(request.clone(), None).await.unwrap();
     let events = drain(&mut turn).await.unwrap();
@@ -3175,10 +3122,10 @@ fn hedge_config(endpoint: &str) -> OpenAIResponsesConfig {
     let mut cfg = stall_config(endpoint)
         .with_progress_timeouts(Some(WAIT), Some(WAIT))
         .with_hedge_delay(Some(HEDGE));
-    cfg.resilience.as_mut().unwrap().max_retries = 0;
+    cfg.resilience.as_mut().unwrap().max_retries = 1;
     cfg
 }
-async fn hedge_session(cfg: OpenAIResponsesConfig) -> OpenAIResponsesSession {
+async fn socket_session(cfg: OpenAIResponsesConfig) -> OpenAIResponsesSession {
     OpenAIResponsesAdapter::new(cfg)
         .unwrap()
         .start_session(SessionConfig::new("session"))
@@ -3210,7 +3157,7 @@ fn closed_by_client(ws: &mut Socket) {
 }
 fn retryable_hedge_config(endpoint: &str) -> OpenAIResponsesConfig {
     let mut cfg = hedge_config(endpoint);
-    cfg.resilience.as_mut().unwrap().max_retries = 1;
+    cfg.resilience.as_mut().unwrap().max_retries = 2;
     cfg
 }
 fn answered_by(events: &[ModelTurnEvent], text: &str) {
@@ -3244,6 +3191,11 @@ async fn stuck_response_is_answered_by_a_concurrent_copy_whose_socket_is_reused(
             let original = receive(&mut first);
             if accepted {
                 stuck(&mut first);
+                first
+                    .send(Message::Text(
+                        r#"{"type":"response.extension","sequence_number":3}"#.into(),
+                    ))
+                    .unwrap();
             }
             ping_for(&mut first, HEDGE / 2);
             let mut second = socket(&listener);
@@ -3256,13 +3208,13 @@ async fn stuck_response_is_answered_by_a_concurrent_copy_whose_socket_is_reused(
             answer(&mut second, "resp-next", "next");
             no_connection_within(&listener, HEDGE * 3);
         });
-        let mut session = hedge_session(hedge_config(&endpoint)).await;
+        let mut session = socket_session(hedge_config(&endpoint)).await;
         let start = Instant::now();
         let mut turn = session.begin_turn(request(), None).await.unwrap();
         answered_by(&drain(&mut turn).await.unwrap(), "copy");
         assert!(start.elapsed() >= HEDGE);
-        assert_eq!(turn.context.tracker.snapshot().attempts, 2);
-        assert_eq!(turn.context.retries, 0);
+        assert_eq!(turn.context.recovery.accounting().attempts, 2);
+        assert_eq!(turn.context.recovery.retries(), 1);
         let mut next = session.begin_turn(request(), None).await.unwrap();
         answered_by(&drain(&mut next).await.unwrap(), "next");
         peer.join().unwrap();
@@ -3294,7 +3246,7 @@ async fn quiet_original_that_answers_first_wins_and_closes_the_copy() {
         closed_by_client(&mut second);
         no_connection_within(&listener, HEDGE * 2);
     });
-    let mut session = hedge_session(hedge_config(&endpoint)).await;
+    let mut session = socket_session(hedge_config(&endpoint)).await;
     let mut turn = session.begin_turn(request(), None).await.unwrap();
     answered_by(&drain(&mut turn).await.unwrap(), "original");
     peer.join().unwrap();
@@ -3326,7 +3278,7 @@ async fn failed_copy_leaves_the_original_running() {
             no_connection_within(&listener, HEDGE * 3);
             answer(&mut first, "resp-1", "original");
         });
-        let mut session = hedge_session(hedge_config(&endpoint)).await;
+        let mut session = socket_session(hedge_config(&endpoint)).await;
         let mut turn = session.begin_turn(request(), None).await.unwrap();
         answered_by(&drain(&mut turn).await.unwrap(), "original");
         peer.join().unwrap();
@@ -3361,17 +3313,17 @@ async fn original_that_stalls_out_hands_over_to_its_waiting_copy() {
         .with_progress_timeouts(Some(STALL), Some(STALL))
         .with_hedge_delay(Some(STALL - Duration::from_millis(50)));
     cfg.resilience.as_mut().unwrap().max_retries = 1;
-    let mut session = hedge_session(cfg).await;
+    let mut session = socket_session(cfg).await;
     let mut turn = session.begin_turn(request(), None).await.unwrap();
     finished(&drain(&mut turn).await.unwrap());
-    assert_eq!(turn.context.retries, 1);
-    assert_eq!(turn.context.tracker.snapshot().attempts, 2);
+    assert_eq!(turn.context.recovery.retries(), 1);
+    assert_eq!(turn.context.recovery.accounting().attempts, 2);
     peer.join().unwrap();
 }
 
 #[tokio::test]
 async fn copies_are_opt_in_and_skip_visible_output_and_stored_requests() {
-    for case in ["default", "visible", "stored"] {
+    for case in ["default", "visible", "stored", "no_retries"] {
         let (endpoint, peer) = server(move |listener| {
             let mut ws = socket(&listener);
             receive(&mut ws);
@@ -3393,9 +3345,10 @@ async fn copies_are_opt_in_and_skip_visible_output_and_stored_requests() {
         match case {
             "default" => cfg.hedge_delay = private_config(&endpoint).hedge_delay,
             "stored" => cfg.request_policy.store = Some(true),
+            "no_retries" => cfg.resilience = Some(ResilienceConfig::no_retries()),
             _ => {}
         }
-        let mut session = hedge_session(cfg).await;
+        let mut session = socket_session(cfg).await;
         let mut turn = session.begin_turn(request(), None).await.unwrap();
         finished(&drain(&mut turn).await.unwrap());
         peer.join().unwrap();
@@ -3412,7 +3365,7 @@ async fn cancelling_closes_both_copies() {
         closed_by_client(&mut first);
         closed_by_client(&mut second);
     });
-    let mut session = hedge_session(hedge_config(&endpoint)).await;
+    let mut session = socket_session(hedge_config(&endpoint)).await;
     let controller = agentkit_core::CancellationController::new();
     let cancellation = TurnCancellation::new(controller.handle());
     let mut turn = session
@@ -3460,7 +3413,7 @@ async fn copy_past_its_own_limits_is_closed_while_the_original_runs() {
         } else {
             cfg.resilience.as_mut().unwrap().stream_idle_timeout = Some(HEDGE * 3);
         }
-        let mut session = hedge_session(cfg).await;
+        let mut session = socket_session(cfg).await;
         let mut turn = session.begin_turn(request(), None).await.unwrap();
         // The original's own ending proves that it outlived the copy.
         let error = drain(&mut turn).await.unwrap_err();
@@ -3514,7 +3467,7 @@ async fn copy_takes_over_from_a_broken_original_without_a_third_request_or_backo
         let resilience = cfg.resilience.as_mut().unwrap();
         resilience.initial_backoff = WAIT;
         resilience.max_backoff = WAIT;
-        let mut session = hedge_session(cfg).await;
+        let mut session = socket_session(cfg).await;
         let delays = Arc::new(Mutex::new(Vec::new()));
         let seen = delays.clone();
         session.set_retry_observer(Some(Arc::new(move |event: ProviderRetryEvent| {
@@ -3525,7 +3478,11 @@ async fn copy_takes_over_from_a_broken_original_without_a_third_request_or_backo
         let mut turn = session.begin_turn(request(), None).await.unwrap();
         answered_by(&drain(&mut turn).await.unwrap(), "copy");
         assert_eq!(*delays.lock().unwrap(), [Duration::ZERO]);
-        assert_eq!(turn.context.retries, 1);
+        assert_eq!(
+            turn.context.recovery.accounting().completed_backoff,
+            Duration::ZERO
+        );
+        assert_eq!(turn.context.recovery.retries(), 1);
         peer.join().unwrap();
     }
 }
@@ -3548,7 +3505,7 @@ async fn failed_copy_does_not_restart_the_originals_idle_window() {
     });
     let mut cfg = hedge_config(&endpoint);
     cfg.resilience.as_mut().unwrap().stream_idle_timeout = Some(IDLE);
-    let mut session = hedge_session(cfg).await;
+    let mut session = socket_session(cfg).await;
     let start = Instant::now();
     let mut turn = session.begin_turn(request(), None).await.unwrap();
     drain(&mut turn).await.unwrap_err();
@@ -3594,7 +3551,7 @@ async fn discarded_copy_does_not_spend_the_originals_wire_budget() {
         cfg.limits.max_wire_bytes = SUCCESS.len() * 2;
         cfg.limits.max_attempt_bytes = SUCCESS.len() * 2;
         cfg.limits.max_text_bytes = SUCCESS.len() * 2;
-        let mut session = hedge_session(cfg).await;
+        let mut session = socket_session(cfg).await;
         let mut turn = session.begin_turn(request(), None).await.unwrap();
         answered_by(&drain(&mut turn).await.unwrap(), "original");
         peer.join().unwrap();
@@ -3626,7 +3583,7 @@ async fn bytes_received_before_the_copy_was_sent_count_when_it_wins() {
     cfg.limits.max_wire_bytes = SUCCESS.len() * 2;
     cfg.limits.max_attempt_bytes = SUCCESS.len() * 2;
     cfg.limits.max_text_bytes = SUCCESS.len() * 2;
-    let mut session = hedge_session(cfg).await;
+    let mut session = socket_session(cfg).await;
     let mut turn = session.begin_turn(request(), None).await.unwrap();
     assert!(drain(&mut turn).await.is_err());
     peer.join().unwrap();
@@ -3644,11 +3601,11 @@ async fn replay_of_a_copied_turn_is_not_copied_again() {
         no_connection_within(&listener, HEDGE * 3);
         answer(&mut replay, "resp-1", "replay");
     });
-    let mut session = hedge_session(hedge_config(&endpoint)).await;
+    let mut session = socket_session(hedge_config(&endpoint)).await;
     let mut failed = session.begin_turn(request(), None).await.unwrap();
     drain(&mut failed).await.unwrap_err();
     let mut replay = session.begin_turn(request(), None).await.unwrap();
-    replay.inherit_unclassified_retries(&failed);
+    replay.inherit_hedge(&failed);
     answered_by(&drain(&mut replay).await.unwrap(), "replay");
     peer.join().unwrap();
 }
@@ -3676,7 +3633,7 @@ async fn permanent_failure_of_the_original_ends_the_turn_despite_an_open_copy() 
             closed_by_client(&mut first);
             drop((stream, second));
         });
-        let mut session = hedge_session(retryable_hedge_config(&endpoint)).await;
+        let mut session = socket_session(retryable_hedge_config(&endpoint)).await;
         let mut turn = session.begin_turn(request(), None).await.unwrap();
         let start = Instant::now();
         let error = drain(&mut turn).await.unwrap_err();
@@ -3685,7 +3642,7 @@ async fn permanent_failure_of_the_original_ends_the_turn_despite_an_open_copy() 
             UpstreamErrorKind::ContextLengthExceeded
         );
         assert!(start.elapsed() < WAIT / 2, "waited for the copy");
-        assert_eq!(turn.context.retries, 0);
+        assert_eq!(turn.context.recovery.retries(), 1);
         peer.join().unwrap();
     }
 }
@@ -3702,10 +3659,10 @@ async fn retry_of_a_turn_that_was_already_copied_is_not_copied_again() {
         no_connection_within(&listener, HEDGE * 3);
         answer(&mut retry, "resp-1", "retry");
     });
-    let mut session = hedge_session(retryable_hedge_config(&endpoint)).await;
+    let mut session = socket_session(retryable_hedge_config(&endpoint)).await;
     let mut turn = session.begin_turn(request(), None).await.unwrap();
     answered_by(&drain(&mut turn).await.unwrap(), "retry");
-    assert_eq!(turn.context.tracker.snapshot().attempts, 3);
+    assert_eq!(turn.context.recovery.accounting().attempts, 3);
     peer.join().unwrap();
 }
 
@@ -3727,7 +3684,7 @@ async fn credential_refresh_closes_the_copy_with_the_old_credentials() {
         answer(&mut refreshed, "resp-1", "refreshed");
     });
     let cfg = retryable_hedge_config(&endpoint).with_authentication_provider(RefreshAuth);
-    let mut session = hedge_session(cfg).await;
+    let mut session = socket_session(cfg).await;
     let mut turn = session.begin_turn(request(), None).await.unwrap();
     answered_by(&drain(&mut turn).await.unwrap(), "refreshed");
     peer.join().unwrap();
@@ -3742,10 +3699,10 @@ async fn abandoned_copy_upgrade_is_still_counted() {
         thread::sleep(HEDGE);
         answer(&mut first, "resp-1", "original");
     });
-    let mut session = hedge_session(hedge_config(&endpoint)).await;
+    let mut session = socket_session(hedge_config(&endpoint)).await;
     let mut turn = session.begin_turn(request(), None).await.unwrap();
     answered_by(&drain(&mut turn).await.unwrap(), "original");
-    assert_eq!(turn.context.tracker.snapshot().attempts, 2);
+    assert_eq!(turn.context.recovery.accounting().attempts, 2);
     peer.join().unwrap();
 }
 
@@ -3762,7 +3719,7 @@ async fn expired_copy_leaves_the_retry_to_a_fresh_request() {
     });
     let cfg =
         retryable_hedge_config(&endpoint).with_progress_timeouts(Some(HEDGE * 4), Some(HEDGE * 4));
-    let mut session = hedge_session(cfg).await;
+    let mut session = socket_session(cfg).await;
     let mut turn = session.begin_turn(request(), None).await.unwrap();
     assert!(
         tokio::time::timeout(HEDGE * 2, turn.next_event(None))
@@ -3772,7 +3729,7 @@ async fn expired_copy_leaves_the_retry_to_a_fresh_request() {
     // Both limits pass while nobody polls.
     tokio::time::sleep(HEDGE * 5).await;
     answered_by(&drain(&mut turn).await.unwrap(), "retry");
-    assert_eq!(turn.context.retries, 1);
+    assert_eq!(turn.context.recovery.retries(), 2);
     peer.join().unwrap();
 }
 
@@ -3788,7 +3745,7 @@ async fn dropped_polls_do_not_restart_the_originals_idle_window() {
     });
     let mut cfg = hedge_config(&endpoint);
     cfg.resilience.as_mut().unwrap().stream_idle_timeout = Some(IDLE);
-    let mut session = hedge_session(cfg).await;
+    let mut session = socket_session(cfg).await;
     let start = Instant::now();
     let mut turn = session.begin_turn(request(), None).await.unwrap();
     // The first poll lasts until the copy is open. Later ones are dropped early.
@@ -3799,6 +3756,31 @@ async fn dropped_polls_do_not_restart_the_originals_idle_window() {
     }
     assert!(start.elapsed() >= IDLE);
     peer.join().unwrap();
+}
+
+// Why each retry was scheduled.
+#[derive(Default)]
+struct Causes(Mutex<Vec<ProviderFailureReason>>);
+
+impl Causes {
+    fn seen(&self) -> Vec<ProviderFailureReason> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl RetryObserver for Causes {
+    fn on_retry_event(&self, event: ProviderRetryEvent) {
+        if let ProviderRetryEvent::Scheduled(progress) = event {
+            self.0.lock().unwrap().push(progress.reason);
+        }
+    }
+}
+
+async fn observed(cfg: OpenAIResponsesConfig) -> (OpenAIResponsesSession, Arc<Causes>) {
+    let causes = Arc::new(Causes::default());
+    let mut session = socket_session(cfg).await;
+    session.retry_observer = Some(causes.clone());
+    (session, causes)
 }
 
 // A call that closes too early, then blanks for as long as the client listens.
@@ -3830,10 +3812,10 @@ async fn runaway_tool_call_is_cut_off_and_sampled_again() {
         assert_eq!(receive(&mut second), original);
         answer(&mut second, "resp-2", "recovered");
     });
-    let mut session = hedge_session(stall_config(&endpoint)).await;
+    let (mut session, causes) = observed(stall_config(&endpoint)).await;
     let mut turn = session.begin_turn(request(), None).await.unwrap();
     answered_by(&drain(&mut turn).await.unwrap(), "recovered");
-    assert_eq!(turn.context.retries, 1);
+    assert_eq!(causes.seen(), [ProviderFailureReason::ResponseFailed]);
     peer.join().unwrap();
 }
 
@@ -3854,16 +3836,23 @@ async fn runaway_tool_call_over_http_is_sampled_again() {
                 )
             })
             .collect();
-        let (_, original) = http(&listener, "200 OK", &body);
-        let (_, retry) = http(&listener, "200 OK", SUCCESS);
+        let (first, original) = http(&listener, "200 OK", &body);
+        let (second, retry) = http(&listener, "200 OK", SUCCESS);
         assert_eq!(retry, original);
+        let key = |headers: &str| {
+            let line = headers
+                .lines()
+                .find(|line| line.to_ascii_lowercase().starts_with("idempotency-key:"));
+            line.expect("request has a key").to_owned()
+        };
+        assert_ne!(key(&first), key(&second));
     });
     let mut cfg = config(&endpoint, OpenAIResponsesTransport::Http);
     cfg.resilience = stall_config(&endpoint).resilience;
-    let mut session = hedge_session(cfg).await;
+    let (mut session, causes) = observed(cfg).await;
     let mut turn = session.begin_turn(request(), None).await.unwrap();
     finished(&drain(&mut turn).await.unwrap());
-    assert_eq!(turn.context.retries, 1);
+    assert_eq!(causes.seen(), [ProviderFailureReason::ResponseFailed]);
     peer.join().unwrap();
 }
 
@@ -3884,15 +3873,17 @@ async fn repeated_runaways_end_the_turn_despite_unbounded_retries() {
         resilience.initial_backoff = Duration::ZERO;
         resilience.max_backoff = Duration::ZERO;
         cfg.resilience = Some(resilience);
-        let mut session = hedge_session(cfg).await;
+        let (mut session, causes) = observed(cfg).await;
         let mut turn = session.begin_turn(request(), None).await.unwrap();
         let error = drain(&mut turn).await.unwrap_err();
         let failure = error.provider_failure().unwrap();
+        assert_eq!(causes.seen(), [ProviderFailureReason::ResponseFailed; 5]);
         assert_eq!(failure.reason, ProviderFailureReason::RetryExhausted);
         assert_eq!(failure.accounting.attempts, 6);
         peer.join().unwrap();
     }
 }
+
 fn socket_after_request(listener: &TcpListener) -> Socket {
     let mut ws = socket(listener);
     receive(&mut ws);

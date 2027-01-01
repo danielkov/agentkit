@@ -61,7 +61,7 @@ pub struct MistralConfig {
     pub model: String,
     /// Chat completions endpoint URL. Defaults to the Mistral production URL.
     pub base_url: String,
-    /// Optional retry and timeout policy. `None` preserves single-attempt behavior.
+    /// Retry and timeout overrides. `None` uses `ResilienceConfig::default()`.
     pub resilience: Option<ResilienceConfig>,
     /// Sampling temperature (0.0 = deterministic, higher = more creative).
     pub temperature: Option<f32>,
@@ -136,7 +136,7 @@ impl MistralConfig {
         self
     }
 
-    /// Enables request retries and timeouts.
+    /// Overrides request retries and timeouts.
     pub fn with_resilience(mut self, resilience: ResilienceConfig) -> Self {
         self.resilience = Some(resilience);
         self
@@ -338,7 +338,7 @@ impl MistralAdapter {
         self.with_authentication(Authentication::new(provider))
     }
 
-    /// Enables retry and timeout behavior.
+    /// Overrides retry and timeout settings.
     pub fn with_resilience(self, resilience: ResilienceConfig) -> Self {
         Self(self.0.with_resilience(resilience))
     }

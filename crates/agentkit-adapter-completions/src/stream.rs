@@ -935,6 +935,14 @@ impl EventTranslator {
         Ok(())
     }
 
+    pub(crate) fn has_refusal(&self) -> bool {
+        self.refusal_bytes > 0
+            || self
+                .choices
+                .values()
+                .any(|choice| choice.finish_reason_raw.as_deref() == Some("content_filter"))
+    }
+
     pub(crate) fn is_done(&self) -> bool {
         self.finished
     }

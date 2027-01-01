@@ -133,32 +133,13 @@ Anthropic is the exception: `AnthropicConfig::new(...)` sends `x-api-key`, while
 `AnthropicConfig::with_auth_token(...)` explicitly selects a bearer auth token.
 Ollama and vLLM authentication is optional.
 
-Provider resilience is also opt-in. Configs store
-`Option<agentkit_http::ResilienceConfig>` and default to `None`; call
-`.with_resilience(...)` to enable retries and timeouts. Leaving it as `None`
-preserves the existing single-attempt behavior.
-
-Resilient adapters retry every upstream failure, including quota and permission
-errors, until cancellation or a configured limit. To retry only failures the
-adapter classifies as transient, pass an HTTP handle with a narrower policy to its
-`with_client` constructor. For example, replace the OpenRouter adapter setup in the
-quick start with:
-
-```rust
-use agentkit_http::{Http, HttpRetryPolicy, ResilienceConfig};
-use agentkit_provider_openrouter::{OpenRouterAdapter, OpenRouterConfig};
-
-let config = OpenRouterConfig::from_env()?;
-let http = Http::new(reqwest::Client::new())
-    .with_retry_policy(HttpRetryPolicy::Transient);
-let adapter = OpenRouterAdapter::with_client(config, http)
-    .with_resilience(ResilienceConfig::unbounded());
-```
-
-Each attempt may incur charges.
-Use a finite retry budget or set `max_retries` to bound the retries. The policy
-does not retry raw HTTP calls, override stream replay safeguards, or turn
-credential acquisition failures into HTTP retries.
+Inference retries by default without a total deadline. Provide a cancellation
+handle, or use `.with_resilience(...)` to set `retry_budget` or `max_retries`.
+Use `ResilienceConfig::no_retries()` for one attempt. Each send can incur a charge.
+The controller never changes the model or provider. It stops when the caller's
+limit expires, replay could repeat an effect, or a named failure requires intervention.
+See [generation recovery](crates/agentkit-loop/README.md#recover-interrupted-generations)
+for partial output and replacement messages. Raw HTTP calls do not replay.
 
 ## Quick start
 

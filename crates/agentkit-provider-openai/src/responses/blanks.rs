@@ -14,43 +14,73 @@ const MAX_BLANKS_IN_STRING: usize = 64 * 1024;
 pub(super) struct BlankRun {
     length: usize,
     in_string: bool,
-    escaped: bool,
-    /// The run holds a raw control character, which is invalid inside a JSON string.
+    /// The open string holds a raw control character, which JSON does not allow.
     invalid: bool,
+    escape: Escape,
+}
+
+/// Progress through an escape sequence, which fragments can split anywhere.
+#[derive(Clone, Copy, Default)]
+enum Escape {
+    #[default]
+    None,
+    Started,
+    Unicode {
+        digits: u8,
+        value: u16,
+    },
 }
 
 impl BlankRun {
-    /// Adds a fragment and returns whether the arguments have run away.
+    /// Adds a fragment and returns whether the arguments now end in a runaway.
     pub(super) fn is_runaway(&mut self, fragment: &str) -> bool {
-        fragment.bytes().any(|byte| self.push(byte))
-    }
-
-    fn push(&mut self, byte: u8) -> bool {
-        let blank = if std::mem::take(&mut self.escaped) {
-            matches!(byte, b'n' | b'r' | b't')
-        } else if self.in_string && byte == b'\\' {
-            // Whether this is a blank depends on the next byte.
-            self.escaped = true;
-            return false;
-        } else {
-            if byte == b'"' {
-                self.in_string = !self.in_string;
-            }
-            matches!(byte, b' ' | b'\n' | b'\r' | b'\t')
-        };
-        if !blank {
-            self.length = 0;
-            self.invalid = false;
-            return false;
+        for byte in fragment.bytes() {
+            self.push(byte);
         }
-        self.length += 1;
-        self.invalid |= byte.is_ascii_control();
         let limit = if self.in_string && !self.invalid {
             MAX_BLANKS_IN_STRING
         } else {
             MAX_BLANKS
         };
         self.length > limit
+    }
+
+    fn push(&mut self, byte: u8) {
+        let blank = match std::mem::take(&mut self.escape) {
+            Escape::Started if byte == b'u' => {
+                self.escape = Escape::Unicode {
+                    digits: 0,
+                    value: 0,
+                };
+                return;
+            }
+            Escape::Started => matches!(byte, b'n' | b'r' | b't'),
+            Escape::Unicode { digits, value } if byte.is_ascii_hexdigit() => {
+                let digit = char::from(byte).to_digit(16).unwrap_or_default() as u16;
+                let value = value << 4 | digit;
+                if digits < 3 {
+                    self.escape = Escape::Unicode {
+                        digits: digits + 1,
+                        value,
+                    };
+                    return;
+                }
+                matches!(value, 0x20 | 0x09 | 0x0a | 0x0d)
+            }
+            _ if self.in_string && byte == b'\\' => {
+                self.escape = Escape::Started;
+                return;
+            }
+            _ => {
+                if byte == b'"' {
+                    self.in_string = !self.in_string;
+                    self.invalid = false;
+                }
+                self.invalid |= self.in_string && byte < 0x20;
+                matches!(byte, b' ' | b'\n' | b'\r' | b'\t')
+            }
+        };
+        self.length = if blank { self.length + 1 } else { 0 };
     }
 }
 
@@ -63,13 +93,10 @@ mod tests {
         let mut whole = BlankRun::default();
         let mut split = BlankRun::default();
         let found = whole.is_runaway(arguments);
-        let bytes = arguments
-            .char_indices()
-            .map(|(at, c)| &arguments[at..at + c.len_utf8()]);
-        assert_eq!(
-            bytes.fold(false, |hit, part| split.is_runaway(part) || hit),
-            found
-        );
+        for (at, c) in arguments.char_indices() {
+            let hit = split.is_runaway(&arguments[at..at + c.len_utf8()]);
+            assert!(at + c.len_utf8() < arguments.len() || hit == found);
+        }
         found
     }
 
@@ -93,17 +120,33 @@ mod tests {
     }
 
     #[test]
-    fn raw_line_breaks_in_an_open_string_are_a_runaway() {
-        assert!(runs_away(&format!(
-            "{{\"script\":\"return{}",
-            "\n".repeat(MAX_BLANKS + 1)
-        )));
+    fn a_string_with_raw_control_characters_gets_no_extra_room() {
+        let blanks = " ".repeat(MAX_BLANKS + 1);
+        for control in ["\n", "\t", "\u{1}"] {
+            let open = format!("{{\"script\":\"a{control}return 1{blanks}");
+            assert!(runs_away(&open), "{control:?}");
+            // The next string starts afresh.
+            let next = format!("{{\"script\":\"a{control}\",\"text\":\"{blanks}");
+            assert!(!runs_away(&next), "{control:?}");
+        }
+    }
+
+    #[test]
+    fn blanks_that_ended_within_the_fragment_are_kept() {
+        let arguments = format!("{{\"a\":{}1}}", " ".repeat(MAX_BLANKS + 1));
+        assert!(!BlankRun::default().is_runaway(&arguments));
     }
 
     #[test]
     fn long_blank_text_is_kept_until_it_is_absurd() {
-        for blank in [" ", r"\n", r"\t", r"\n  "] {
-            let length = blank.replace('\\', "").len();
+        for (blank, length) in [
+            (" ", 1),
+            (r"\n", 1),
+            (r"\t", 1),
+            (r"\n  ", 3),
+            (r"\u0020", 1),
+            (r"\u000A\u000d", 2),
+        ] {
             let text = blank.repeat(20 * 1024 / length);
             assert!(
                 !runs_away(&format!(r#"{{"text":"a{text}b","more":"{text}"}}"#)),

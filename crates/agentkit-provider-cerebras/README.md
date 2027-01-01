@@ -60,16 +60,15 @@ or `.with_authentication(...)` is shorthand for bearer authentication. Use
 files, batches, and models requests; clients returned by `.files()`,
 `.batches()`, and `.models()` use the same config.
 
-Resilience is opt-in and shared across those APIs too. `resilience` is an
-`Option<ResilienceConfig>` that defaults to `None`. Calling
-`.with_resilience(...)` enables retries and timeouts; leaving it as `None`
-preserves the existing single-attempt behavior.
+Chat requests retry by default on the same provider and model. Set a retry
+budget or send limit with `.with_resilience(...)`, or use
+`.with_resilience(ResilienceConfig::no_retries())` for a single attempt.
+Files, batches, and models still require an explicit resilience configuration
+for retries and timeouts. Unsafe file and batch operations do not retry failures.
 
 For chat streams, retries after visible output require a session configured
 with `with_response_attempt_supersession()`. On `ResponseAttemptSuperseded`,
-discard the previous attempt's partial output and usage. With
-`ResilienceConfig::unbounded()`, upstream failures retry until cancellation.
-Unsafe file and batch operations still do not retry failures.
+discard the previous attempt's partial output and usage.
 
 ## Metadata keys
 
