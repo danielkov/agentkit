@@ -128,7 +128,11 @@ impl Hedge {
         context: &mut ResponsesRequestContext,
     ) -> Option<Self> {
         match step {
-            HedgeStep::Opened(opened) => self.stage = Stage::Live(opened?),
+            HedgeStep::Opened(opened) => {
+                self.stage = Stage::Live(opened?);
+                // What the original received before the copy was sent belongs to both.
+                self.wire_bytes = context.wire_bytes;
+            }
             HedgeStep::Read(read) => {
                 let Stage::Live(attempt) = &mut self.stage else {
                     return None;

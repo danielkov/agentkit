@@ -3579,7 +3579,14 @@ async fn discarded_copy_does_not_spend_the_originals_wire_budget() {
                     ))
                     .unwrap();
             }
-            thread::sleep(HEDGE);
+            // The client answers the ping once it has read what came before, unless it
+            // has already closed the copy.
+            let _ = second.send(Message::Ping(vec![1].into()));
+            let read = second.read();
+            assert!(matches!(
+                read,
+                Ok(Message::Pong(_)) | Ok(Message::Close(_)) | Err(_)
+            ));
             answer(&mut first, "resp-1", "original");
             closed_by_client(&mut second);
         });
@@ -3592,6 +3599,58 @@ async fn discarded_copy_does_not_spend_the_originals_wire_budget() {
         answered_by(&drain(&mut turn).await.unwrap(), "original");
         peer.join().unwrap();
     }
+}
+
+#[tokio::test]
+async fn bytes_received_before_the_copy_was_sent_count_when_it_wins() {
+    let (endpoint, peer) = server(|listener| {
+        let mut first = socket(&listener);
+        receive(&mut first);
+        let stream = accept(&listener);
+        let padding = "x".repeat(SUCCESS.len() * 3 / 2);
+        first
+            .send(Message::Text(
+                json!({"type":"keepalive","padding":padding})
+                    .to_string()
+                    .into(),
+            ))
+            .unwrap();
+        first.send(Message::Ping(vec![1].into())).unwrap();
+        assert!(first.read().unwrap().is_pong());
+        let mut second = tungstenite::accept(stream).unwrap();
+        receive(&mut second);
+        answer(&mut second, "resp-copy", "copy");
+        let _ = second.read();
+    });
+    let mut cfg = hedge_config(&endpoint);
+    cfg.limits.max_wire_bytes = SUCCESS.len() * 2;
+    cfg.limits.max_attempt_bytes = SUCCESS.len() * 2;
+    cfg.limits.max_text_bytes = SUCCESS.len() * 2;
+    let mut session = hedge_session(cfg).await;
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    assert!(drain(&mut turn).await.is_err());
+    peer.join().unwrap();
+}
+
+#[tokio::test]
+async fn replay_of_a_copied_turn_is_not_copied_again() {
+    let (endpoint, peer) = server(|listener| {
+        let mut first = socket(&listener);
+        receive(&mut first);
+        http(&listener, "403 Forbidden", "");
+        drop(first);
+        let mut replay = socket(&listener);
+        receive(&mut replay);
+        no_connection_within(&listener, HEDGE * 3);
+        answer(&mut replay, "resp-1", "replay");
+    });
+    let mut session = hedge_session(hedge_config(&endpoint)).await;
+    let mut failed = session.begin_turn(request(), None).await.unwrap();
+    drain(&mut failed).await.unwrap_err();
+    let mut replay = session.begin_turn(request(), None).await.unwrap();
+    replay.inherit_unclassified_retries(&failed);
+    answered_by(&drain(&mut replay).await.unwrap(), "replay");
+    peer.join().unwrap();
 }
 
 #[tokio::test]

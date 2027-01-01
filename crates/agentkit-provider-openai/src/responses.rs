@@ -82,6 +82,8 @@ pub struct OpenAIResponsesLimits {
     /// Maximum wire bytes accepted from one response attempt.
     pub max_attempt_bytes: usize,
     /// Maximum aggregate wire bytes accepted across all attempts for one logical turn.
+    /// Bytes of a copy discarded by [`OpenAIResponsesConfig::with_hedge_delay`], or of an
+    /// original received after its winning copy was sent, do not count.
     pub max_wire_bytes: usize,
     /// Maximum request/response collection cardinality and exclusive index bound.
     pub max_items: usize,
@@ -320,8 +322,8 @@ impl OpenAIResponsesConfig {
     /// only with `store: false`.
     ///
     /// Both copies may count against usage limits, and only the winner's usage is
-    /// reported. A failed copy is ignored, and a permanent failure of the original ends
-    /// the turn. Disabled by default; use a delay below the bounds of
+    /// reported. A failed copy is ignored. If the original fails first, the copy replaces a
+    /// retry, so a failure that would not be retried ends the turn. Disabled by default; use a delay below the bounds of
     /// [`Self::with_progress_timeouts`], which still apply to each attempt.
     pub fn with_hedge_delay(mut self, delay: Option<Duration>) -> Self {
         self.hedge_delay = delay;
@@ -722,11 +724,14 @@ impl ModelTurn for OpenAIResponsesTurn {
 }
 
 impl OpenAIResponsesTurn {
-    /// Carry the private stream retry allowance across a caller-managed replay.
+    /// Carry the private stream retry allowance across a caller-managed replay,
+    /// along with whether the request was already copied by
+    /// [`OpenAIResponsesConfig::with_hedge_delay`].
     /// Call on the replacement before polling its first event, only when replaying
     /// the same logical request. Unrelated turns start with a fresh allowance.
     pub fn inherit_unclassified_retries(&mut self, previous: &Self) {
         self.unclassified_retries = self.unclassified_retries.max(previous.unclassified_retries);
+        self.hedged |= previous.hedged;
     }
 
     async fn open(
@@ -766,7 +771,7 @@ impl OpenAIResponsesTurn {
     }
 
     /// Lets an open copy take over from a failed original, in place of a retry.
-    /// The copy repeats the same request, so it cannot fix a permanent failure.
+    /// A failure that must not be retried ends the turn with or without a copy.
     async fn hand_over(
         &mut self,
         failure: &AttemptFailure,
