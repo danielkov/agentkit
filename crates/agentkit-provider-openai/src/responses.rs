@@ -32,6 +32,7 @@ use serde_json::{Map, Value, json};
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
+mod blanks;
 mod hedge;
 mod retry;
 mod websocket;
@@ -631,6 +632,9 @@ impl ModelSession for OpenAIResponsesSession {
     }
 }
 
+/// New samples a turn may request after cutting off runaway tool calls.
+const MAX_RESAMPLES: usize = 5;
+
 /// Live-streaming Responses turn.
 pub struct OpenAIResponsesTurn {
     context: ResponsesRequestContext,
@@ -638,6 +642,8 @@ pub struct OpenAIResponsesTurn {
     hedge: Option<Hedge>,
     /// One copy per turn: a retry of a copied request is not copied again.
     hedged: bool,
+    /// Responses cut off because a tool call stopped making sense.
+    runaways: usize,
     supersession_enabled: bool,
     attempt_output_emitted: bool,
     pending_reopen: bool,
@@ -739,6 +745,7 @@ impl OpenAIResponsesTurn {
             attempt: None,
             hedge: None,
             hedged: false,
+            runaways: 0,
             supersession_enabled,
             attempt_output_emitted: false,
             pending_reopen: true,
@@ -1097,8 +1104,19 @@ impl OpenAIResponsesTurn {
                 {
                     fault = fault.stop(StopReason::AlreadyCompleted);
                 }
+                let runaway = attempt.decoder.state.runaway;
+                self.runaways += usize::from(runaway);
                 if self.hand_over(&failure, fault, cancellation).await? {
                     continue;
+                }
+                if runaway {
+                    // Every sample is billed, so no policy may repeat this forever.
+                    if self.runaways > MAX_RESAMPLES {
+                        fault = fault.stop(StopReason::SendLimit);
+                    }
+                    // The same key could return the response that was just abandoned.
+                    self.context.idempotency_key =
+                        stable_idempotency_key(&self.context.idempotency_key, "resample", &[]);
                 }
                 let (delay, refresh) = self.context.decide(fault, &failure)?;
                 self.context.generation_sent = false;
@@ -4861,6 +4879,7 @@ struct OutputItemState {
     done: bool,
     argument_done: bool,
     function_arguments: Option<String>,
+    blanks: blanks::BlankRun,
     content_added: BTreeSet<u64>,
     content_done: BTreeSet<u64>,
     summary_added: BTreeSet<u64>,
@@ -4877,6 +4896,7 @@ impl OutputItemState {
             done: false,
             argument_done: false,
             function_arguments: None,
+            blanks: blanks::BlankRun::default(),
             content_added: BTreeSet::new(),
             content_done: BTreeSet::new(),
             summary_added: BTreeSet::new(),
@@ -4899,6 +4919,8 @@ struct ResponsesState {
     created: bool,
     /// The provider ended this response, whether or not its output is valid.
     completed: bool,
+    /// A tool call stopped making sense and was cut off. Only a new sample can help.
+    runaway: bool,
     terminal: bool,
     response_id: Option<String>,
     response_model: Option<String>,
@@ -4936,6 +4958,7 @@ impl ResponsesState {
             sequence: None,
             created: false,
             completed: false,
+            runaway: false,
             terminal: false,
             response_id: None,
             response_model: None,
@@ -5050,6 +5073,13 @@ impl ResponsesState {
             return Err(protocol_failure(
                 "function arguments referred to a non-call item",
             ));
+        }
+        // Checked before the size limits, which a runaway would otherwise reach first.
+        if delta.is_some_and(|delta| item.blanks.is_runaway(delta)) {
+            self.runaway = true;
+            return Err(attempt_failure(local_error(
+                ProviderFailureReason::ResponseFailed,
+            )));
         }
         let delta = bounded_text(
             delta,
@@ -7872,6 +7902,29 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
                 name == "brand_new_error"
             );
         }
+    }
+
+    #[test]
+    fn a_runaway_is_recognized_in_fragments_over_the_size_limit() {
+        let mut decoder = ResponsesSseDecoder::new("gpt-test", "session");
+        let state = &mut decoder.state;
+        state.limits.max_text_bytes = 1024;
+        state
+            .consume("response.created", &json!({"response":{"id":"r"}}))
+            .unwrap();
+        state
+            .consume(
+                "response.output_item.added",
+                &json!({"output_index":0,"item":{"id":"c","type":"function_call"}}),
+            )
+            .unwrap();
+        let kind = "response.function_call_arguments.delta";
+        assert!(
+            state
+                .consume_fast_delta(kind, None, "c", 0, 0, &" ".repeat(5000))
+                .is_err()
+        );
+        assert!(state.runaway);
     }
 
     #[test]
