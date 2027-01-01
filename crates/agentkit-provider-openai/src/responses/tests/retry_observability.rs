@@ -1607,6 +1607,14 @@ async fn stored_http_generation_is_not_replayed_on_ambiguous_delivery() {
 async fn structured_proof_required_to_stop_rejections() {
     for (status, body) in [
         (
+            StatusCode::NOT_FOUND,
+            r#"{"error":{"code":"resource_not_found"}}"#,
+        ),
+        (
+            StatusCode::OK,
+            "data: {\"type\":\"error\",\"status\":404,\"error\":{\"code\":\"resource_not_found\"}}\n\n",
+        ),
+        (
             StatusCode::TOO_MANY_REQUESTS,
             r#"{"error":{"code":"insufficient_quota"}}"#,
         ),
@@ -1882,12 +1890,15 @@ async fn recovery_respects_disabled_and_exhausted_retries() {
 async fn recovery_rejections_charge_attempt_and_aggregate_limits_before_resending() {
     let body: &'static str = std::str::from_utf8(&[b'x'; 8000]).unwrap();
     for (status, attempt, sends) in [
+        (StatusCode::NOT_FOUND, 4096, 1),
+        (StatusCode::BAD_GATEWAY, 4096, 1),
         (StatusCode::FORBIDDEN, 4096, 1),
         (StatusCode::TOO_MANY_REQUESTS, 4096, 1),
         (StatusCode::from_u16(530).unwrap(), 8192, 2),
     ] {
         let mut config =
             OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(policy(2));
+        config.request_policy.store = Some(sends == 1);
         config.limits.max_text_bytes = attempt;
         config.limits.max_attempt_bytes = attempt;
         config.limits.max_wire_bytes = 12288;

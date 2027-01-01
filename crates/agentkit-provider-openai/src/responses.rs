@@ -3650,24 +3650,17 @@ impl ResponsesRequestContext {
     }
 
     fn fault(&self, failure: &AttemptFailure, attributable: bool, rejected: bool) -> Fault {
-        let mut fault = Fault::from_error(&failure.error)
+        let mut fault = Fault::from_error(&failure.error);
+        if fault.stop_reason().is_some() {
+            return fault;
+        }
+        fault = fault
             .hint(failure.headers.as_ref().and_then(agentkit_http::retry_hint))
             .unsafe_replay(
                 self.generation_sent
                     && self.config.request_policy.store != Some(false)
                     && !rejected,
             );
-        // ChatGPT's gateway can return a bare 404 during routing changes.
-        // Structured model_not_found errors still stop in the shared controller.
-        if self.config.profile == OpenAIResponsesProfile::Public
-            && failure.error.provider_failure().is_some_and(|p| {
-                p.upstream.http_status == Some(404)
-                    && p.upstream.code == UpstreamErrorKind::Unknown
-                    && p.upstream.error_type == UpstreamErrorKind::Unknown
-            })
-        {
-            return fault.stop(StopReason::InvalidInput);
-        }
         if attributable
             && failure
                 .error
@@ -4217,14 +4210,27 @@ async fn status_failure(
                 }
                 bytes.extend_from_slice(&chunk);
             }
-            Ok(serde_json::from_slice::<Value>(&bytes).ok())
+            // A bare ChatGPT gateway 404 is not evidence of a missing model.
+            // Keep the normal classification for structured errors and streams.
+            if bytes.is_empty()
+                && status == StatusCode::NOT_FOUND
+                && config.profile == OpenAIResponsesProfile::ChatGptPrivate
+            {
+                return Ok(Some(ProviderClassification {
+                    http_status: Some(404),
+                    ..Default::default()
+                }));
+            }
+            Ok(serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .map(|value| retry::http_classification(&value, status.as_u16())))
         };
         let cap = Duration::from_secs(2);
         let timeout = remaining.map_or(cap, |time| time.min(cap));
         match attempt_with_timeout(read, Some(timeout), context.deadline.as_ref(), cancellation)
             .await
         {
-            Ok(Some(value)) => upstream = retry::http_classification(&value, status.as_u16()),
+            Ok(Some(classification)) => upstream = classification,
             Ok(None) => {}
             Err(failure)
                 if failure

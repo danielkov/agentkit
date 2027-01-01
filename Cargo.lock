@@ -373,7 +373,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-provider-openai"
-version = "0.13.1"
+version = "0.13.2"
 dependencies = [
  "agentkit-adapter-completions",
  "agentkit-core",
