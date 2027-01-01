@@ -57,6 +57,11 @@ impl Prefix {
     }
     fn project(&mut self, mut event: Event, out: &mut VecDeque<Event>) {
         use Delta::{AppendText, BeginPart};
+        // Token and cost snapshots are not part of the visible prefix.
+        if matches!(event, Event::Usage(_)) {
+            out.push_back(event);
+            return;
+        }
         if matches!(event, Event::ResponseAttemptSuperseded) {
             if !self.replace_only && self.visible.is_some() {
                 self.matched = Some(0);
@@ -350,13 +355,16 @@ mod tests {
     async fn prefix_uses_content_not_provider_ids_or_chunk_boundaries() {
         use Event::ResponseAttemptSuperseded as Reset;
         let mode = OutputDelivery::Reconcile { max_bytes: 32 };
+        let usage = || Event::Usage(Default::default());
         let input = vec![
+            usage(),
             start("a"),
             text("a", "hi 🍏"),
             Reset,
             start("b"),
             text("b", "hi"),
             Reset,
+            usage(),
             start("c"),
             text("c", "h"),
             text("c", "i 🍏!"),
@@ -366,8 +374,10 @@ mod tests {
         assert_eq!(
             collect(mode, input).await.unwrap(),
             vec![
+                usage(),
                 start("a"),
                 text("a", "hi 🍏"),
+                usage(),
                 text("a", "!"),
                 text("a", "!"),
                 end()

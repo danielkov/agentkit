@@ -162,10 +162,8 @@ fn upstream_code(value: Option<&Value>) -> UpstreamErrorKind {
 
 // Conflicting authentication/throttling/status signals do not authorize recovery.
 fn context_consistent(mut classification: ProviderClassification) -> ProviderClassification {
-    if matches!(
-        classification.http_status,
-        Some(404 | 405 | 413 | 415 | 422)
-    ) && classification.error_type == UpstreamErrorKind::Unknown
+    if matches!(classification.http_status, Some(405 | 413 | 415 | 422))
+        && classification.error_type == UpstreamErrorKind::Unknown
         && classification.code == UpstreamErrorKind::Unknown
     {
         classification.error_type = UpstreamErrorKind::InvalidRequestError;

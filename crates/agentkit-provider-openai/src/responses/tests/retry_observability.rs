@@ -1267,12 +1267,42 @@ async fn local_wire_limits_are_never_retried() {
         .with_resilience(ResilienceConfig::unbounded());
     config.limits.max_text_bytes = 4096;
     config.limits.max_attempt_bytes = 4096;
-    config.limits.max_wire_bytes = 4096;
+
     let body: &'static str = std::str::from_utf8(&[b'x'; 5000]).unwrap();
     let (mut session, _, client) = observed(config, vec![wire(StatusCode::OK, body)]).await;
     let mut turn = session.begin_turn(request(), None).await.unwrap();
-    finish(&mut turn).await.unwrap_err();
+    assert_eq!(
+        finish(&mut turn)
+            .await
+            .unwrap_err()
+            .provider_failure()
+            .unwrap()
+            .reason,
+        ProviderFailureReason::Stopped(StopReason::TransferLimit)
+    );
     assert_eq!(client.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn bare_404_is_retryable_only_on_the_private_route() {
+    let responses = vec![
+        wire(StatusCode::NOT_FOUND, ""),
+        wire(StatusCode::OK, SUCCESS),
+    ];
+    let public = OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(policy(1));
+    let (mut session, _, client) = observed(public, responses.clone()).await;
+    let error = session.begin_turn(request(), None).await.err().unwrap();
+    assert_eq!(
+        error.provider_failure().unwrap().reason,
+        ProviderFailureReason::InvalidRequest
+    );
+    assert_eq!(client.requests.lock().unwrap().len(), 1);
+    let private =
+        OpenAIResponsesConfig::chatgpt_private("gpt-test", "secret").with_resilience(policy(1));
+    let (mut session, _, client) = observed(private, responses).await;
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    finish(&mut turn).await.unwrap();
+    assert_eq!(client.requests.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -1604,7 +1634,10 @@ data: {"type":"response.failed","sequence_number":2,"response":{"error":{"code":
             StatusCode::OK,
             "data: {\"type\":\"error\",\"error\":{\"code\":\"misalignment_policy_violation\"}}\n\n",
         ),
-        (StatusCode::NOT_FOUND, ""),
+        (
+            StatusCode::NOT_FOUND,
+            r#"{"error":{"code":"model_not_found"}}"#,
+        ),
         (
             StatusCode::BAD_REQUEST,
             r#"{"error":{"type":"invalid_request_error"}}"#,
@@ -1724,7 +1757,7 @@ async fn stalled_rejection_keeps_retry_after_when_opening_deadline_expires() {
 async fn rejection_chunks_count_toward_attempt_and_wire_limits_even_above_inspection_cap() {
     let body: &'static str = std::str::from_utf8(&[b'x'; 65537]).unwrap();
     for (size, attempt, wire_limit, sends) in [
-        (8000, 4096, 12288, 2),
+        (8000, 4096, 12288, 1),
         (8000, 8192, 12288, 2),
         (65537, 70000, 90000, 2),
     ] {
@@ -1849,8 +1882,8 @@ async fn recovery_respects_disabled_and_exhausted_retries() {
 async fn recovery_rejections_charge_attempt_and_aggregate_limits_before_resending() {
     let body: &'static str = std::str::from_utf8(&[b'x'; 8000]).unwrap();
     for (status, attempt, sends) in [
-        (StatusCode::FORBIDDEN, 4096, 2),
-        (StatusCode::TOO_MANY_REQUESTS, 4096, 2),
+        (StatusCode::FORBIDDEN, 4096, 1),
+        (StatusCode::TOO_MANY_REQUESTS, 4096, 1),
         (StatusCode::from_u16(530).unwrap(), 8192, 2),
     ] {
         let mut config =

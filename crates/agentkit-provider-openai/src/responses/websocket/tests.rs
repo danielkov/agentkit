@@ -2468,7 +2468,7 @@ async fn control_and_data_frames_share_the_attempt_wire_budget() {
         } else {
             assert_eq!(
                 result.unwrap_err().provider_failure().unwrap().reason,
-                ProviderFailureReason::Stopped(StopReason::OutputIrrevocable)
+                ProviderFailureReason::Stopped(StopReason::TransferLimit)
             );
         }
         peer.join().unwrap();
@@ -2751,49 +2751,29 @@ async fn upstream_failures_resend_the_full_request_on_a_fresh_socket() {
 }
 
 #[tokio::test]
-async fn oversized_frames_stop_with_a_finite_wire_budget() {
-    let (endpoint, peer) = server(|listener| {
-        let mut ws = socket(&listener);
-        receive(&mut ws);
-        ws.send(Message::Text("x".repeat(64 * 1024).into()))
-            .unwrap();
-    });
-    let mut cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket)
-        .with_resilience(ResilienceConfig::unbounded());
-    cfg.limits.max_text_bytes = 16 * 1024;
-    cfg.limits.max_attempt_bytes = 16 * 1024;
-    cfg.limits.max_wire_bytes = 128 * 1024;
-    let mut session = socket_session(cfg).await;
-    let mut turn = session.begin_turn(request(), None).await.unwrap();
-    let error = drain(&mut turn).await.unwrap_err();
-    assert_eq!(
-        error.provider_failure().unwrap().reason,
-        ProviderFailureReason::Stopped(StopReason::TransferLimit)
-    );
-    assert_eq!(turn.context.recovery.accounting().attempts, 1);
-    peer.join().unwrap();
-}
-
-#[tokio::test]
-async fn oversized_frames_retry_on_a_fresh_socket() {
-    let (endpoint, peer) = server(|listener| {
-        let mut ws = socket(&listener);
-        receive(&mut ws);
-        ws.send(Message::Text("x".repeat(64 * 1024).into()))
-            .unwrap();
-        let mut fresh = socket(&listener);
-        receive(&mut fresh);
-        success(&mut fresh);
-    });
-    let mut cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket)
-        .with_resilience(ResilienceConfig::unbounded());
-    cfg.limits.max_text_bytes = 16 * 1024;
-    cfg.limits.max_attempt_bytes = 16 * 1024;
-    let mut session = socket_session(cfg).await;
-    let mut turn = session.begin_turn(request(), None).await.unwrap();
-    finished(&drain(&mut turn).await.unwrap());
-    assert_eq!(turn.context.recovery.accounting().attempts, 2);
-    peer.join().unwrap();
+async fn oversized_frames_stop_independently_of_the_aggregate_limit() {
+    for cap in [128 * 1024, usize::MAX] {
+        let (endpoint, peer) = server(|listener| {
+            let mut ws = socket(&listener);
+            receive(&mut ws);
+            ws.send(Message::Text("x".repeat(64 * 1024).into()))
+                .unwrap();
+        });
+        let mut cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket)
+            .with_resilience(ResilienceConfig::unbounded());
+        cfg.limits.max_text_bytes = 16 * 1024;
+        cfg.limits.max_attempt_bytes = 16 * 1024;
+        cfg.limits.max_wire_bytes = cap;
+        let mut session = socket_session(cfg).await;
+        let mut turn = session.begin_turn(request(), None).await.unwrap();
+        let error = drain(&mut turn).await.unwrap_err();
+        assert_eq!(
+            error.provider_failure().unwrap().reason,
+            ProviderFailureReason::Stopped(StopReason::TransferLimit)
+        );
+        assert_eq!(turn.context.recovery.accounting().attempts, 1);
+        peer.join().unwrap();
+    }
 }
 
 #[tokio::test]

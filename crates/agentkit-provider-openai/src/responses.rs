@@ -3639,6 +3639,17 @@ impl ResponsesRequestContext {
                     && self.config.request_policy.store != Some(false)
                     && !rejected,
             );
+        // ChatGPT's gateway can return a bare 404 during routing changes.
+        // Structured model_not_found errors still stop in the shared controller.
+        if self.config.profile == OpenAIResponsesProfile::Public
+            && failure.error.provider_failure().is_some_and(|p| {
+                p.upstream.http_status == Some(404)
+                    && p.upstream.code == UpstreamErrorKind::Unknown
+                    && p.upstream.error_type == UpstreamErrorKind::Unknown
+            })
+        {
+            return fault.stop(StopReason::InvalidInput);
+        }
         if attributable
             && failure
                 .error
@@ -3750,12 +3761,7 @@ impl LiveAttempt {
         let max_wire_bytes = context.config.limits.max_wire_bytes;
         match chunk {
             // Tungstenite discards fragments without reporting how many bytes arrived.
-            LiveChunk::Oversized if max_wire_bytes != DEFAULT_MAX_WIRE_BYTES => {
-                Err(attempt_failure(StopReason::TransferLimit.error()))
-            }
-            LiveChunk::Oversized => Err(protocol_failure(
-                "Responses WebSocket message exceeds byte limit",
-            )),
+            LiveChunk::Oversized => Err(attempt_failure(StopReason::TransferLimit.error())),
             // Receiving a control frame starts a new idle window, but does not
             // advance the decoder or reset an explicitly configured progress gap.
             LiveChunk::Heartbeat(bytes) => {
@@ -4186,9 +4192,7 @@ async fn status_failure(
                 )?;
                 let total = bytes.len().saturating_add(chunk.len());
                 if total > config.limits.max_attempt_bytes {
-                    return Err(protocol_failure(
-                        "Responses rejection exceeds configured attempt byte limit",
-                    ));
+                    return Err(attempt_failure(StopReason::TransferLimit.error()));
                 }
                 if total > 64 * 1024 {
                     return Ok(None);
@@ -4342,9 +4346,7 @@ impl ResponsesSseDecoder {
     fn push(&mut self, bytes: &[u8]) -> Result<(), AttemptFailure> {
         self.received = self.received.saturating_add(bytes.len());
         if self.received > self.max_attempt_bytes {
-            return Err(protocol_failure(
-                "Responses SSE attempt exceeds configured byte limit",
-            ));
+            return Err(attempt_failure(StopReason::TransferLimit.error()));
         }
         if self.buffer_start == self.buffer.len() {
             self.buffer.clear();
@@ -4453,9 +4455,7 @@ impl ResponsesSseDecoder {
     fn charge_websocket_bytes(&mut self, bytes: usize) -> Result<(), AttemptFailure> {
         self.received = self.received.saturating_add(bytes);
         if self.received > self.max_attempt_bytes {
-            return Err(protocol_failure(
-                "Responses WebSocket attempt exceeds byte limit",
-            ));
+            return Err(attempt_failure(StopReason::TransferLimit.error()));
         }
         Ok(())
     }
