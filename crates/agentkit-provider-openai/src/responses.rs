@@ -315,12 +315,14 @@ impl OpenAIResponsesConfig {
     /// The copy uses its own connection while the original keeps running, because a
     /// stuck response cannot be told apart from a model that is reasoning quietly.
     /// The first one to advance answers the turn and the other is closed, so choose a
-    /// delay above the longest quiet period the model normally needs. Each response is
-    /// copied at most once, only before it has any output and only with `store: false`.
+    /// delay above the longest quiet period the model normally needs. Each turn is
+    /// copied at most once, including its retries, only before it has any output and
+    /// only with `store: false`.
     ///
     /// Both copies may count against usage limits, and only the winner's usage is
-    /// reported. A failed copy is ignored. Disabled by default; use a delay below the
-    /// bounds of [`Self::with_progress_timeouts`], which still apply to each attempt.
+    /// reported. A failed copy is ignored, and a permanent failure of the original ends
+    /// the turn. Disabled by default; use a delay below the bounds of
+    /// [`Self::with_progress_timeouts`], which still apply to each attempt.
     pub fn with_hedge_delay(mut self, delay: Option<Duration>) -> Self {
         self.hedge_delay = delay;
         self
@@ -635,6 +637,8 @@ pub struct OpenAIResponsesTurn {
     context: ResponsesRequestContext,
     attempt: Option<LiveAttempt>,
     hedge: Option<Hedge>,
+    /// One copy per turn: a retry of a copied request is not copied again.
+    hedged: bool,
     supersession_enabled: bool,
     attempt_output_emitted: bool,
     unclassified_retries: usize,
@@ -734,6 +738,7 @@ impl OpenAIResponsesTurn {
             context,
             attempt: None,
             hedge: None,
+            hedged: false,
             supersession_enabled,
             attempt_output_emitted: false,
             unclassified_retries: 0,
@@ -761,6 +766,7 @@ impl OpenAIResponsesTurn {
     }
 
     /// Lets an open copy take over from a failed original, in place of a retry.
+    /// The copy repeats the same request, so it cannot fix a permanent failure.
     async fn hand_over(
         &mut self,
         failure: &AttemptFailure,
@@ -781,6 +787,7 @@ impl OpenAIResponsesTurn {
             .provider_failure()
             .is_some_and(|provider| rejects_credential(provider.upstream));
         if rejected
+            || !failure.retryable
             || matches!(*failure.error, LoopError::Cancelled)
             || self.context.retries >= max_retries
             || deadline_remaining(self.context.deadline.as_ref()).is_err()
@@ -952,11 +959,11 @@ impl OpenAIResponsesTurn {
                 let mut hedge_due = None;
                 if hedge::original_advanced(attempt) {
                     self.hedge = None;
-                } else if self.hedge.is_none() {
+                } else if !self.hedged {
                     hedge_due = Hedge::due(&self.context, attempt);
                     if hedge_due.is_some_and(|due| due.is_zero()) {
                         hedge_due = None;
-                        attempt.hedged = true;
+                        self.hedged = true;
                         self.hedge = Some(Hedge::open(&self.context)?);
                     }
                 }
@@ -1093,9 +1100,6 @@ impl OpenAIResponsesTurn {
                     return Err(local_error(ProviderFailureReason::ReplayUnsafe));
                 }
                 self.context.note_failure(&failure)?;
-                if self.hand_over(&failure, cancellation).await? {
-                    continue;
-                }
                 let websocket = self
                     .attempt
                     .as_ref()
@@ -1127,6 +1131,9 @@ impl OpenAIResponsesTurn {
                             && (failure.retryable
                                 || self.context.config.profile == OpenAIResponsesProfile::Public);
                     }
+                }
+                if self.hand_over(&failure, cancellation).await? {
+                    continue;
                 }
                 // Retry transient failures on a fresh socket with the authoritative
                 // full request, even when the error cannot be correlated. Correlation
@@ -3753,16 +3760,14 @@ fn charge_wire_bytes(
     count: usize,
     limit: usize,
 ) -> Result<(), AttemptFailure> {
-    let total = wire_bytes
+    *wire_bytes = wire_bytes
         .checked_add(count)
         .ok_or_else(|| local_failure("Responses wire-byte count overflowed"))?;
-    if total > limit {
+    if *wire_bytes > limit {
         return Err(local_failure(
             "Responses logical turn exceeds configured wire-byte limit",
         ));
     }
-    // A rejected frame is not charged: a discarded copy must not spend the original's budget.
-    *wire_bytes = total;
     Ok(())
 }
 
@@ -3840,7 +3845,6 @@ struct LiveAttempt {
     progress_at: Instant,
     /// Start of the current idle window, when reading was interrupted within it.
     idle_from: Option<Instant>,
-    hedged: bool,
 }
 
 impl LiveAttempt {
@@ -3860,7 +3864,6 @@ impl LiveAttempt {
             progress: 0,
             progress_at: Instant::now(),
             idle_from: None,
-            hedged: false,
         }
     }
 

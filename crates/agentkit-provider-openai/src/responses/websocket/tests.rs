@@ -3559,32 +3559,94 @@ async fn failed_copy_does_not_restart_the_originals_idle_window() {
 
 #[tokio::test]
 async fn discarded_copy_does_not_spend_the_originals_wire_budget() {
+    // Accepted frames that leave too little for the original, then a rejected one.
+    for sizes in [
+        vec![SUCCESS.len() * 3 / 2],
+        vec![SUCCESS.len() / 2, SUCCESS.len() * 19 / 10],
+    ] {
+        let (endpoint, peer) = server(move |listener| {
+            let mut first = socket(&listener);
+            receive(&mut first);
+            let mut second = socket(&listener);
+            receive(&mut second);
+            for size in sizes {
+                let padding = "x".repeat(size);
+                second
+                    .send(Message::Text(
+                        json!({"type":"keepalive","padding":padding})
+                            .to_string()
+                            .into(),
+                    ))
+                    .unwrap();
+            }
+            thread::sleep(HEDGE);
+            answer(&mut first, "resp-1", "original");
+            closed_by_client(&mut second);
+        });
+        let mut cfg = hedge_config(&endpoint);
+        cfg.limits.max_wire_bytes = SUCCESS.len() * 2;
+        cfg.limits.max_attempt_bytes = SUCCESS.len() * 2;
+        cfg.limits.max_text_bytes = SUCCESS.len() * 2;
+        let mut session = hedge_session(cfg).await;
+        let mut turn = session.begin_turn(request(), None).await.unwrap();
+        answered_by(&drain(&mut turn).await.unwrap(), "original");
+        peer.join().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn permanent_failure_of_the_original_ends_the_turn_despite_an_open_copy() {
+    for pending in [false, true] {
+        let (endpoint, peer) = server(move |listener| {
+            let mut first = socket(&listener);
+            receive(&mut first);
+            let stream = accept(&listener);
+            let second = (!pending).then(|| {
+                let mut second = tungstenite::accept(stream.try_clone().unwrap()).unwrap();
+                receive(&mut second);
+                stuck(&mut second);
+                second
+            });
+            thread::sleep(HEDGE / 2);
+            first
+                .send(Message::Text(
+                    r#"{"type":"error","error":{"code":"context_length_exceeded"}}"#.into(),
+                ))
+                .unwrap();
+            // The copy stays silent for as long as the client is willing to wait.
+            closed_by_client(&mut first);
+            drop((stream, second));
+        });
+        let mut session = hedge_session(retryable_hedge_config(&endpoint)).await;
+        let mut turn = session.begin_turn(request(), None).await.unwrap();
+        let start = Instant::now();
+        let error = drain(&mut turn).await.unwrap_err();
+        assert_eq!(
+            error.provider_failure().unwrap().upstream.code,
+            UpstreamErrorKind::ContextLengthExceeded
+        );
+        assert!(start.elapsed() < WAIT / 2, "waited for the copy");
+        assert_eq!(turn.context.retries, 0);
+        peer.join().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn retry_of_a_turn_that_was_already_copied_is_not_copied_again() {
     let (endpoint, peer) = server(|listener| {
         let mut first = socket(&listener);
         receive(&mut first);
-        let mut second = socket(&listener);
-        receive(&mut second);
-        // Each frame fits, but together they exceed the turn's budget.
-        for size in [SUCCESS.len() / 2, SUCCESS.len() * 19 / 10] {
-            let padding = "x".repeat(size);
-            second
-                .send(Message::Text(
-                    json!({"type":"keepalive","padding":padding})
-                        .to_string()
-                        .into(),
-                ))
-                .unwrap();
-        }
-        closed_by_client(&mut second);
-        answer(&mut first, "resp-1", "original");
+        http(&listener, "403 Forbidden", "");
+        drop(first);
+        let mut retry = socket(&listener);
+        receive(&mut retry);
+        no_connection_within(&listener, HEDGE * 3);
+        answer(&mut retry, "resp-1", "retry");
     });
-    let mut cfg = hedge_config(&endpoint);
-    cfg.limits.max_wire_bytes = SUCCESS.len() * 2;
-    cfg.limits.max_attempt_bytes = SUCCESS.len() * 2;
-    cfg.limits.max_text_bytes = SUCCESS.len() * 2;
-    let mut session = hedge_session(cfg).await;
+    let mut session = hedge_session(retryable_hedge_config(&endpoint)).await;
     let mut turn = session.begin_turn(request(), None).await.unwrap();
-    answered_by(&drain(&mut turn).await.unwrap(), "original");
+    answered_by(&drain(&mut turn).await.unwrap(), "retry");
+    assert_eq!(turn.context.tracker.snapshot().attempts, 3);
     peer.join().unwrap();
 }
 
