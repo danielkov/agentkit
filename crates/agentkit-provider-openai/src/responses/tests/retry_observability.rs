@@ -1285,24 +1285,26 @@ async fn local_wire_limits_are_never_retried() {
 
 #[tokio::test]
 async fn bare_404_is_retryable_only_on_the_private_route() {
-    let responses = vec![
-        wire(StatusCode::NOT_FOUND, ""),
-        wire(StatusCode::OK, SUCCESS),
-    ];
-    let public = OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(policy(1));
-    let (mut session, _, client) = observed(public, responses.clone()).await;
-    let error = session.begin_turn(request(), None).await.err().unwrap();
-    assert_eq!(
-        error.provider_failure().unwrap().reason,
-        ProviderFailureReason::InvalidRequest
-    );
-    assert_eq!(client.requests.lock().unwrap().len(), 1);
-    let private =
-        OpenAIResponsesConfig::chatgpt_private("gpt-test", "secret").with_resilience(policy(1));
-    let (mut session, _, client) = observed(private, responses).await;
-    let mut turn = session.begin_turn(request(), None).await.unwrap();
-    finish(&mut turn).await.unwrap();
-    assert_eq!(client.requests.lock().unwrap().len(), 2);
+    for body in ["", "404 page not found\n", "{}"] {
+        let responses = vec![
+            wire(StatusCode::NOT_FOUND, body),
+            wire(StatusCode::OK, SUCCESS),
+        ];
+        let public = OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(policy(1));
+        let (mut session, _, client) = observed(public, responses.clone()).await;
+        let error = session.begin_turn(request(), None).await.err().unwrap();
+        assert_eq!(
+            error.provider_failure().unwrap().reason,
+            ProviderFailureReason::InvalidRequest
+        );
+        assert_eq!(client.requests.lock().unwrap().len(), 1);
+        let private =
+            OpenAIResponsesConfig::chatgpt_private("gpt-test", "secret").with_resilience(policy(1));
+        let (mut session, _, client) = observed(private, responses).await;
+        let mut turn = session.begin_turn(request(), None).await.unwrap();
+        finish(&mut turn).await.unwrap();
+        assert_eq!(client.requests.lock().unwrap().len(), 2);
+    }
 }
 
 #[tokio::test]

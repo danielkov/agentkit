@@ -4190,7 +4190,18 @@ async fn status_failure(
     cancellation: Option<&TurnCancellation>,
 ) -> AttemptFailure {
     let config = &context.config;
-    let mut upstream = retry::http_classification(&Value::Null, status.as_u16());
+    // Private gateways can return empty, plain-text or unreadable 404s.
+    // Only a structured rejection supplies evidence beyond the routing status.
+    let private_404 =
+        status == StatusCode::NOT_FOUND && config.profile == OpenAIResponsesProfile::ChatGptPrivate;
+    let mut upstream = if private_404 {
+        ProviderClassification {
+            http_status: Some(404),
+            ..Default::default()
+        }
+    } else {
+        retry::http_classification(&Value::Null, status.as_u16())
+    };
     {
         let read = async {
             let mut bytes = Zeroizing::new(Vec::new());
@@ -4210,27 +4221,16 @@ async fn status_failure(
                 }
                 bytes.extend_from_slice(&chunk);
             }
-            // A bare ChatGPT gateway 404 is not evidence of a missing model.
-            // Keep the normal classification for structured errors and streams.
-            if bytes.is_empty()
-                && status == StatusCode::NOT_FOUND
-                && config.profile == OpenAIResponsesProfile::ChatGptPrivate
-            {
-                return Ok(Some(ProviderClassification {
-                    http_status: Some(404),
-                    ..Default::default()
-                }));
-            }
             Ok(serde_json::from_slice::<Value>(&bytes)
                 .ok()
-                .map(|value| retry::http_classification(&value, status.as_u16())))
+                .filter(|value| !private_404 || value.get("error").is_some_and(Value::is_object)))
         };
         let cap = Duration::from_secs(2);
         let timeout = remaining.map_or(cap, |time| time.min(cap));
         match attempt_with_timeout(read, Some(timeout), context.deadline.as_ref(), cancellation)
             .await
         {
-            Ok(Some(classification)) => upstream = classification,
+            Ok(Some(value)) => upstream = retry::http_classification(&value, status.as_u16()),
             Ok(None) => {}
             Err(failure)
                 if failure
