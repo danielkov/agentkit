@@ -169,9 +169,11 @@ A stuck response and a model that reasons quietly look alike, so a progress boun
 to be generous. `with_hedge_delay` recovers sooner: when a WebSocket response has
 produced nothing for the given delay, the adapter sends the same request on a second
 connection and keeps the first one open. The first to advance past `response.created`
-answers the turn and the other is closed. Each response is copied at most once, only
-with `store: false`. Both copies may count against usage limits, but only the winner's
-usage is reported.
+answers the turn and the other is closed. Each turn is copied at most once, including
+its retries, and only with `store: false`. If the original fails first, the copy replaces
+a retry, so a failure that would not be retried ends the turn. The loser's bytes do not
+count towards the aggregate wire bound. Both copies may count against usage limits, but
+only the winner's usage is reported.
 
 After an HTTP terminal event, the adapter validates trailing frames and waits for
 EOF for at most 30 seconds, subject to any shorter configured deadlines. Comments

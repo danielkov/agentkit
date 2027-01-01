@@ -12,6 +12,8 @@ const ACCEPTED: u64 = 1;
 pub(super) struct Hedge {
     /// Private to this copy until it wins, so a losing one cannot change the turn's state.
     turn_state: Arc<Mutex<Option<HeaderValue>>>,
+    /// The turn's wire bytes as if this copy were its only attempt since it was sent.
+    wire_bytes: usize,
     stage: Stage,
 }
 
@@ -35,8 +37,7 @@ impl Hedge {
         attempt: &LiveAttempt,
     ) -> Option<Duration> {
         let delay = context.config.hedge_delay?;
-        (!attempt.hedged
-            && attempt.progress <= ACCEPTED
+        (attempt.progress <= ACCEPTED
             && matches!(attempt.body, LiveBody::WebSocket(_))
             && context.config.request_policy.store == Some(false))
         .then(|| delay.saturating_sub(attempt.progress_at.elapsed()))
@@ -66,7 +67,7 @@ impl Hedge {
             deadline: context.deadline.clone(),
             retries: context.retries,
             refreshed: context.refreshed,
-            wire_bytes: 0,
+            wire_bytes: context.wire_bytes,
             tracker: context.tracker.for_copy(),
             websocket: Some(websocket::Lease::checkout(Arc::default())?),
             websocket_sent: false,
@@ -93,13 +94,12 @@ impl Hedge {
                 attempt.deadline = deadline;
                 attempt.progress_at = opened_at;
                 attempt.idle_from = Some(Instant::now());
-                // Neither response of a race gets another copy.
-                attempt.hedged = true;
                 Box::new(attempt)
             })
         };
         Ok(Self {
             turn_state,
+            wire_bytes: context.wire_bytes,
             stage: Stage::Opening(Box::pin(opening)),
         })
     }
@@ -128,12 +128,20 @@ impl Hedge {
         context: &mut ResponsesRequestContext,
     ) -> Option<Self> {
         match step {
-            HedgeStep::Opened(opened) => self.stage = Stage::Live(opened?),
+            HedgeStep::Opened(opened) => {
+                self.stage = Stage::Live(opened?);
+                // What the original received before the copy was sent belongs to both.
+                self.wire_bytes = context.wire_bytes;
+            }
             HedgeStep::Read(read) => {
                 let Stage::Live(attempt) = &mut self.stage else {
                     return None;
                 };
-                attempt.receive(read.ok()??, context).ok()?;
+                let chunk = read.ok()??;
+                std::mem::swap(&mut context.wire_bytes, &mut self.wire_bytes);
+                let received = attempt.receive(chunk, context);
+                std::mem::swap(&mut context.wire_bytes, &mut self.wire_bytes);
+                received.ok()?;
                 attempt.idle_from = Some(Instant::now());
                 // Date any progress now, not when the winner is next read.
                 attempt.stall_remaining(&context.config);
@@ -170,6 +178,7 @@ impl Hedge {
         let state = self.turn_state.lock().map_err(|_| protocol())?.clone();
         *context.turn_state.lock().map_err(|_| protocol())? = state;
         attempt.decoder.state.turn_state = context.turn_state.clone();
+        context.wire_bytes = self.wire_bytes;
         context.websocket_sent = true;
         Ok(*attempt)
     }
