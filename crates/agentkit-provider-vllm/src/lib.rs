@@ -63,7 +63,7 @@ pub struct VllmConfig {
     pub base_url: String,
     /// Optional authentication for servers that enforce it. Strings become bearer authentication.
     pub authentication: Option<Authentication>,
-    /// Optional retry and timeout policy. `None` preserves single-attempt behavior.
+    /// Retry and timeout overrides. `None` uses `ResilienceConfig::default()`.
     pub resilience: Option<ResilienceConfig>,
     /// Sampling temperature (0.0 = deterministic, higher = more creative).
     pub temperature: Option<f32>,
@@ -142,7 +142,7 @@ impl VllmConfig {
         self.with_authentication(key)
     }
 
-    /// Enables request retries and timeouts.
+    /// Overrides request retries and timeouts.
     pub fn with_resilience(mut self, resilience: ResilienceConfig) -> Self {
         self.resilience = Some(resilience);
         self
@@ -339,7 +339,7 @@ impl VllmAdapter {
         self.with_authentication(Authentication::new(provider))
     }
 
-    /// Enables retry and timeout behavior.
+    /// Overrides retry and timeout settings.
     pub fn with_resilience(self, resilience: ResilienceConfig) -> Self {
         Self(self.0.with_resilience(resilience))
     }

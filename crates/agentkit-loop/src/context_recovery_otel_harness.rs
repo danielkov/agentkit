@@ -17,6 +17,7 @@ struct RecoveryOtelMutator;
 
 fn context_rejection() -> LoopError {
     LoopError::ProviderFailure(Box::new(agentkit_loop::ProviderFailure {
+        recovery_complete: false,
         route: agentkit_loop::ProviderRoute::Unknown,
         reason: agentkit_loop::ProviderFailureReason::InvalidRequest,
         last_attempt_reason: None,

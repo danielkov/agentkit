@@ -322,6 +322,10 @@ impl EventTranslator {
         }
     }
 
+    pub(crate) fn refused(&self) -> bool {
+        self.stop_reason.as_deref() == Some("refusal")
+    }
+
     /// Returns true once the translator has emitted its terminal `Finished`
     /// event and no further events should be dispatched.
     pub(crate) fn is_done(&self) -> bool {

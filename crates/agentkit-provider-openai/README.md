@@ -48,14 +48,18 @@ Custom providers that need Responses continuation replay must attach a stable,
 non-secret credential identity or generation with
 `AuthenticationAttempt::with_binding`. If a reactive refresh changes that
 binding, the adapter fails rather than sending the already encoded, binding-bound
-body. Resilience is stored as `Option<ResilienceConfig>` and defaults to
-`None`. Calling `.with_resilience(...)` configures retries and timeouts; leaving
-it as `None` preserves the existing single-attempt behavior for transient
-transport/status/stream failures (the one permitted 401 refresh remains part
-of authentication).
+body. Inference retries by default, with no aggregate transfer or wall-clock
+limit. Use `.with_resilience(ResilienceConfig::no_retries())` for a single
+attempt, or set explicit backoff, timeout and retry limits. An explicit
+`max_wire_bytes` stops the turn with `TransferLimit` when exceeded. A malformed
+or oversized individual attempt can retry when replay is safe. With a finite
+wire limit, an oversized WebSocket message stops the turn because the socket
+cannot report how many bytes it discarded.
 
 Responses retries reuse one clone-cheap serialized request body and a
-body-bound idempotency key. Events stream as soon as they are decoded. A failed
+body-bound idempotency key. With storage enabled or unspecified, the adapter
+stops after ambiguous delivery over HTTP or WebSocket: the provider may already
+have stored a response. Events stream as soon as they are decoded. A failed
 attempt is replayed automatically only before its first event becomes visible.
 After visible output, replay is disabled unless the upstream consumer explicitly
 calls `SessionConfig::with_response_attempt_supersession()`. On a visible-attempt
@@ -64,20 +68,19 @@ failed attempt's events and before replacement output; the loop forwards it as
 `AgentEvent::ResponseAttemptSuperseded`. Consumers must discard every delta, tool
 call, usage update, and reconstruction state from that preceding attempt.
 
-`ResilienceConfig::unbounded()` removes the logical Responses deadline while
-retaining cancellation, idle timeouts, and any configured attempt timeout or retry
-count limit. It retries disconnects (including EOF before `response.created`)
-and every other upstream failure, whatever its status, type or code. Context
-overflows, local limits and unsafe replays still stop the request.
+Unbounded retries still honor cancellation and idle timeouts. Disconnects,
+including EOF before `response.created`, can be retried. After repeated failures
+the built-in HTTP client opens a fresh connection. Custom HTTP clients retain
+control over connection pooling.
 
 Responses default to a 32 MiB serialized request limit, 16 MiB per
-attempt, and 64 MiB aggregate wire limit across retries. Requests and responses
+attempt, and no aggregate wire limit across retries. Requests and responses
 also default to at most 100,000 collection items/indexes and 8 MiB per text,
 reasoning, ciphertext, or media field. SSE and normalized event traffic is bounded
 by the response byte limits rather than this collection-cardinality limit. Override
 these with `OpenAIResponsesLimits` and
 `.with_limits(...)`; for example, a host can set `max_items` to `10_000` and
-`max_text_bytes` to `1024 * 1024` while retaining the default aggregate bounds.
+`max_text_bytes` to `1024 * 1024` without changing the aggregate limit.
 Limits must be non-zero; the per-field bound must fit both request and attempt
 bounds, and the per-attempt bound must fit the aggregate wire bound.
 
@@ -122,7 +125,7 @@ force a new connection; a 401 can refresh once only if the binding is unchanged.
 
 WebSocket retries are intentionally more conservative than HTTP retries:
 
-- Handshake status failures use the configured retry policy and observer.
+- Handshake failures use the same recovery controller as HTTP and in-stream failures.
 - A wrapped HTTP error before `response.created` (and before visible output)
   may reconnect and retry only on a fresh socket. On reused sockets, errors lack
   reliable request correlation and may belong to a previous turn, so they
@@ -137,9 +140,9 @@ WebSocket retries are intentionally more conservative than HTTP retries:
 - Any other upstream failure on the socket is resent the same way when
   `store: false`: `response.failed`, wrapped errors with any status or code
   (including the 60-minute `websocket_connection_limit_reached`), any close code,
-  and malformed or inconsistent frames. Only the resilience config limits these
-  retries. Context overflows and configured byte limits are not retried.
-  `HttpRetryPolicy::Transient` restores retries of recognized transient errors only.
+  and malformed or inconsistent frames. Context overflows go to context repair.
+  Structured policy, access and quota failures can stop recovery, while a generic
+  HTTP status alone does not prove that another attempt will fail.
 - After visible output, these resends happen only when the consumer opts into
   response-attempt supersession, exactly as for HTTP: the adapter emits
   `ModelTurnEvent::ResponseAttemptSuperseded` before the replacement attempt.
@@ -161,17 +164,18 @@ Neither transport requires model output on a schedule. Authentication and stream
 setup default to a 120-second timeout. Once open, the idle timer (300 seconds by
 default) resets on incoming data, including SSE comments, keepalives and WebSocket ping
 or pong frames. To additionally bound the time to the first progress event or
-between events, opt into `with_progress_timeouts`. Only `response.*` events other
-than `response.queued`, `response.in_progress` and `response.metadata` count as
-progress for those optional bounds.
+between events, opt into `with_progress_timeouts`. Only accepted response transitions and
+nonempty deltas advance those timers. Empty deltas, metadata, queued and
+in-progress notifications, and unknown frames do not.
 
 A stuck response and a model that reasons quietly look alike, so a progress bound has
 to be generous. `with_hedge_delay` recovers sooner: when a WebSocket response has
 produced nothing for the given delay, the adapter sends the same request on a second
 connection and keeps the first one open. The first to advance past `response.created`
 answers the turn and the other is closed. Each turn is copied at most once, including
-its retries, and only with `store: false`. If the original fails first, the copy replaces
-a retry, so a failure that would not be retried ends the turn. The loser's bytes do not
+its retries, and only with `store: false`. A copy consumes one retry slot, so
+`no_retries()` disables it. If the original fails with a recoverable error, the
+copy can take over without backoff or another retry slot. The loser's bytes do not
 count towards the aggregate wire bound. Both copies may count against usage limits, but
 only the winner's usage is reported.
 
@@ -215,8 +219,8 @@ resilience retry budget**. Recovery requires the documented 400
 `invalid_request_error` message naming the exact predecessor sent by this request
 (`Previous response with id '<id>' not found.`). Code-only errors, older IDs and changed
 message formats cannot be correlated on a reused socket; they are resent only as
-ordinary upstream failures, which requires `store: false`. Set `with_resilience` with `max_retries >= 1` to allow
-this recovery. The full retry has no previous ID, so this special recovery cannot
+ordinary upstream failures, which requires `store: false`. This recovery requires
+at least one available retry. The full retry has no previous ID, so this special recovery cannot
 repeat. This recovery never replays accepted responses, visible output, or ambiguous
 sends/disconnects. Recovery uses the existing retry observations and deadline budget.
 
@@ -271,8 +275,8 @@ budget-expired wait is not counted as completed.
 
 Responses model-session failures use `LoopError::ProviderFailure`;
 `LoopError::provider_failure()` exposes the typed payload without string parsing.
-`reason` distinguishes retry-count exhaustion, logical budget expiry, disabled
-retry, unsafe replay after output, authentication, and protocol/transport failure.
+`reason` distinguishes retry-count exhaustion, logical budget expiry,
+unsafe replay after output, authentication, and protocol/transport failure.
 `last_attempt_reason` retains the failed attempt category, such as attempt/idle
 timeout, across a local exhaustion/budget stop. The last source response's
 `upstream` classification survives local stops and authentication refresh failures.

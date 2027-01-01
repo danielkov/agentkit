@@ -574,7 +574,7 @@ pub(super) async fn send(
         connection.auth_headers == *context.auth.headers()
             && connection.binding.as_deref() == context.auth.binding()
     }) {
-        context.tracker.count_send();
+        context.recovery.started_attempt();
         connection
     } else {
         let Some(connection) = connect(context, headers, http_cause).await? else {
@@ -603,7 +603,7 @@ pub(super) async fn send(
     let request_text = std::str::from_utf8(&request)
         .map_err(|_| local_failure("could not serialize WebSocket request"))?;
     // Once send is polled, delivery is ambiguous. The caller checks replay policy.
-    context.websocket_sent = true;
+    context.generation_sent = true;
     run_bounded_http(
         async {
             *http_cause = None;
@@ -618,7 +618,7 @@ pub(super) async fn send(
         "WebSocket send",
     )
     .await
-    .map_err(|e| nonretryable(http_loop_error(e)))?;
+    .map_err(|e| attempt_failure(http_loop_error(e)))?;
     Ok(Some(LiveAttempt::new(
         LiveBody::WebSocket(connection),
         TruncatedStreamDetector::from_headers(&HeaderMap::new()),
@@ -812,9 +812,9 @@ async fn connect(
     let client =
         websocket_upgrade_client(&context.websocket_client, context.config.websocket_no_proxy)?;
     deadline_remaining(context.deadline.as_ref())
-        .map_err(|error| nonretryable(http_loop_error(error)))?;
+        .map_err(|error| attempt_failure(http_loop_error(error)))?;
     *http_cause = None;
-    context.tracker.count_send();
+    context.recovery.started_attempt();
     // HTTP/1 upgrade on https uses reqwest's existing rustls trust/proxy stack;
     // it is the same wire operation as connecting to the corresponding wss URL.
     let response = client
@@ -825,6 +825,7 @@ async fn connect(
         .map_err(|error| transport_failure(HttpError::request(error)))?;
     let status = response.status();
     if status != StatusCode::SWITCHING_PROTOCOLS {
+        context.recovery.received_status(status.as_u16());
         let cause =
             RetryCause::HttpRejection(HttpRejection::from_headers(status, response.headers()));
         *http_cause = Some(cause.clone());

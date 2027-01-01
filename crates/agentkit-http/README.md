@@ -62,25 +62,12 @@ convert into bearer authentication; borrowed values are copied into owned
 zeroizing storage. Bearer and arbitrary-header credentials remain redacted, and
 owned credential storage is zeroized when dropped.
 
-`ResilienceConfig` is opt-in. It combines a wall-clock retry budget, an optional
-attempt cap and attempt/stream-idle timeouts with capped exponential full-jitter
-backoff and validated `Retry-After`/rate-limit reset hints. Adapters retain
-control of replay safety; configuring resilience on `Http` alone does not replay
-requests.
-
-Use `ResilienceConfig::unbounded()` for unattended inference. It removes the total
-wall-clock limit. By default, streams can run for as long as data arrives within
-each five-minute idle window. Set `attempt_timeout` to cap individual attempts,
-including active streams, or `max_retries` to limit retries. Supply cancellation
-to stop persistent failures.
-
-Once resilience is configured, adapters retry **every** upstream failure within its
-limits, whatever the status, type or code, and whether it arrives as a rejected
-response or as an error inside an open stream. Recognized context overflows (which
-compaction handles), local limits and invalid local requests, failed credential
-refreshes, and replays that would repeat a completed response or visible output are
-not retried. Use `Http::with_retry_policy(HttpRetryPolicy::Transient)` to retry only
-what an adapter classifies as transient.
+Set `ResilienceConfig` on the inference adapter, not on `Http`. Raw requests
+never replay. Inference has no deadline by default. Pass a cancellation handle
+or set `retry_budget` for the operation, `attempt_timeout` for a single attempt,
+and `max_retries` to bound retries. The default stream idle limit is five minutes.
+Adapters pass server delay hints and replay safety information to the shared
+[recovery controller](../agentkit-loop/README.md#recover-interrupted-generations).
 
 ## Bring your own client
 

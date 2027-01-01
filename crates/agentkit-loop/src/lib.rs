@@ -90,11 +90,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
+mod delivery;
+pub use delivery::{ManagedTurn, OutputDelivery};
+pub mod inference;
 mod retry;
 pub use retry::{
-    InferenceRecoveryPolicy, ProviderClassification, ProviderFailure, ProviderFailureReason,
-    ProviderRetryEvent, ProviderRoute, RetryAccounting, RetryObserver, RetryProgress,
-    UpstreamErrorKind,
+    ProviderClassification, ProviderFailure, ProviderFailureReason, ProviderRetryEvent,
+    ProviderRoute, RetryAccounting, RetryObserver, RetryProgress, UpstreamErrorKind,
 };
 
 const INTERRUPTED_METADATA_KEY: &str = "agentkit.interrupted";
@@ -741,6 +743,11 @@ pub trait ModelTurn: Send {
     /// observed between events. This synchronous hook must not block.
     /// The default is a no-op; adapters can finalize retry accounting here.
     fn on_cancelled(&mut self) {}
+
+    /// Terminate provisional delivery while preserving the actual local reason.
+    fn on_stopped(&mut self, _reason: inference::StopReason) {
+        self.on_cancelled();
+    }
 
     /// Retrieve the next event from the model's response stream.
     ///
@@ -1459,7 +1466,6 @@ where
     resources: Arc<dyn ToolResources>,
     cancellation: Option<CancellationHandle>,
     mutators: Vec<Arc<dyn LoopMutator>>,
-    inference_recovery: Option<InferenceRecoveryPolicy>,
     context_recovery: Option<ContextRecoveryPolicy>,
     observers: Vec<Arc<dyn LoopObserver>>,
     transcript_observers: Vec<Arc<dyn TranscriptObserver>>,
@@ -1528,7 +1534,6 @@ where
             resources: self.resources.clone(),
             cancellation: self.cancellation.clone(),
             mutators: self.mutators.clone(),
-            inference_recovery: self.inference_recovery,
             context_recovery: self.context_recovery,
             observers: self.observers.clone(),
             transcript_observers: self.transcript_observers.clone(),
@@ -1569,7 +1574,6 @@ where
     resources: Arc<dyn ToolResources>,
     cancellation: Option<CancellationHandle>,
     mutators: Vec<Arc<dyn LoopMutator>>,
-    inference_recovery: Option<InferenceRecoveryPolicy>,
     context_recovery: Option<ContextRecoveryPolicy>,
     observers: Vec<Arc<dyn LoopObserver>>,
     transcript_observers: Vec<Arc<dyn TranscriptObserver>>,
@@ -1592,7 +1596,6 @@ where
             resources: Arc::new(()),
             cancellation: None,
             mutators: Vec::new(),
-            inference_recovery: None,
             context_recovery: None,
             observers: Vec::new(),
             transcript_observers: Vec::new(),
@@ -1666,13 +1669,6 @@ where
     /// Attach a [`CancellationHandle`] for cooperative cancellation of turns.
     pub fn cancellation(mut self, handle: CancellationHandle) -> Self {
         self.cancellation = Some(handle);
-        self
-    }
-
-    /// Retry transient generation failures and premature stream ends. Off by default.
-    /// After visible events, requires response-attempt supersession consent.
-    pub fn inference_recovery(mut self, policy: InferenceRecoveryPolicy) -> Self {
-        self.inference_recovery = Some(policy);
         self
     }
 
@@ -1780,7 +1776,6 @@ where
             resources: self.resources,
             cancellation: self.cancellation,
             mutators: self.mutators,
-            inference_recovery: self.inference_recovery,
             context_recovery: self.context_recovery,
             observers: self.observers,
             transcript_observers: self.transcript_observers,
@@ -1839,7 +1834,6 @@ where
     resources: Arc<dyn ToolResources>,
     cancellation: Option<CancellationHandle>,
     mutators: Vec<Arc<dyn LoopMutator>>,
-    inference_recovery: Option<InferenceRecoveryPolicy>,
     context_recovery: Option<ContextRecoveryPolicy>,
     observers: Vec<Arc<dyn LoopObserver>>,
     transcript_observers: Vec<Arc<dyn TranscriptObserver>>,
@@ -2525,11 +2519,10 @@ where
         self.emit_tool_catalog_events(catalog_events);
 
         let available_tools = self.tool_executor.specs();
-        let mut cache = self
+        let cache = self
             .next_turn_cache
             .take()
             .or_else(|| self.default_cache.clone());
-        let may_retry = self.inference_recovery.is_some() || self.context_recovery.is_some();
 
         use tracing::Instrument;
         let mut recovery = None;
@@ -2540,7 +2533,7 @@ where
         let mut streamed_content = cancellation
             .is_some()
             .then(StreamedAssistantContent::default);
-        let mut backoff = self.inference_recovery;
+        let mut unmanaged = None;
         let (mut result, saw_tool_call, latest_usage, chat_span) = 'generation: loop {
             let session = self
                 .session
@@ -2609,11 +2602,7 @@ where
                 turn_id: turn_id.clone(),
                 transcript: self.transcript.clone(),
                 available_tools: Arc::clone(&available_tools),
-                cache: if may_retry {
-                    cache.clone()
-                } else {
-                    cache.take()
-                },
+                cache: cache.clone(),
                 metadata: MetadataMap::new(),
             };
             let mut turn = match recovery_bound(
@@ -2664,17 +2653,17 @@ where
                 Err(error) => {
                     record_inference_error(&chat_span, &error);
                     drop(chat_span);
-                    let retry = if let Some(policy) =
-                        backoff.as_mut().filter(|_| retry::retryable(&error))
+                    let hint = self.session.as_ref().and_then(ModelSession::retry_after);
+                    let retry = if let Some(wait) = inference::recover_raw(
+                        &mut unmanaged,
+                        &error,
+                        hint,
+                        recovery,
+                        cancellation.as_ref(),
+                    )
+                    .await
                     {
-                        let retry_after = self
-                            .session
-                            .as_ref()
-                            .expect("session checked above")
-                            .retry_after();
-                        policy
-                            .wait(retry_after, recovery, cancellation.clone())
-                            .await
+                        wait
                     } else if emitted_output {
                         return Err(error);
                     } else {
@@ -2782,10 +2771,15 @@ where
                         );
                     }
                     failure => {
-                        // Only a real EOF is retryable; never infer it from provider text.
-                        let premature_end = failure.is_ok();
                         let error = failure.err().unwrap_or_else(|| {
-                            LoopError::Provider("model turn ended without a Finished event".into())
+                            LoopError::ProviderFailure(Box::new(ProviderFailure {
+                                recovery_complete: false,
+                                route: ProviderRoute::Unknown,
+                                reason: ProviderFailureReason::Protocol,
+                                last_attempt_reason: None,
+                                upstream: Default::default(),
+                                accounting: Default::default(),
+                            }))
                         });
                         record_inference_error(&chat_span, &error);
                         drop(chat_span);
@@ -2795,13 +2789,16 @@ where
                         if visible && !self.allow_supersession {
                             return Err(error);
                         }
-                        let retry = if let Some(policy) = backoff
-                            .as_mut()
-                            .filter(|_| premature_end || retry::retryable(&error))
+                        let retry = if let Some(wait) = inference::recover_raw(
+                            &mut unmanaged,
+                            &error,
+                            retry_after,
+                            recovery,
+                            cancellation.as_ref(),
+                        )
+                        .await
                         {
-                            policy
-                                .wait(retry_after, recovery, cancellation.clone())
-                                .await
+                            wait
                         } else if !emitted_output {
                             self.recover_context(
                                 &error,
@@ -5587,14 +5584,22 @@ impl LoopError {
     /// client errors, cancellation, and replay-unsafe failures are ignored.
     pub fn is_context_length_exceeded(&self) -> bool {
         self.provider_failure().is_some_and(|failure| {
-            failure.upstream.code == UpstreamErrorKind::ContextLengthExceeded
-                && !matches!(
+            inference::refusal(failure.upstream, false).is_none()
+                && failure.upstream.code == UpstreamErrorKind::ContextLengthExceeded
+                && matches!(
                     failure.reason,
-                    ProviderFailureReason::Cancelled | ProviderFailureReason::ReplayUnsafe
+                    ProviderFailureReason::InvalidRequest
+                        | ProviderFailureReason::HttpStatus
+                        | ProviderFailureReason::ResponseFailed
+                        | ProviderFailureReason::Protocol
                 )
                 && !matches!(
                     failure.last_attempt_reason,
-                    Some(ProviderFailureReason::Cancelled | ProviderFailureReason::ReplayUnsafe)
+                    Some(
+                        ProviderFailureReason::Cancelled
+                            | ProviderFailureReason::ReplayUnsafe
+                            | ProviderFailureReason::Stopped(_)
+                    )
                 )
         })
     }
@@ -7539,29 +7544,10 @@ mod tests {
             .build()
             .unwrap();
 
-        let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-1"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
-            .await
-            .unwrap();
+        let mut driver = agent.start(SessionConfig::new("session-1")).await.unwrap();
 
         driver
-            .submit_input(vec![Item {
-                id: None,
-                kind: ItemKind::User,
-                parts: vec![Part::Text(TextPart {
-                    text: "ping".into(),
-                    metadata: MetadataMap::new(),
-                })],
-                metadata: MetadataMap::new(),
-                usage: None,
-                finish_reason: None,
-                created_at: None,
-            }])
+            .submit_input(vec![Item::text(ItemKind::User, "ping")])
             .unwrap();
 
         let result = run_until_finished(&mut driver).await;
@@ -7618,12 +7604,7 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-mutation-point"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-mutation-point"))
             .await
             .unwrap();
 
@@ -8008,12 +7989,7 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-no-valid-input"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-no-valid-input"))
             .await
             .unwrap();
 
@@ -8051,29 +8027,10 @@ mod tests {
             .build()
             .unwrap();
 
-        let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-2"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
-            .await
-            .unwrap();
+        let mut driver = agent.start(SessionConfig::new("session-2")).await.unwrap();
 
         driver
-            .submit_input(vec![Item {
-                id: None,
-                kind: ItemKind::User,
-                parts: vec![Part::Text(TextPart {
-                    text: "ping".into(),
-                    metadata: MetadataMap::new(),
-                })],
-                metadata: MetadataMap::new(),
-                usage: None,
-                finish_reason: None,
-                created_at: None,
-            }])
+            .submit_input(vec![Item::text(ItemKind::User, "ping")])
             .unwrap();
 
         let result = run_until_finished(&mut driver).await;
@@ -8111,12 +8068,7 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-failing-start-event"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-failing-start-event"))
             .await
             .unwrap();
 
@@ -8155,12 +8107,7 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-run-then-deny-start-event"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-run-then-deny-start-event"))
             .await
             .unwrap();
 
@@ -8223,28 +8170,12 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-background"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-background"))
             .await
             .unwrap();
 
         driver
-            .submit_input(vec![Item {
-                id: None,
-                kind: ItemKind::User,
-                parts: vec![Part::Text(TextPart {
-                    text: "ping".into(),
-                    metadata: MetadataMap::new(),
-                })],
-                metadata: MetadataMap::new(),
-                usage: None,
-                finish_reason: None,
-                created_at: None,
-            }])
+            .submit_input(vec![Item::text(ItemKind::User, "ping")])
             .unwrap();
 
         let first = driver.next().await.unwrap();
@@ -8455,12 +8386,7 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-detached-progress"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-detached-progress"))
             .await
             .unwrap();
 
@@ -8546,12 +8472,9 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-cancel-delayed-background-approval"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new(
+                "session-cancel-delayed-background-approval",
+            ))
             .await
             .unwrap();
 
@@ -9147,28 +9070,12 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-cancel"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-cancel"))
             .await
             .unwrap();
 
         driver
-            .submit_input(vec![Item {
-                id: None,
-                kind: ItemKind::User,
-                parts: vec![Part::Text(TextPart {
-                    text: "do the long task".into(),
-                    metadata: MetadataMap::new(),
-                })],
-                metadata: MetadataMap::new(),
-                usage: None,
-                finish_reason: None,
-                created_at: None,
-            }])
+            .submit_input(vec![Item::text(ItemKind::User, "do the long task")])
             .unwrap();
 
         let cancelled = tokio::join!(async { driver.next().await }, async {
@@ -9192,18 +9099,7 @@ mod tests {
         }
 
         driver
-            .submit_input(vec![Item {
-                id: None,
-                kind: ItemKind::User,
-                parts: vec![Part::Text(TextPart {
-                    text: "try again".into(),
-                    metadata: MetadataMap::new(),
-                })],
-                metadata: MetadataMap::new(),
-                usage: None,
-                finish_reason: None,
-                created_at: None,
-            }])
+            .submit_input(vec![Item::text(ItemKind::User, "try again")])
             .unwrap();
 
         let result = driver.next().await.unwrap();
@@ -9250,28 +9146,12 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-mixed-cancel"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-mixed-cancel"))
             .await
             .unwrap();
 
         driver
-            .submit_input(vec![Item {
-                id: None,
-                kind: ItemKind::User,
-                parts: vec![Part::Text(TextPart {
-                    text: "run both".into(),
-                    metadata: MetadataMap::new(),
-                })],
-                metadata: MetadataMap::new(),
-                usage: None,
-                finish_reason: None,
-                created_at: None,
-            }])
+            .submit_input(vec![Item::text(ItemKind::User, "run both")])
             .unwrap();
 
         let cancelled = tokio::join!(async { driver.next().await }, async {
@@ -9340,28 +9220,12 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-cancel-mid-call"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-cancel-mid-call"))
             .await
             .unwrap();
 
         driver
-            .submit_input(vec![Item {
-                id: None,
-                kind: ItemKind::User,
-                parts: vec![Part::Text(TextPart {
-                    text: "run the tool".into(),
-                    metadata: MetadataMap::new(),
-                })],
-                metadata: MetadataMap::new(),
-                usage: None,
-                finish_reason: None,
-                created_at: None,
-            }])
+            .submit_input(vec![Item::text(ItemKind::User, "run the tool")])
             .unwrap();
 
         let cancelled = tokio::join!(async { driver.next().await }, async {
@@ -9560,28 +9424,12 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-approval"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-approval"))
             .await
             .unwrap();
 
         driver
-            .submit_input(vec![Item {
-                id: None,
-                kind: ItemKind::User,
-                parts: vec![Part::Text(TextPart {
-                    text: "ping".into(),
-                    metadata: MetadataMap::new(),
-                })],
-                metadata: MetadataMap::new(),
-                usage: None,
-                finish_reason: None,
-                created_at: None,
-            }])
+            .submit_input(vec![Item::text(ItemKind::User, "ping")])
             .unwrap();
 
         let first = driver.next().await.unwrap();
@@ -9618,12 +9466,7 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-approval-start-event"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-approval-start-event"))
             .await
             .unwrap();
 
@@ -9681,12 +9524,7 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-cancel-pending-approval"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-cancel-pending-approval"))
             .await
             .unwrap();
 
@@ -9778,12 +9616,7 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-resolved-approval-cancel-race"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-resolved-approval-cancel-race"))
             .await
             .unwrap();
 
@@ -9822,28 +9655,12 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-approval-patched"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-approval-patched"))
             .await
             .unwrap();
 
         driver
-            .submit_input(vec![Item {
-                id: None,
-                kind: ItemKind::User,
-                parts: vec![Part::Text(TextPart {
-                    text: "ping".into(),
-                    metadata: MetadataMap::new(),
-                })],
-                metadata: MetadataMap::new(),
-                usage: None,
-                finish_reason: None,
-                created_at: None,
-            }])
+            .submit_input(vec![Item::text(ItemKind::User, "ping")])
             .unwrap();
 
         match driver.next().await.unwrap() {
@@ -9874,28 +9691,12 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-dual-approval"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-dual-approval"))
             .await
             .unwrap();
 
         driver
-            .submit_input(vec![Item {
-                id: None,
-                kind: ItemKind::User,
-                parts: vec![Part::Text(TextPart {
-                    text: "run both approvals".into(),
-                    metadata: MetadataMap::new(),
-                })],
-                metadata: MetadataMap::new(),
-                usage: None,
-                finish_reason: None,
-                created_at: None,
-            }])
+            .submit_input(vec![Item::text(ItemKind::User, "run both approvals")])
             .unwrap();
 
         let pending_first = match driver.next().await.unwrap() {
@@ -10009,28 +9810,12 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-dual-approval-cancel"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-dual-approval-cancel"))
             .await
             .unwrap();
 
         driver
-            .submit_input(vec![Item {
-                id: None,
-                kind: ItemKind::User,
-                parts: vec![Part::Text(TextPart {
-                    text: "run both approvals".into(),
-                    metadata: MetadataMap::new(),
-                })],
-                metadata: MetadataMap::new(),
-                usage: None,
-                finish_reason: None,
-                created_at: None,
-            }])
+            .submit_input(vec![Item::text(ItemKind::User, "run both approvals")])
             .unwrap();
 
         for expected_call in ["call-1", "call-2"] {
@@ -10106,15 +9891,7 @@ mod tests {
             .build()
             .unwrap();
 
-        let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-4"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
-            .await
-            .unwrap();
+        let mut driver = agent.start(SessionConfig::new("session-4")).await.unwrap();
 
         for text in ["first", "second"] {
             driver
@@ -10236,12 +10013,7 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-dynamic-tools"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-dynamic-tools"))
             .await
             .unwrap();
 
@@ -10293,12 +10065,7 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("session-catalog-events"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("session-catalog-events"))
             .await
             .unwrap();
 
@@ -10371,35 +10138,13 @@ mod tests {
             .unwrap();
 
         driver
-            .submit_input(vec![Item {
-                id: None,
-                kind: ItemKind::User,
-                parts: vec![Part::Text(TextPart {
-                    text: "first".into(),
-                    metadata: MetadataMap::new(),
-                })],
-                metadata: MetadataMap::new(),
-                usage: None,
-                finish_reason: None,
-                created_at: None,
-            }])
+            .submit_input(vec![Item::text(ItemKind::User, "first")])
             .unwrap();
         let _ = driver.next().await.unwrap();
 
         driver
             .submit_input_with_cache(
-                vec![Item {
-                    id: None,
-                    kind: ItemKind::User,
-                    parts: vec![Part::Text(TextPart {
-                        text: "second".into(),
-                        metadata: MetadataMap::new(),
-                    })],
-                    metadata: MetadataMap::new(),
-                    usage: None,
-                    finish_reason: None,
-                    created_at: None,
-                }],
+                vec![Item::text(ItemKind::User, "second")],
                 override_cache.clone(),
             )
             .unwrap();
@@ -10656,12 +10401,7 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("yield-session"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("yield-session"))
             .await
             .unwrap();
 
@@ -11034,28 +10774,12 @@ mod tests {
             .unwrap();
 
         let mut driver = agent
-            .start(SessionConfig {
-                session_id: SessionId::new("observer-session"),
-                metadata: MetadataMap::new(),
-                cache: None,
-                consumer_capabilities: SessionConsumerCapabilities::default(),
-            })
+            .start(SessionConfig::new("observer-session"))
             .await
             .unwrap();
 
         driver
-            .submit_input(vec![Item {
-                id: None,
-                kind: ItemKind::User,
-                parts: vec![Part::Text(TextPart {
-                    text: "ping".into(),
-                    metadata: MetadataMap::new(),
-                })],
-                metadata: MetadataMap::new(),
-                usage: None,
-                finish_reason: None,
-                created_at: None,
-            }])
+            .submit_input(vec![Item::text(ItemKind::User, "ping")])
             .unwrap();
 
         let result = run_until_finished(&mut driver).await;

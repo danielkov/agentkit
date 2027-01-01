@@ -19,13 +19,13 @@ use agentkit_core::{
 use agentkit_http::{
     Authentication, AuthenticationAttempt, AuthenticationProvider, HeaderMap, HeaderValue, Http,
     HttpError, HttpRejection, ResilienceConfig, RetryCause, StatusCode, StreamIdleTimer,
-    TruncatedStreamDetector, is_retryable_status, sleep,
+    TruncatedStreamDetector, sleep,
 };
 use agentkit_loop::{
     LoopError, ModelAdapter, ModelSession, ModelTurn, ModelTurnEvent, ModelTurnResult,
     PromptCacheMode, PromptCacheStrategy, ProviderClassification, ProviderFailure,
-    ProviderFailureReason, ProviderRetryEvent, ProviderRoute, RetryAccounting, RetryObserver,
-    RetryProgress, SessionConfig, TurnRequest, UpstreamErrorKind, set_provider_finish_reasons,
+    ProviderFailureReason, ProviderRoute, RetryAccounting, RetryObserver, SessionConfig,
+    TurnRequest, UpstreamErrorKind, set_provider_finish_reasons,
 };
 use futures_util::future::{Either, select};
 use serde_json::{Map, Value, json};
@@ -35,14 +35,17 @@ use zeroize::{Zeroize, Zeroizing};
 mod hedge;
 mod retry;
 mod websocket;
+#[cfg(test)]
+use agentkit_loop::ProviderRetryEvent;
+use agentkit_loop::inference::{Action, Fault, Recovery, StopReason};
 use hedge::{Hedge, HedgeStep};
-use retry::{RetryTracker, local_error, provider_error, stream_classification};
+use retry::{local_error, provider_error, stream_classification};
 
 const PUBLIC_ENDPOINT: &str = "https://api.openai.com/v1/responses";
 const PRIVATE_ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/responses";
 const DEFAULT_MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_MAX_ATTEMPT_BYTES: usize = 16 * 1024 * 1024;
-const DEFAULT_MAX_WIRE_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_MAX_WIRE_BYTES: usize = usize::MAX;
 const DEFAULT_MAX_TEXT_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_MAX_ITEMS: usize = 100_000;
 const CONTINUATION_METADATA: &str = "openai.responses.continuation.v1";
@@ -154,6 +157,7 @@ pub struct OpenAIResponsesConfig {
     originator: Option<String>,
     transport: OpenAIResponsesTransport,
     websocket_no_proxy: bool,
+    owns_http_transport: bool,
     first_progress_timeout: Option<Duration>,
     progress_gap_timeout: Option<Duration>,
     hedge_delay: Option<Duration>,
@@ -208,12 +212,13 @@ impl OpenAIResponsesConfig {
             max_output_tokens: None,
             parallel_tool_calls: None,
             authentication: authentication.into(),
-            resilience: None,
+            resilience: Some(ResilienceConfig::default()),
             limits: OpenAIResponsesLimits::default(),
             user_agent: None,
             originator: None,
             transport: OpenAIResponsesTransport::Http,
             websocket_no_proxy: false,
+            owns_http_transport: false,
             first_progress_timeout: None,
             progress_gap_timeout: None,
             hedge_delay: None,
@@ -238,12 +243,13 @@ impl OpenAIResponsesConfig {
             max_output_tokens: None,
             parallel_tool_calls: Some(true),
             authentication: authentication.into(),
-            resilience: None,
+            resilience: Some(ResilienceConfig::default()),
             limits: OpenAIResponsesLimits::default(),
             user_agent: None,
             originator: None,
             transport: OpenAIResponsesTransport::Http,
             websocket_no_proxy: false,
+            owns_http_transport: false,
             first_progress_timeout: None,
             progress_gap_timeout: None,
             hedge_delay: None,
@@ -294,8 +300,8 @@ impl OpenAIResponsesConfig {
     ///
     /// `first` limits the wait from opening an attempt to its first progress event
     /// (normally `response.created`); `gap` limits the wait between later progress
-    /// events. Progress is any `response.*` event except `response.queued`,
-    /// `response.in_progress` and `response.metadata`: keepalives, rate-limit,
+    /// events. Only accepted model state transitions and nonempty deltas count.
+    /// Unknown extensions, keepalives, rate-limit,
     /// metadata and timing events can arrive indefinitely without the response
     /// advancing, so they do not reset these timers. A stalled attempt is a
     /// retryable failure. `None` disables a bound.
@@ -319,7 +325,7 @@ impl OpenAIResponsesConfig {
     /// The first one to advance answers the turn and the other is closed, so choose a
     /// delay above the longest quiet period the model normally needs. Each turn is
     /// copied at most once, including its retries, only before it has any output and
-    /// only with `store: false`.
+    /// only with `store: false`. The copy consumes one retry slot.
     ///
     /// Both copies may count against usage limits, and only the winner's usage is
     /// reported. A failed copy is ignored. If the original fails first, the copy replaces a
@@ -371,16 +377,10 @@ impl OpenAIResponsesConfig {
         self
     }
 
-    /// Opts into retries and stream/attempt timeouts. `None` means no transient retry.
+    /// Overrides the default unbounded retries and stream/attempt timeouts.
     pub fn with_resilience(mut self, resilience: ResilienceConfig) -> Self {
         self.resilience = Some(resilience);
         self
-    }
-
-    fn unbounded(&self) -> bool {
-        self.resilience
-            .as_ref()
-            .is_some_and(ResilienceConfig::is_unbounded)
     }
 
     /// Overrides request, response, item/event, and per-field limits.
@@ -434,9 +434,11 @@ pub struct OpenAIResponsesAdapter {
 }
 
 impl OpenAIResponsesAdapter {
-    pub fn new(config: OpenAIResponsesConfig) -> Result<Self, OpenAIResponsesError> {
+    pub fn new(mut config: OpenAIResponsesConfig) -> Result<Self, OpenAIResponsesError> {
         validate_limits(config.limits)?;
+        config.owns_http_transport = true;
         let client = reqwest::Client::builder()
+            .retry(reqwest::retry::never())
             .build()
             .map(Http::new)
             .map_err(|error| OpenAIResponsesError::HttpClient(HttpError::request(error)))?;
@@ -445,10 +447,7 @@ impl OpenAIResponsesAdapter {
 
     /// Creates an adapter over an arbitrary AgentKit HTTP transport.
     ///
-    /// The [retry policy](agentkit_http::HttpRetryPolicy) applies to HTTP
-    /// rejections and WebSocket upgrade failures, not in-stream error frames.
-    /// With all rejections enabled, the private ChatGPT profile honors compound
-    /// reset windows and caps server-directed waits at ten minutes.
+    /// The private ChatGPT profile honors compound reset windows and caps server-directed waits at ten minutes.
     pub fn with_client(config: OpenAIResponsesConfig, client: Http) -> Self {
         Self {
             client,
@@ -468,7 +467,7 @@ impl OpenAIResponsesAdapter {
         self.with_authentication(Authentication::new(provider))
     }
 
-    /// Enables retries and stream/attempt timeouts after constructing the adapter.
+    /// Overrides retries and stream/attempt timeouts after constructing the adapter.
     pub fn with_resilience(mut self, resilience: ResilienceConfig) -> Self {
         Arc::make_mut(&mut self.config).resilience = Some(resilience);
         self
@@ -527,39 +526,38 @@ impl ModelSession for OpenAIResponsesSession {
         } else {
             None
         };
-        let mut tracker = RetryTracker::new(self.config.profile, self.retry_observer.clone());
+        let started_at = Instant::now();
+        let policy = self.config.resilience.clone().unwrap_or_default();
+        let route = match self.config.profile {
+            OpenAIResponsesProfile::Public => ProviderRoute::OpenAiResponses,
+            OpenAIResponsesProfile::ChatGptPrivate => ProviderRoute::OpenAiChatGptResponses,
+        };
+        let recovery = Arc::new(Recovery::new(
+            route,
+            self.retry_observer.clone(),
+            policy.max_retries,
+            policy.retry_budget,
+            policy.initial_backoff,
+            policy.max_backoff,
+        ));
         let prepared = async {
             if cancelled(cancellation) {
                 return Err(LoopError::Cancelled);
             }
             // One logical deadline starts before encoding and initial authentication.
-            let deadline = self
-                .config
-                .resilience
-                .as_ref()
-                .filter(|config| !config.is_unbounded())
-                .map(|config| LogicalDeadline {
-                    started_at: tracker.started_at,
-                    budget: config.retry_budget,
-                });
+            let deadline = (!policy.is_unbounded()).then_some(LogicalDeadline {
+                started_at,
+                budget: policy.retry_budget,
+            });
             deadline_remaining(deadline.as_ref()).map_err(http_loop_error)?;
-            let auth = cancellable(
-                run_bounded_http(
-                    self.config.authentication.authenticate(None),
-                    Some(self.config.setup_timeout()),
-                    deadline.as_ref(),
-                    "OpenAI authentication",
-                ),
+            let auth = authenticate(
+                &self.config,
+                None,
+                &recovery,
+                deadline.as_ref(),
                 cancellation,
             )
-            .await?
-            .map_err(|error| match error {
-                HttpError::Timeout {
-                    operation: "logical request retry budget",
-                    ..
-                } => http_loop_error(error),
-                _ => local_error(ProviderFailureReason::Authentication),
-            })?;
+            .await?;
             // Encode and serialize once. Every status, transport, and stream retry reuses these exact bytes.
             let body = agentkit_http::Bytes::from_owner(
                 encode_request_bound_bytes_cached(
@@ -571,8 +569,8 @@ impl ModelSession for OpenAIResponsesSession {
                 .map_err(|_| local_error(ProviderFailureReason::InvalidRequest))?,
             );
             let idempotency_key = stable_idempotency_key(
-                &self.session.session_id.to_string(),
-                &request.turn_id.to_string(),
+                self.session.session_id.as_ref(),
+                request.turn_id.as_ref(),
                 &body,
             );
             let supersession_enabled = self
@@ -583,7 +581,7 @@ impl ModelSession for OpenAIResponsesSession {
         }
         .await;
         let (body, idempotency_key, auth, deadline, supersession_enabled) =
-            prepared.map_err(|error| tracker.finish(error))?;
+            prepared.map_err(|error| recovery.finish(error))?;
         // x-codex-turn-state is scoped to one logical turn (every request from
         // its input through its tool rounds) and one account. The turn ID, not
         // a transcript position, identifies it: compaction can move or reuse
@@ -594,7 +592,7 @@ impl ModelSession for OpenAIResponsesSession {
             *self
                 .turn_state
                 .lock()
-                .map_err(|_| tracker.finish(local_error(ProviderFailureReason::Protocol)))? = None;
+                .map_err(|_| recovery.finish(local_error(ProviderFailureReason::Protocol)))? = None;
         }
         OpenAIResponsesTurn::open(
             ResponsesRequestContext {
@@ -612,12 +610,11 @@ impl ModelSession for OpenAIResponsesSession {
                 turn_state: self.turn_state.clone(),
                 auth,
                 deadline,
-                retries: 0,
-                refreshed: false,
+                started_at,
                 wire_bytes: 0,
-                tracker,
+                recovery,
                 websocket,
-                websocket_sent: false,
+                generation_sent: false,
             },
             supersession_enabled,
             cancellation,
@@ -643,7 +640,6 @@ pub struct OpenAIResponsesTurn {
     hedged: bool,
     supersession_enabled: bool,
     attempt_output_emitted: bool,
-    unclassified_retries: usize,
     pending_reopen: bool,
     pending_delay: Duration,
     pending_refresh: bool,
@@ -653,12 +649,16 @@ pub struct OpenAIResponsesTurn {
 
 impl ModelTurn for OpenAIResponsesTurn {
     fn on_cancelled(&mut self) {
+        self.on_stopped(StopReason::Cancelled);
+    }
+
+    fn on_stopped(&mut self, reason: StopReason) {
         if !self.finished {
             self.finished = true;
             self.attempt = None;
             self.hedge = None;
             self.context.websocket = None;
-            let _ = self.context.tracker.finish(LoopError::Cancelled);
+            let _ = self.context.recovery.finish(reason.error());
         }
     }
 
@@ -672,7 +672,7 @@ impl ModelTurn for OpenAIResponsesTurn {
         match self.next_event_inner(cancellation).await {
             Ok(event) => {
                 if matches!(event, Some(ModelTurnEvent::Finished(_))) {
-                    self.context.tracker.succeed();
+                    self.context.recovery.succeed();
                     if let Some(mut lease) = self.context.websocket.take()
                         && let Some(attempt) = self.attempt.take()
                         && let LiveBody::WebSocket(connection) = attempt.body
@@ -687,7 +687,7 @@ impl ModelTurn for OpenAIResponsesTurn {
                 self.attempt = None;
                 self.hedge = None;
                 self.context.websocket = None;
-                Err(self.context.tracker.finish(error))
+                Err(self.context.recovery.finish(error))
             }
         }
     }
@@ -724,13 +724,8 @@ impl ModelTurn for OpenAIResponsesTurn {
 }
 
 impl OpenAIResponsesTurn {
-    /// Carry the private stream retry allowance across a caller-managed replay,
-    /// along with whether the request was already copied by
-    /// [`OpenAIResponsesConfig::with_hedge_delay`].
-    /// Call on the replacement before polling its first event, only when replaying
-    /// the same logical request. Unrelated turns start with a fresh allowance.
-    pub fn inherit_unclassified_retries(&mut self, previous: &Self) {
-        self.unclassified_retries = self.unclassified_retries.max(previous.unclassified_retries);
+    /// Preserve the one-copy limit when replaying this logical request.
+    pub fn inherit_hedge(&mut self, previous: &Self) {
         self.hedged |= previous.hedged;
     }
 
@@ -746,7 +741,6 @@ impl OpenAIResponsesTurn {
             hedged: false,
             supersession_enabled,
             attempt_output_emitted: false,
-            unclassified_retries: 0,
             pending_reopen: true,
             pending_delay: Duration::ZERO,
             pending_refresh: false,
@@ -754,7 +748,7 @@ impl OpenAIResponsesTurn {
             finished: false,
         };
         if let Err(error) = turn.reopen(cancellation).await {
-            return Err(turn.context.tracker.finish(error));
+            return Err(turn.context.recovery.finish(error));
         }
         Ok(turn)
     }
@@ -775,31 +769,23 @@ impl OpenAIResponsesTurn {
     async fn hand_over(
         &mut self,
         failure: &AttemptFailure,
+        fault: Fault,
         cancellation: Option<&TurnCancellation>,
     ) -> Result<bool, LoopError> {
         if self.hedge.is_none() {
             return Ok(false);
         }
-        let max_retries = self
-            .context
-            .config
-            .resilience
-            .as_ref()
-            .map_or(0, |config| config.max_retries);
         // The copy carries the same credentials, so it cannot replace a rejected one.
         let rejected = failure
             .error
             .provider_failure()
             .is_some_and(|provider| rejects_credential(provider.upstream));
-        if rejected
-            || !failure.retryable
-            || matches!(*failure.error, LoopError::Cancelled)
-            || self.context.retries >= max_retries
-            || deadline_remaining(self.context.deadline.as_ref()).is_err()
-        {
+        if rejected {
             self.hedge = None;
             return Ok(false);
         }
+        // Classify before waiting on a copy: permanent failures must stop immediately.
+        ResponsesRequestContext::decision(self.context.recovery.takeover(fault), failure)?;
         if let Some(hedge) = self.hedge.as_mut().filter(|hedge| hedge.is_opening()) {
             // As in `reopen`: a poll dropped here cannot resume the failed original.
             self.interrupted_operation = Some(ProviderFailureReason::ReplayUnsafe);
@@ -816,14 +802,10 @@ impl OpenAIResponsesTurn {
             self.hedge = None;
             return Ok(false);
         }
-        self.context
-            .tracker
-            .scheduled(&failure.error, Duration::ZERO);
         // Observers may request cancellation without re-entering this turn.
         if cancelled(cancellation) {
             return Err(LoopError::Cancelled);
         }
-        self.context.retries += 1;
         self.promote_hedge()?;
         Ok(true)
     }
@@ -838,29 +820,15 @@ impl OpenAIResponsesTurn {
     async fn reopen(&mut self, cancellation: Option<&TurnCancellation>) -> Result<(), LoopError> {
         // Dropping a pending next_event future can interrupt a send without
         // dropping the owned turn. Do not replay that ambiguous attempt on repoll.
-        if self.context.websocket_sent {
+        if self.context.generation_sent {
             return Err(local_error(ProviderFailureReason::ReplayUnsafe));
         }
         if !self.pending_delay.is_zero() {
             let delay = self.pending_delay;
-            cancellable(
-                run_bounded_http(
-                    async {
-                        sleep(delay).await;
-                        Ok(())
-                    },
-                    None,
-                    self.context.deadline.as_ref(),
-                    "retry backoff",
-                ),
-                cancellation,
-            )
-            .await?
-            .map_err(http_loop_error)?;
+            cancellable(self.context.recovery.wait(delay), cancellation).await??;
             self.pending_delay = Duration::ZERO;
-            self.context.tracker.completed_wait(delay);
         }
-        // Renew a repeatedly rejected grant after backoff, as HTTP opens do.
+
         if self.pending_refresh {
             self.interrupted_operation = Some(ProviderFailureReason::Authentication);
             refresh_authentication(&mut self.context, cancellation).await?;
@@ -969,7 +937,9 @@ impl OpenAIResponsesTurn {
                     if hedge_due.is_some_and(|due| due.is_zero()) {
                         hedge_due = None;
                         self.hedged = true;
-                        self.hedge = Some(Hedge::open(&self.context)?);
+                        if self.context.recovery.reserve_hedge() {
+                            self.hedge = Some(Hedge::open(&self.context)?);
+                        }
                     }
                 }
                 // Hedging interrupts this read, and the caller may drop it. Once a copy is
@@ -1026,12 +996,12 @@ impl OpenAIResponsesTurn {
                     }
                 };
                 match chunk {
-                    Err(error) => Err(nonretryable(error)),
+                    Err(error) => Err(attempt_failure(error)),
                     Ok(Err(error)) => {
                         if self.context.deadline.as_ref().is_some_and(|deadline| {
                             deadline.started_at.elapsed() >= deadline.budget
                         }) {
-                            Err(nonretryable(http_loop_error(HttpError::Timeout {
+                            Err(attempt_failure(http_loop_error(HttpError::Timeout {
                                 operation: "logical request retry budget",
                                 timeout: self
                                     .context
@@ -1071,8 +1041,6 @@ impl OpenAIResponsesTurn {
                                     error: Box::new(local_error(
                                         ProviderFailureReason::IdleTimeout,
                                     )),
-                                    retryable: true,
-                                    local: false,
                                     headers: None,
                                 })
                             } else {
@@ -1092,138 +1060,49 @@ impl OpenAIResponsesTurn {
                     }
                 }
             };
-            if let Err(mut failure) = result {
-                let retry_all = self.context.retry_all();
-                failure.apply_policy(retry_all);
-                // Recovery at either layer must not repeat a completed POST,
-                // including on truncation or an explicit attempt deadline.
-                if failure.retryable
-                    && self.attempt.as_ref().is_some_and(|attempt| {
-                        attempt.decoder.state.completed && matches!(attempt.body, LiveBody::Http(_))
-                    })
-                {
-                    return Err(local_error(ProviderFailureReason::ReplayUnsafe));
+            if let Err(failure) = result {
+                let attempt = self.attempt.as_ref().expect("live attempt is open");
+                // A stale rejection on a reused socket cannot authorize a refresh.
+                // Discard that socket and its checkpoint before sending full input.
+                let (attributable, missing_previous) = match &attempt.body {
+                    LiveBody::Http(_) => (true, false),
+                    LiveBody::WebSocket(connection) => (
+                        connection.can_retry_rejection(),
+                        connection.missing_previous(&attempt.decoder),
+                    ),
+                };
+                let rejected =
+                    missing_previous || (attempt.decoder.request_rejected && attributable);
+                if matches!(*failure.error, LoopError::Cancelled) {
+                    return Err(LoopError::Cancelled);
                 }
-                self.context.note_failure(&failure)?;
-                let websocket = self
-                    .attempt
-                    .as_ref()
-                    .is_some_and(|attempt| matches!(attempt.body, LiveBody::WebSocket(_)));
-                // A sent WebSocket request has no idempotency guarantee. Recovery
-                // must discard the socket and any continuation checkpoint; reused
-                // sockets can deliver uncorrelated stale errors.
-                let missing_previous = self.attempt.as_ref().is_some_and(|attempt| {
-                    matches!(&attempt.body, LiveBody::WebSocket(connection)
-                        if connection.missing_previous(&attempt.decoder))
-                });
-                let mut unclassified = false;
-                // A precise missing-continuation rejection is recoverable by dropping
-                // this socket and using the authoritative full request. The new socket
-                // has no checkpoint, so this exception cannot repeat. It shares the
-                // existing retry budget, observer and cancellation-safe reopen path.
-                if missing_previous {
-                    failure.retryable = true;
-                } else if !retry_all
-                    && let Some(provider) = failure.error.provider_failure()
-                    && provider.reason == ProviderFailureReason::ResponseFailed
-                {
-                    unclassified = self.context.config.profile
-                        == OpenAIResponsesProfile::ChatGptPrivate
-                        && failure.retryable
-                        && provider.upstream == ProviderClassification::default();
-                    if self.context.config.unbounded() && !unclassified {
-                        failure.retryable = transient_upstream(provider.upstream)
-                            && (failure.retryable
-                                || self.context.config.profile == OpenAIResponsesProfile::Public);
-                    }
-                }
-                if self.hand_over(&failure, cancellation).await? {
-                    continue;
-                }
-                // Retry transient failures on a fresh socket with the authoritative
-                // full request, even when the error cannot be correlated. Correlation
-                // is not an idempotency guarantee: require store:false and either
-                // no visible output or explicit supersession support.
-                let resendable = websocket
-                    && (!self.attempt_output_emitted || self.supersession_enabled)
-                    && self.context.config.request_policy.store == Some(false)
-                    && failure.retryable;
-                if websocket
-                    && !resendable
-                    && (self.attempt_output_emitted
-                        || !self.attempt.as_ref().is_some_and(|attempt| {
-                            missing_previous
-                                || attempt.decoder.request_rejected
-                                    && matches!(&attempt.body, LiveBody::WebSocket(connection)
-                                            if connection.can_retry_rejection())
-                        }))
-                {
-                    return Err(*failure.error);
-                }
-                if websocket {
-                    self.context.websocket_sent = false;
-                }
-                let unauthorized = failure
-                    .error
-                    .provider_failure()
-                    .is_some_and(|f| rejects_credential(f.upstream));
-                // An uncorrelated 401 on a reused socket may be stale. Resend it
-                // on a fresh socket before spending a credential refresh.
-                let attributable =
-                    self.attempt
-                        .as_ref()
-                        .is_some_and(|attempt| match &attempt.body {
-                            LiveBody::Http(_) => true,
-                            LiveBody::WebSocket(connection) => connection.can_retry_rejection(),
-                        });
-                let correlated = attributable
-                    && self.attempt.as_ref().is_some_and(|attempt| {
-                        matches!(attempt.body, LiveBody::WebSocket(_))
-                            && attempt.decoder.request_rejected
-                    });
-                if correlated && unauthorized && !self.context.refreshed {
-                    self.context
-                        .tracker
-                        .scheduled(&failure.error, Duration::ZERO);
-                    // Commit a safe repoll state before discarding the attempt
-                    // and awaiting a refresh that may itself be cancelled by Drop.
-                    self.interrupted_operation = Some(ProviderFailureReason::Authentication);
-                    self.attempt = None;
-                    refresh_authentication(&mut self.context, cancellation).await?;
-                    self.pending_reopen = true;
-                    self.interrupted_operation = None;
-                    continue;
-                }
-                if !failure.retryable
-                    || self.context.retries
-                        >= self
-                            .context
-                            .config
-                            .resilience
-                            .as_ref()
-                            .map_or(0, |config| config.max_retries)
-                {
-                    return Err(stopped_attempt(&self.context, failure));
-                }
-                if self.attempt_output_emitted && !self.supersession_enabled {
-                    return Err(local_error(ProviderFailureReason::ReplayUnsafe));
-                }
-                // Only charge replayable failures. Known transient errors neither
-                // consume nor reset the private stream's finite allowance.
-                if unclassified {
-                    const MAX_UNCLASSIFIED_RETRIES: usize = 5;
-                    if self.unclassified_retries >= MAX_UNCLASSIFIED_RETRIES {
-                        return Err(local_error(ProviderFailureReason::RetryExhausted));
-                    }
-                    self.unclassified_retries += 1;
-                }
-                let delay = self
+                let visible = self.attempt_output_emitted && !self.supersession_enabled;
+                let mut fault = self
                     .context
-                    .config
-                    .resilience
-                    .as_ref()
-                    .expect("retry requires resilience")
-                    .retry_delay(self.context.retries, failure.headers.as_ref());
+                    .fault(&failure, attributable, rejected)
+                    .visible(visible);
+                if missing_previous {
+                    // A correlated checkpoint rejection permits a different, full request.
+                    fault = fault.upstream(ProviderClassification {
+                        http_status: Some(400),
+                        ..Default::default()
+                    });
+                }
+                if let Some(ProviderFailureReason::Stopped(stop)) =
+                    failure.error.provider_failure().map(|f| f.reason)
+                {
+                    fault = fault.stop(stop);
+                } else if attempt.decoder.state.completed
+                    && matches!(attempt.body, LiveBody::Http(_))
+                {
+                    fault = fault.stop(StopReason::AlreadyCompleted);
+                }
+                if self.hand_over(&failure, fault, cancellation).await? {
+                    continue;
+                }
+                let (delay, refresh) = self.context.decide(fault, &failure)?;
+                self.context.generation_sent = false;
+                self.hedge = None;
                 if let Some(attempt) = &self.attempt
                     && matches!(attempt.body, LiveBody::Http(_))
                 {
@@ -1236,17 +1115,15 @@ impl OpenAIResponsesTurn {
                     };
                     self.context.observe_retry(delay, cause);
                 }
-                self.context.tracker.scheduled(&failure.error, delay);
                 // Observers may request cancellation without re-entering this turn.
                 // Finalize now: the driver can drop the turn after this event.
                 if cancelled(cancellation) {
                     return Err(LoopError::Cancelled);
                 }
-                self.context.retries += 1;
                 self.attempt = None;
                 self.pending_reopen = true;
                 self.pending_delay = delay;
-                self.pending_refresh = attributable && unauthorized;
+                self.pending_refresh = refresh;
                 if self.attempt_output_emitted {
                     self.attempt_output_emitted = false;
                     return Ok(Some(ModelTurnEvent::ResponseAttemptSuperseded));
@@ -3711,34 +3588,7 @@ fn http_loop_error(error: HttpError) -> LoopError {
 #[derive(Debug)]
 struct AttemptFailure {
     error: Box<LoopError>,
-    retryable: bool,
-    /// Decided locally (cancellation, budgets, limits, invalid configuration).
-    /// No retry policy may override it, unlike an upstream failure.
-    local: bool,
     headers: Option<HeaderMap>,
-}
-
-impl AttemptFailure {
-    /// The one place that decides whether an upstream failure may be retried.
-    /// Under `retry_all` its status, type, code and message are irrelevant: only
-    /// `ResilienceConfig` limits it. Context overflow belongs to compaction.
-    /// Callers still enforce replay safety.
-    fn apply_policy(&mut self, retry_all: bool) {
-        if retry_all && !self.local {
-            self.retryable = !self.error.is_context_length_exceeded();
-        }
-    }
-
-    fn is_transport_failure(&self) -> bool {
-        self.error.provider_failure().is_some_and(|failure| {
-            matches!(
-                failure.reason,
-                ProviderFailureReason::Transport
-                    | ProviderFailureReason::AttemptTimeout
-                    | ProviderFailureReason::IdleTimeout
-            )
-        })
-    }
 }
 
 struct ResponsesRequestContext {
@@ -3752,12 +3602,11 @@ struct ResponsesRequestContext {
     turn_state: Arc<Mutex<Option<HeaderValue>>>,
     auth: AuthenticationAttempt,
     deadline: Option<LogicalDeadline>,
-    retries: usize,
-    refreshed: bool,
+    started_at: Instant,
     wire_bytes: usize,
-    tracker: RetryTracker,
+    recovery: Arc<Recovery>,
     websocket: Option<websocket::Lease>,
-    websocket_sent: bool,
+    generation_sent: bool,
 }
 
 fn charge_wire_bytes(
@@ -3767,37 +3616,58 @@ fn charge_wire_bytes(
 ) -> Result<(), AttemptFailure> {
     *wire_bytes = wire_bytes
         .checked_add(count)
-        .ok_or_else(|| local_failure("Responses wire-byte count overflowed"))?;
-    if *wire_bytes > limit {
-        return Err(local_failure(
-            "Responses logical turn exceeds configured wire-byte limit",
-        ));
-    }
+        .filter(|total| *total <= limit)
+        .ok_or_else(|| attempt_failure(StopReason::TransferLimit.error()))?;
     Ok(())
 }
 
 impl ResponsesRequestContext {
-    fn retry_all(&self) -> bool {
-        self.config.resilience.is_some() && self.client.retries_upstream_failures()
-    }
-
     fn observe_retry(&self, delay: Duration, cause: RetryCause) {
-        self.client
-            .observe_retry(self.tracker.started_at, self.retries, delay, cause);
+        self.client.observe_retry(
+            self.started_at,
+            self.recovery.retries().saturating_sub(1),
+            delay,
+            cause,
+        );
     }
 
-    fn note_failure(&mut self, failure: &AttemptFailure) -> Result<(), LoopError> {
-        self.tracker.note_failure(&failure.error);
-        // Delivery is ambiguous both during send and while awaiting a response.
-        // Keep the attempt cause, but block loop recovery from replaying a request
-        // that may have created server state.
-        if self.websocket_sent
-            && self.config.request_policy.store != Some(false)
-            && failure.is_transport_failure()
+    fn fault(&self, failure: &AttemptFailure, attributable: bool, rejected: bool) -> Fault {
+        let mut fault = Fault::from_error(&failure.error)
+            .hint(failure.headers.as_ref().and_then(agentkit_http::retry_hint))
+            .unsafe_replay(
+                self.generation_sent
+                    && self.config.request_policy.store != Some(false)
+                    && !rejected,
+            );
+        if attributable
+            && failure
+                .error
+                .provider_failure()
+                .is_some_and(|p| rejects_credential(p.upstream))
         {
-            return Err(local_error(ProviderFailureReason::ReplayUnsafe));
+            fault = fault.credentials();
         }
-        Ok(())
+        fault
+    }
+
+    fn decide(
+        &self,
+        fault: Fault,
+        failure: &AttemptFailure,
+    ) -> Result<(Duration, bool), LoopError> {
+        Self::decision(self.recovery.decide(fault), failure)
+    }
+
+    fn decision(action: Action, failure: &AttemptFailure) -> Result<(Duration, bool), LoopError> {
+        match action {
+            Action::Retry(delay) => Ok((delay, false)),
+            Action::Refresh => Ok((Duration::ZERO, true)),
+            Action::RepairContext => {
+                let source = failure.error.provider_failure().expect("context rejection");
+                Err(provider_error(source.reason, source.upstream))
+            }
+            Action::Stop(stop) => Err(stop.error()),
+        }
     }
 }
 
@@ -3879,7 +3749,11 @@ impl LiveAttempt {
     ) -> Result<(), AttemptFailure> {
         let max_wire_bytes = context.config.limits.max_wire_bytes;
         match chunk {
-            LiveChunk::Oversized => Err(local_failure(
+            // Tungstenite discards fragments without reporting how many bytes arrived.
+            LiveChunk::Oversized if max_wire_bytes != DEFAULT_MAX_WIRE_BYTES => {
+                Err(attempt_failure(StopReason::TransferLimit.error()))
+            }
+            LiveChunk::Oversized => Err(protocol_failure(
                 "Responses WebSocket message exceeds byte limit",
             )),
             // Receiving a control frame starts a new idle window, but does not
@@ -3949,17 +3823,47 @@ impl LiveAttempt {
     }
 }
 
-fn stopped_attempt(context: &ResponsesRequestContext, failure: AttemptFailure) -> LoopError {
-    if failure.error.provider_failure().is_some_and(|provider| {
-        matches!(provider.upstream.http_status, Some(401 | 403)) && !failure.retryable
-    }) {
-        local_error(ProviderFailureReason::Authentication)
-    } else if !failure.retryable {
-        *failure.error
-    } else if context.config.resilience.is_none() {
-        local_error(ProviderFailureReason::RetryDisabled)
-    } else {
-        local_error(ProviderFailureReason::RetryExhausted)
+async fn authenticate(
+    config: &OpenAIResponsesConfig,
+    previous: Option<&AuthenticationAttempt>,
+    recovery: &Recovery,
+    deadline: Option<&LogicalDeadline>,
+    cancellation: Option<&TurnCancellation>,
+) -> Result<AuthenticationAttempt, LoopError> {
+    loop {
+        let reason = match cancellable(
+            run_bounded_http(
+                config.authentication.authenticate(previous),
+                Some(config.setup_timeout()),
+                deadline,
+                "OpenAI authentication",
+            ),
+            cancellation,
+        )
+        .await?
+        {
+            Ok(auth) => return Ok(auth),
+            Err(
+                error @ HttpError::Timeout {
+                    operation: "logical request retry budget",
+                    ..
+                },
+            ) => return Err(http_loop_error(error)),
+            Err(HttpError::Timeout { .. }) => ProviderFailureReason::AttemptTimeout,
+            Err(error)
+                if request_status(&error)
+                    .is_some_and(|s| s.is_client_error() && !matches!(s.as_u16(), 408 | 429)) =>
+            {
+                return Err(StopReason::CredentialsRequired.error());
+            }
+            Err(error) if error.is_retryable_transport() => ProviderFailureReason::Transport,
+            Err(_) => return Err(StopReason::CredentialsRequired.error()),
+        };
+        match recovery.decide(Fault::new(reason)) {
+            Action::Retry(delay) => cancellable(recovery.wait(delay), cancellation).await??,
+            Action::Stop(stop) => return Err(stop.error()),
+            _ => return Err(StopReason::InvariantBroken.error()),
+        }
     }
 }
 
@@ -3967,32 +3871,19 @@ async fn refresh_authentication(
     context: &mut ResponsesRequestContext,
     cancellation: Option<&TurnCancellation>,
 ) -> Result<(), LoopError> {
-    let binding = context.auth.binding().map(str::to_owned);
-    let refreshed = cancellable(
-        run_bounded_http(
-            context
-                .config
-                .authentication
-                .authenticate(Some(&context.auth)),
-            Some(context.config.setup_timeout()),
-            context.deadline.as_ref(),
-            "OpenAI reauthentication",
-        ),
+    let refreshed = authenticate(
+        &context.config,
+        Some(&context.auth),
+        &context.recovery,
+        context.deadline.as_ref(),
         cancellation,
     )
-    .await?
-    .map_err(|error| match error {
-        HttpError::Timeout {
-            operation: "logical request retry budget",
-            ..
-        } => http_loop_error(error),
-        _ => local_error(ProviderFailureReason::Authentication),
-    })?;
-    if refreshed.binding() != binding.as_deref() {
+    .await?;
+    if refreshed.binding() != context.auth.binding() {
         return Err(local_error(ProviderFailureReason::Authentication));
     }
     context.auth = refreshed;
-    context.refreshed = true;
+
     Ok(())
 }
 
@@ -4021,7 +3912,7 @@ async fn open_live_attempt(
 ) -> Result<LiveAttempt, LoopError> {
     let mut pending = PendingHttpAttempt {
         client: context.client.clone(),
-        started_at: context.tracker.started_at,
+        started_at: context.started_at,
         cause: None,
     };
     loop {
@@ -4032,7 +3923,7 @@ async fn open_live_attempt(
             .and_then(|config| config.attempt_timeout);
         let attempt_deadline = attempt_timeout.map(LogicalDeadline::new);
         let logical_deadline = context.deadline.clone();
-        context.websocket_sent = false;
+        context.generation_sent = false;
         let opened_at = Instant::now();
         let open_timeout = Some(context.config.open_timeout());
         let opened = attempt_with_timeout(
@@ -4044,7 +3935,7 @@ async fn open_live_attempt(
         .await;
         // Optional inspection must not replace a known rejection and its
         // Retry-After with an opening timeout.
-        let mut result = match opened {
+        let result = match opened {
             Ok(attempt) => Ok(attempt),
             Err(OpenFailure::Failed(failure)) => Err(failure),
             Err(OpenFailure::Rejected {
@@ -4064,70 +3955,23 @@ async fn open_live_attempt(
                 Err(failure)
             }
         };
-        if let Err(failure) = &mut result {
-            context.note_failure(failure)?;
-            if context.websocket_sent {
-                // A timeout may interrupt the send after bytes have left the socket.
-                failure.retryable = failure.is_transport_failure();
-            }
-            failure.apply_policy(context.retry_all());
-        }
         match result {
             Ok(mut attempt) => {
                 attempt.deadline = attempt_deadline;
                 attempt.progress_at = opened_at;
                 return Ok(attempt);
             }
-            Err(failure) if is_unauthorized(&failure.error) && !context.refreshed => {
-                context.tracker.scheduled(&failure.error, Duration::ZERO);
-                refresh_authentication(context, cancellation).await?;
-                if let Some(cause) = pending.cause.clone() {
-                    context.observe_retry(Duration::ZERO, cause);
+            Err(failure) => {
+                let (delay, refresh) =
+                    context.decide(context.fault(&failure, true, false), &failure)?;
+                if refresh {
+                    refresh_authentication(context, cancellation).await?;
                 }
-            }
-            Err(failure)
-                if failure.retryable
-                    && context.retries
-                        < context
-                            .config
-                            .resilience
-                            .as_ref()
-                            .map_or(0, |config| config.max_retries) =>
-            {
-                let delay = context
-                    .config
-                    .resilience
-                    .as_ref()
-                    .expect("retry requires resilience")
-                    .retry_delay(context.retries, failure.headers.as_ref());
                 if let Some(cause) = pending.cause.clone() {
                     context.observe_retry(delay, cause);
                 }
-                context.tracker.scheduled(&failure.error, delay);
-                context.retries += 1;
-                cancellable(
-                    run_bounded_http(
-                        async {
-                            sleep(delay).await;
-                            Ok(())
-                        },
-                        None,
-                        context.deadline.as_ref(),
-                        "retry backoff",
-                    ),
-                    cancellation,
-                )
-                .await?
-                .map_err(http_loop_error)?;
-                context.tracker.completed_wait(delay);
-                // After the one immediate reactive refresh, subsequent 401s
-                // consume normal retry slots. Renew the rejected grant only
-                // after backoff so the next send starts with fresh credentials.
-                if is_unauthorized(&failure.error) {
-                    refresh_authentication(context, cancellation).await?;
-                }
+                cancellable(context.recovery.wait(delay), cancellation).await??;
             }
-            Err(failure) => return Err(stopped_attempt(context, failure)),
         }
     }
 }
@@ -4153,13 +3997,13 @@ async fn send_live_attempt(
     http_cause: &mut Option<RetryCause>,
 ) -> Result<LiveAttempt, OpenFailure> {
     deadline_remaining(context.deadline.as_ref())
-        .map_err(|error| nonretryable(http_loop_error(error)))?;
+        .map_err(|error| attempt_failure(http_loop_error(error)))?;
     // The transport-neutral request builder only stores the URL string. Reject
     // local endpoint errors before they become counted, retryable transport errors.
     reqwest::Url::parse(&context.config.endpoint)
         .ok()
         .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
-        .ok_or_else(|| nonretryable(local_error(ProviderFailureReason::InvalidRequest)))?;
+        .ok_or_else(|| attempt_failure(local_error(ProviderFailureReason::InvalidRequest)))?;
     let mut headers = context.config.headers.clone();
     headers.insert("accept", HeaderValue::from_static("text/event-stream"));
     headers.insert("content-type", HeaderValue::from_static("application/json"));
@@ -4167,7 +4011,7 @@ async fn send_live_attempt(
         headers.insert(
             "user-agent",
             HeaderValue::from_str(user_agent)
-                .map_err(|_| nonretryable(local_error(ProviderFailureReason::InvalidRequest)))?,
+                .map_err(|_| attempt_failure(local_error(ProviderFailureReason::InvalidRequest)))?,
         );
     } else {
         headers
@@ -4186,7 +4030,7 @@ async fn send_live_attempt(
         headers.insert(
             "originator",
             HeaderValue::from_str(originator)
-                .map_err(|_| nonretryable(local_error(ProviderFailureReason::InvalidRequest)))?,
+                .map_err(|_| attempt_failure(local_error(ProviderFailureReason::InvalidRequest)))?,
         );
     }
     if context.config.profile == OpenAIResponsesProfile::ChatGptPrivate {
@@ -4201,12 +4045,13 @@ async fn send_live_attempt(
                     .as_deref()
                     .unwrap_or(&context.session_id),
             )
-            .map_err(|_| nonretryable(local_error(ProviderFailureReason::InvalidRequest)))?,
+            .map_err(|_| attempt_failure(local_error(ProviderFailureReason::InvalidRequest)))?,
         );
-        headers.entry("thread-id").or_insert(
-            HeaderValue::from_str(&context.session_id)
-                .map_err(|_| nonretryable(local_error(ProviderFailureReason::InvalidRequest)))?,
-        );
+        headers
+            .entry("thread-id")
+            .or_insert(HeaderValue::from_str(&context.session_id).map_err(|_| {
+                attempt_failure(local_error(ProviderFailureReason::InvalidRequest))
+            })?);
         if let Ok(hint) = HeaderValue::from_str(&format!("model={}", context.config.model)) {
             headers.entry(X_CODEX_ROUTING_HINT).or_insert(hint);
         }
@@ -4229,23 +4074,40 @@ async fn send_live_attempt(
         return Ok(attempt);
     }
     // Auto: rejected upgrade (426), never a sent response.create.
+    // Repeated failures may be tied to a pooled connection. Keep the full
+    // body and idempotency key, and never replace a caller-supplied transport.
+    if context.config.owns_http_transport && context.recovery.retries() >= 2 {
+        context.client = reqwest::Client::builder()
+            .retry(reqwest::retry::never())
+            .build()
+            .map(Http::new)
+            .map_err(|_| local_failure("could not rebuild HTTP client"))?;
+    }
     let request = context
         .client
         .post(&context.config.endpoint)
         .headers(headers)
         .body(context.body.clone())
         .build()
-        .map_err(|error| nonretryable(http_loop_error(error)))?;
+        .map_err(|error| attempt_failure(http_loop_error(error)))?;
     deadline_remaining(context.deadline.as_ref())
-        .map_err(|error| nonretryable(http_loop_error(error)))?;
+        .map_err(|error| attempt_failure(http_loop_error(error)))?;
     let response = cancellable(
         async {
             // Count only a polled send, after preflight and cancellation checks.
-            context.tracker.count_send();
+            context.recovery.started_attempt();
+            context.generation_sent = true;
             *http_cause = Some(RetryCause::Transport);
             let response = context.client.execute(request).await?;
             // Capture headers before cancellation can win the response race.
             if !response.status().is_success() {
+                context.recovery.received_status(response.status().as_u16());
+                // A client rejection confirms non-delivery. A gateway failure does not.
+                if response.status().is_client_error()
+                    && response.status() != StatusCode::REQUEST_TIMEOUT
+                {
+                    context.generation_sent = false;
+                }
                 *http_cause = Some(RetryCause::HttpRejection(HttpRejection::from_response(
                     &response,
                 )));
@@ -4255,12 +4117,8 @@ async fn send_live_attempt(
         cancellation,
     )
     .await
-    .map_err(nonretryable)?
-    .map_err(|error: HttpError| AttemptFailure {
-        // The client refused to send, so nothing upstream failed.
-        local: !error.is_retryable_transport(),
-        ..transport_failure(error)
-    })?;
+    .map_err(attempt_failure)?
+    .map_err(transport_failure)?;
 
     let status = response.status();
     if !status.is_success() {
@@ -4315,19 +4173,8 @@ async fn status_failure(
     cancellation: Option<&TurnCancellation>,
 ) -> AttemptFailure {
     let config = &context.config;
-    let mut upstream = ProviderClassification {
-        http_status: Some(status.as_u16()),
-        ..ProviderClassification::default()
-    };
-    let retry_all = context.retry_all();
-    let mut retryable = retryable_response_status(status, config.profile);
-    // Inspect only bounded structured rejections. A 429 can signal permanent
-    // quota exhaustion under the default policy, and a 400 can signal
-    // context overflow regardless of policy.
-    if config.unbounded() && status == StatusCode::NOT_FOUND {
-        retryable = false;
-    }
-    if retry_all || status == StatusCode::BAD_REQUEST || (config.unbounded() && retryable) {
+    let mut upstream = retry::http_classification(&Value::Null, status.as_u16());
+    {
         let read = async {
             let mut bytes = Zeroizing::new(Vec::new());
             while let Some(chunk) = futures_util::StreamExt::next(&mut body).await {
@@ -4339,7 +4186,7 @@ async fn status_failure(
                 )?;
                 let total = bytes.len().saturating_add(chunk.len());
                 if total > config.limits.max_attempt_bytes {
-                    return Err(local_failure(
+                    return Err(protocol_failure(
                         "Responses rejection exceeds configured attempt byte limit",
                     ));
                 }
@@ -4357,67 +4204,34 @@ async fn status_failure(
         {
             Ok(Some(value)) => upstream = retry::http_classification(&value, status.as_u16()),
             Ok(None) => {}
-            Err(failure) if failure.retryable => {} // Optional inspection timed out.
-            Err(failure) => return failure,
+            Err(failure)
+                if failure
+                    .error
+                    .provider_failure()
+                    .is_some_and(|p| p.reason == ProviderFailureReason::AttemptTimeout) => {}
+            Err(mut failure) => {
+                // A rejected response still has a known status and requested
+                // delay when its body exceeds the attempt or transfer cap.
+                if !matches!(*failure.error, LoopError::Cancelled) {
+                    let reason = failure
+                        .error
+                        .provider_failure()
+                        .map_or(ProviderFailureReason::Protocol, |p| p.reason);
+                    *failure.error = provider_error(reason, upstream);
+                    failure.headers = headers;
+                }
+                return failure;
+            }
         }
-        retryable &= transient_upstream(upstream);
     }
     AttemptFailure {
         error: Box::new(provider_error(ProviderFailureReason::HttpStatus, upstream)),
-        retryable,
-        local: false,
         headers,
     }
 }
 
-fn transient_upstream(upstream: ProviderClassification) -> bool {
-    use UpstreamErrorKind::*;
-    let kinds = [upstream.error_type, upstream.code];
-    if kinds.iter().any(|kind| {
-        matches!(
-            kind,
-            AuthenticationError
-                | InvalidApiKey
-                | InvalidAuthentication
-                | Unauthorized
-                | InvalidRequestError
-                | PermissionDenied
-                | InsufficientQuota
-                | ContentPolicyViolation
-                | ContextLengthExceeded
-        )
-    }) {
-        return false;
-    }
-    if let Some(status) = upstream.http_status {
-        return matches!(status, 408 | 425 | 429 | 500 | 502 | 503 | 504 | 529);
-    }
-    kinds.iter().any(|kind| {
-        matches!(
-            kind,
-            ServiceUnavailableError
-                | ServerIsOverloaded
-                | ServerError
-                | RateLimitError
-                | RateLimitExceeded
-                | TemporarilyUnavailable
-        )
-    })
-}
-
-fn retryable_response_status(status: StatusCode, profile: OpenAIResponsesProfile) -> bool {
-    is_retryable_status(status)
-        || (profile == OpenAIResponsesProfile::ChatGptPrivate
-            && matches!(status.as_u16(), 404 | 529))
-}
-
 fn attempt_timeout_failure(_timeout: Duration) -> AttemptFailure {
-    AttemptFailure {
-        error: Box::new(local_error(ProviderFailureReason::AttemptTimeout)),
-        retryable: true,
-        local: false,
-        headers: None,
-    }
+    attempt_failure(local_error(ProviderFailureReason::AttemptTimeout))
 }
 
 async fn attempt_with_timeout<F, T, E>(
@@ -4433,7 +4247,7 @@ where
     let timed = async {
         let remaining = match deadline_remaining(deadline) {
             Ok(value) => value,
-            Err(error) => return Err(nonretryable(http_loop_error(error)).into()),
+            Err(error) => return Err(attempt_failure(http_loop_error(error)).into()),
         };
         let timeout = match (timeout, remaining) {
             (Some(operation), Some(remaining)) => operation.min(remaining),
@@ -4448,11 +4262,11 @@ where
         match select(timer, future).await {
             Either::Right((result, _)) => {
                 deadline_remaining(deadline)
-                    .map_err(|error| nonretryable(http_loop_error(error)))?;
+                    .map_err(|error| attempt_failure(http_loop_error(error)))?;
                 result
             }
             Either::Left((_, _)) if budget_limited => {
-                Err(nonretryable(http_loop_error(HttpError::Timeout {
+                Err(attempt_failure(http_loop_error(HttpError::Timeout {
                     operation: "logical request retry budget",
                     timeout: deadline.expect("budget timeout has deadline").budget,
                 }))
@@ -4465,8 +4279,6 @@ where
         Ok(result) => result,
         Err(error) => Err(AttemptFailure {
             error: Box::new(error),
-            retryable: false,
-            local: true,
             headers: None,
         }
         .into()),
@@ -4530,7 +4342,7 @@ impl ResponsesSseDecoder {
     fn push(&mut self, bytes: &[u8]) -> Result<(), AttemptFailure> {
         self.received = self.received.saturating_add(bytes.len());
         if self.received > self.max_attempt_bytes {
-            return Err(local_failure(
+            return Err(protocol_failure(
                 "Responses SSE attempt exceeds configured byte limit",
             ));
         }
@@ -4562,7 +4374,7 @@ impl ResponsesSseDecoder {
         else {
             self.scan_pos = self.buffer.len();
             if self.buffer.len().saturating_sub(self.buffer_start) > self.max_attempt_bytes {
-                return Err(local_failure(
+                return Err(protocol_failure(
                     "Responses SSE event exceeds configured byte limit",
                 ));
             }
@@ -4570,7 +4382,7 @@ impl ResponsesSseDecoder {
         };
         let start = self.buffer_start;
         if end - start > self.max_attempt_bytes {
-            return Err(local_failure(
+            return Err(protocol_failure(
                 "Responses SSE event exceeds configured byte limit",
             ));
         }
@@ -4613,8 +4425,6 @@ impl ResponsesSseDecoder {
                 error: Box::new(LoopError::Provider(
                     "Responses SSE closed with a partial event".into(),
                 )),
-                retryable: true,
-                local: false,
                 headers: None,
             });
         }
@@ -4629,8 +4439,6 @@ impl ResponsesSseDecoder {
                 error: Box::new(LoopError::Provider(
                     "Responses SSE closed with a partial event".into(),
                 )),
-                retryable: true,
-                local: false,
                 headers: None,
             });
         }
@@ -4645,7 +4453,7 @@ impl ResponsesSseDecoder {
     fn charge_websocket_bytes(&mut self, bytes: usize) -> Result<(), AttemptFailure> {
         self.received = self.received.saturating_add(bytes);
         if self.received > self.max_attempt_bytes {
-            return Err(local_failure(
+            return Err(protocol_failure(
                 "Responses WebSocket attempt exceeds byte limit",
             ));
         }
@@ -5012,14 +4820,15 @@ fn consume_json_into(
             .and_then(|s| u16::try_from(s).ok())
             .and_then(|s| StatusCode::from_u16(s).ok())
         {
-            // A wrapped HTTP error before response.created is an explicit
-            // request rejection. A failure of an accepted response is not.
-            *request_rejected = !state.created && !status.is_success();
+            // A gateway failure or timeout can hide an already stored generation.
+            *request_rejected = !state.created
+                && matches!(
+                    status.as_u16(),
+                    400 | 401 | 403 | 404 | 405 | 413 | 415 | 422 | 429
+                );
             let mut classification = stream_classification(&value, &kind);
             classification.http_status = Some(status.as_u16());
             *failure.error = provider_error(ProviderFailureReason::ResponseFailed, classification);
-            failure.retryable = !terminal_stream_rejection(classification)
-                && retryable_response_status(status, state.profile);
         } else if !state.created && rejects_credential(stream_classification(&value, &kind)) {
             *request_rejected = true;
         }
@@ -5144,18 +4953,11 @@ impl ResponsesState {
         }
     }
 
-    fn begin_event(
-        &mut self,
-        counts_as_progress: bool,
-        sequence: Option<u64>,
-    ) -> Result<(), AttemptFailure> {
+    fn begin_event(&mut self, sequence: Option<u64>) -> Result<(), AttemptFailure> {
         if self.terminal {
             return Err(protocol_failure(
                 "Responses event followed a terminal event",
             ));
-        }
-        if counts_as_progress {
-            self.progress = self.progress.saturating_add(1);
         }
         if let Some(sequence) = sequence {
             if self
@@ -5203,6 +5005,9 @@ impl ResponsesState {
             limits.max_text_bytes,
             "Responses text delta is missing",
         )?;
+        if delta.is_empty() {
+            return Ok(());
+        }
         let target = if reasoning {
             &mut item.reasoning
         } else {
@@ -5253,7 +5058,7 @@ impl ResponsesState {
         )?;
         let entry = item.function_arguments.get_or_insert_with(String::new);
         if entry.len().saturating_add(delta.len()) > limits.max_text_bytes {
-            return Err(local_failure(
+            return Err(protocol_failure(
                 "Responses output exceeds configured text bounds",
             ));
         }
@@ -5270,7 +5075,7 @@ impl ResponsesState {
         sub_index: u64,
         delta: &str,
     ) -> Result<(), AttemptFailure> {
-        self.begin_event(true, sequence)?;
+        self.begin_event(sequence)?;
         if kind == "response.function_call_arguments.delta" {
             self.apply_arguments_delta(item_id, output_index, Some(delta))
         } else {
@@ -5281,28 +5086,27 @@ impl ResponsesState {
                 Some(delta),
                 kind == "response.reasoning_summary_text.delta",
             )
+        }?;
+        if !delta.is_empty() {
+            self.progress = self.progress.saturating_add(1);
         }
+        Ok(())
     }
 
     fn consume(&mut self, kind: &str, value: &Value) -> Result<(), AttemptFailure> {
-        let counts_as_progress = kind.starts_with("response.")
-            && !matches!(
-                kind,
-                "response.queued" | "response.in_progress" | "response.metadata"
-            );
         let sequence = match value.get("sequence_number") {
             Some(sequence) => Some(sequence.as_u64().ok_or_else(|| {
                 protocol_failure("Responses SSE sequence is not an unsigned integer")
             })?),
             None => None,
         };
-        self.begin_event(counts_as_progress, sequence)?;
+        self.begin_event(sequence)?;
 
         match kind {
             "response.created" => self.created(value),
             "response.in_progress" => {
                 self.require_created()?;
-                self.observe_response(value.get("response"), "response.in_progress")
+                return self.observe_response(value.get("response"), "response.in_progress");
             }
             "response.output_item.added" => self.output_item_added(value),
             "response.content_part.added" => self.section_added(value, false),
@@ -5344,18 +5148,15 @@ impl ResponsesState {
                         }
                     }
                 }
-                let retryable = stream_failure_retryable(self.profile, value, kind);
                 Err(AttemptFailure {
                     error: Box::new(provider_error(
                         ProviderFailureReason::ResponseFailed,
                         stream_classification(value, kind),
                     )),
-                    retryable,
-                    local: false,
                     headers: None,
                 })
             }
-            "keepalive" => Ok(()),
+            "keepalive" => return Ok(()),
             "codex.response.metadata" => {
                 if let Some(captured) = responses_turn_state(value)? {
                     *self
@@ -5363,7 +5164,7 @@ impl ResponsesState {
                         .lock()
                         .map_err(|_| local_failure("turn-state lock poisoned"))? = Some(captured);
                 }
-                Ok(())
+                return Ok(());
             }
             "response.metadata" => {
                 self.require_created()?;
@@ -5376,11 +5177,21 @@ impl ResponsesState {
                         .lock()
                         .map_err(|_| local_failure("turn-state lock poisoned"))? = Some(captured);
                 }
-                Ok(())
+                return Ok(());
             }
-            _ if self.profile == OpenAIResponsesProfile::ChatGptPrivate => Ok(()),
+            _ if self.profile == OpenAIResponsesProfile::ChatGptPrivate => return Ok(()),
             _ => Err(protocol_failure("unsupported Responses SSE event kind")),
+        }?;
+        // Ignored extensions and metadata return above. Failed transitions never count.
+        if !kind.ends_with(".delta")
+            || value
+                .get("delta")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+        {
+            self.progress = self.progress.saturating_add(1);
         }
+        Ok(())
     }
 
     fn created(&mut self, value: &Value) -> Result<(), AttemptFailure> {
@@ -5705,7 +5516,9 @@ impl ResponsesState {
                     .and_then(Value::as_array)
                     .ok_or_else(|| protocol_failure("output message content is malformed"))?;
                 if content.len() > self.limits.max_items {
-                    return Err(local_failure("output message has too many content parts"));
+                    return Err(protocol_failure(
+                        "output message has too many content parts",
+                    ));
                 }
                 let mut parts = Vec::new();
                 for (index, raw) in content.iter().enumerate() {
@@ -5869,7 +5682,9 @@ impl ResponsesState {
                     .and_then(Value::as_array)
                     .ok_or_else(|| protocol_failure("reasoning summary is malformed"))?;
                 if summaries.len() > self.limits.max_items {
-                    return Err(local_failure("reasoning output has too many summary parts"));
+                    return Err(protocol_failure(
+                        "reasoning output has too many summary parts",
+                    ));
                 }
                 let encrypted = item
                     .get("encrypted_content")
@@ -5881,7 +5696,7 @@ impl ResponsesState {
                         return Err(protocol_failure("encrypted reasoning is missing"));
                     }
                     if !fits {
-                        return Err(local_failure(
+                        return Err(protocol_failure(
                             "encrypted reasoning exceeds configured text bounds",
                         ));
                     }
@@ -6083,8 +5898,6 @@ impl ResponsesState {
                 error: Box::new(LoopError::Provider(
                     "OpenAI Responses SSE stream closed before a terminal event".into(),
                 )),
-                retryable: true,
-                local: false,
                 headers: None,
             });
         }
@@ -6150,7 +5963,7 @@ fn append_part(
             .expect("inserted part accumulator")
     };
     if part.text.len().saturating_add(delta.len()) > limits.max_text_bytes {
-        return Err(local_failure(
+        return Err(protocol_failure(
             "Responses streamed content exceeds configured text bounds",
         ));
     }
@@ -6174,7 +5987,7 @@ fn nonnegative(value: &Value, field: &str, max_items: usize) -> Result<u64, Atte
 
 fn bounded_index(index: u64, max_items: usize) -> Result<u64, AttemptFailure> {
     if index >= max_items as u64 {
-        return Err(local_failure(
+        return Err(protocol_failure(
             "Responses output exceeds configured item bounds",
         ));
     }
@@ -6189,7 +6002,7 @@ fn bounded_text<'a>(
 ) -> Result<&'a str, AttemptFailure> {
     let value = value.ok_or_else(|| protocol_failure(missing))?;
     if value.len() > max_text_bytes {
-        return Err(local_failure(
+        return Err(protocol_failure(
             "Responses output exceeds configured text bounds",
         ));
     }
@@ -6202,7 +6015,7 @@ fn bounded_id(value: Option<&Value>) -> Result<&str, AttemptFailure> {
         .filter(|value| !value.is_empty())
         .ok_or_else(|| protocol_failure("Responses ID is missing"))?;
     if id.len() > 512 {
-        return Err(local_failure("Responses ID exceeds its length limit"));
+        return Err(protocol_failure("Responses ID exceeds its length limit"));
     }
     Ok(id)
 }
@@ -6230,7 +6043,7 @@ fn zeroizing_extend(
         .len()
         .checked_add(bytes.len())
         .filter(|length| *length <= limit)
-        .ok_or_else(|| local_failure("Responses SSE buffer exceeds canonical bounds"))?;
+        .ok_or_else(|| protocol_failure("Responses SSE buffer exceeds canonical bounds"))?;
     if new_len > buffer.capacity() {
         let capacity = buffer.capacity().saturating_mul(2).max(new_len).min(limit);
         let mut replacement = Vec::with_capacity(capacity);
@@ -6449,130 +6262,42 @@ fn stable_idempotency_key(session: &str, turn: &str, body: &[u8]) -> String {
     format!("agentkit-{left:016x}{right:016x}")
 }
 
-fn transport_failure(error: HttpError) -> AttemptFailure {
-    let retryable = error.is_retryable_transport();
-    // Protocol rejections must stay terminal under loop transport recovery.
-    if !retryable
-        && matches!(
-            error,
-            HttpError::Other(_) | HttpError::Body(_) | HttpError::Request(_)
-        )
-    {
-        return AttemptFailure {
-            // A malformed local request also surfaces as `Request`.
-            local: matches!(error, HttpError::Request(_)),
-            ..nonretryable(local_error(ProviderFailureReason::Protocol))
-        };
-    }
-    AttemptFailure {
-        error: Box::new(http_loop_error(error)),
-        retryable,
-        local: false,
-        headers: None,
-    }
-}
-
-/// The peer sent something this adapter cannot accept.
-fn protocol_failure(message: &str) -> AttemptFailure {
-    AttemptFailure {
-        local: false,
-        ..local_failure(message)
-    }
-}
-
-/// A local invariant or configured limit failed. Resending cannot help.
-fn local_failure(message: &str) -> AttemptFailure {
-    nonretryable(LoopError::Provider(message.into()))
-}
-
-// A wrapped transient status must not override a policy or context rejection.
-fn terminal_stream_rejection(classification: ProviderClassification) -> bool {
-    classification.code == UpstreamErrorKind::ContextLengthExceeded
-        || [classification.code, classification.error_type]
-            .contains(&UpstreamErrorKind::ContentPolicyViolation)
-}
-
-fn stream_failure_retryable(profile: OpenAIResponsesProfile, value: &Value, kind: &str) -> bool {
-    // A confirmed context rejection cannot succeed by resending the same input,
-    // including private code-only envelopes with no HTTP status or error type.
-    if terminal_stream_rejection(stream_classification(value, kind)) {
-        return false;
-    }
-    let error = if kind == "response.failed" {
-        value.pointer("/response/error").unwrap_or(&Value::Null)
-    } else {
-        value.get("error").unwrap_or(value)
+fn request_status(error: &HttpError) -> Option<StatusCode> {
+    let HttpError::Request(source) = error else {
+        return None;
     };
-    let code = error
-        .get("code")
-        .or_else(|| value.get("code"))
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    if profile == OpenAIResponsesProfile::Public {
-        return matches!(
-            code,
-            "server_error" | "rate_limit_exceeded" | "temporarily_unavailable"
-        );
-    }
-    let error_type = error
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    let status = error
-        .get("status")
-        .or_else(|| value.get("status"))
-        .or_else(|| value.pointer("/response/status_code"))
-        .and_then(Value::as_u64);
-    let authentication = status.is_some_and(|status| status == 401 || status == 403)
-        || [code, error_type].iter().any(|value| {
-            matches!(
-                *value,
-                "authentication_error"
-                    | "invalid_api_key"
-                    | "invalid_authentication"
-                    | "unauthorized"
-            )
-        });
-    let permanent = status.is_some_and(|status| {
-        matches!(
-            status,
-            400 | 402 | 403 | 404 | 405 | 406 | 410 | 413 | 415 | 422 | 501 | 505
-        )
-    }) || [code, error_type].iter().any(|value| {
-        [
-            "billing",
-            "data_residency_mismatch",
-            "image_too_large",
-            "image_too_small",
-            "image_parse_error",
-            "empty_image_file",
-            "image_file_too_large",
-            "image_file_too_small",
-            "image_file_not_image",
-            "content_policy",
-            "deactivated",
-            "insufficient",
-            "invalid",
-            "not_found",
-            "not_supported",
-            "permission",
-            "quota",
-            "unsupported",
-        ]
-        .iter()
-        .any(|marker| value.contains(marker))
-    });
-    !authentication
-        && !permanent
-        && status
-            .is_none_or(|status| matches!(status, 408 | 425 | 429 | 500 | 502 | 503 | 504 | 529))
+    source.downcast_ref::<reqwest::Error>()?.status()
 }
 
-fn nonretryable(error: LoopError) -> AttemptFailure {
+fn transport_failure(error: HttpError) -> AttemptFailure {
+    if let Some(status) = request_status(&error) {
+        return attempt_failure(provider_error(
+            ProviderFailureReason::HttpStatus,
+            retry::http_classification(&Value::Null, status.as_u16()),
+        ));
+    }
+    match error {
+        HttpError::Request(_) if !error.is_retryable_transport() => {
+            attempt_failure(local_error(ProviderFailureReason::InvalidRequest))
+        }
+        HttpError::Other(_) | HttpError::Body(_) if !error.is_retryable_transport() => {
+            attempt_failure(local_error(ProviderFailureReason::Protocol))
+        }
+        _ => attempt_failure(http_loop_error(error)),
+    }
+}
+
+fn protocol_failure(message: &str) -> AttemptFailure {
+    attempt_failure(LoopError::Provider(message.into()))
+}
+
+fn local_failure(_message: &str) -> AttemptFailure {
+    attempt_failure(StopReason::InvariantBroken.error())
+}
+
+fn attempt_failure(error: LoopError) -> AttemptFailure {
     AttemptFailure {
         error: Box::new(error),
-        retryable: false,
-        local: true,
         headers: None,
     }
 }
@@ -6591,13 +6316,6 @@ fn rejects_credential(upstream: ProviderClassification) -> bool {
             )
         }),
     }
-}
-
-fn is_unauthorized(error: &LoopError) -> bool {
-    error.provider_failure().is_some_and(|failure| {
-        failure.reason == ProviderFailureReason::HttpStatus
-            && failure.upstream.http_status == Some(401)
-    })
 }
 
 fn cancelled(cancellation: Option<&TurnCancellation>) -> bool {
@@ -6660,9 +6378,35 @@ mod tests {
         body: &'static str,
     }
 
+    fn instant_retries(retries: usize, seconds: u64) -> ResilienceConfig {
+        ResilienceConfig {
+            max_retries: retries,
+            retry_budget: Duration::from_secs(seconds),
+            attempt_timeout: None,
+            stream_idle_timeout: None,
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+        }
+    }
+
+    fn wire(status: StatusCode, body: &'static str) -> WireResponse {
+        WireResponse {
+            status,
+            headers: sse_headers(),
+            body,
+        }
+    }
+
     struct ScriptedClient {
         responses: Mutex<VecDeque<WireResponse>>,
         requests: Mutex<Vec<HttpRequest>>,
+    }
+
+    fn scripted<const N: usize>(responses: [WireResponse; N]) -> Arc<ScriptedClient> {
+        Arc::new(ScriptedClient {
+            responses: Mutex::new(responses.into()),
+            requests: Mutex::default(),
+        })
     }
 
     #[async_trait]
@@ -6928,40 +6672,25 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
     #[tokio::test]
     async fn refreshes_once_and_replays_stable_body_and_idempotency_key_before_output() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let client = Arc::new(ScriptedClient {
-            responses: Mutex::new(VecDeque::from([
-                WireResponse {
-                    status: StatusCode::UNAUTHORIZED,
-                    headers: HeaderMap::new(),
-                    body: "",
-                },
-                WireResponse {
-                    status: StatusCode::OK,
-                    headers: sse_headers(),
-                    body: "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":1,\"response\":{\"id\":\"discarded-response\",\"model\":\"gpt-test\"}}\n\n",
-                },
-                WireResponse {
-                    status: StatusCode::OK,
-                    headers: sse_headers(),
-                    body: SUCCESS,
-                },
-            ])),
-            requests: Mutex::new(Vec::new()),
-        });
+        let client = scripted([
+            WireResponse {
+                status: StatusCode::UNAUTHORIZED,
+                headers: HeaderMap::new(),
+                body: "",
+            },
+            wire(
+                StatusCode::OK,
+                "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":1,\"response\":{\"id\":\"discarded-response\",\"model\":\"gpt-test\"}}\n\n",
+            ),
+            wire(StatusCode::OK, SUCCESS),
+        ]);
         let config = OpenAIResponsesConfig::public(
             "gpt-test",
             Authentication::new(RefreshingAuth {
                 calls: calls.clone(),
             }),
         )
-        .with_resilience(ResilienceConfig {
-            max_retries: 1,
-            retry_budget: Duration::from_secs(1),
-            attempt_timeout: None,
-            stream_idle_timeout: None,
-            initial_backoff: Duration::ZERO,
-            max_backoff: Duration::ZERO,
-        });
+        .with_resilience(instant_retries(2, 1));
         let adapter = OpenAIResponsesAdapter::with_client(config, Http::from_arc(client.clone()));
         let mut session = adapter
             .start_session(SessionConfig::new("session"))
@@ -7023,14 +6752,11 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
     #[tokio::test]
     async fn reactive_refresh_rejects_changed_authentication_binding() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let client = Arc::new(ScriptedClient {
-            responses: Mutex::new(VecDeque::from([WireResponse {
-                status: StatusCode::UNAUTHORIZED,
-                headers: HeaderMap::new(),
-                body: "",
-            }])),
-            requests: Mutex::new(Vec::new()),
-        });
+        let client = scripted([WireResponse {
+            status: StatusCode::UNAUTHORIZED,
+            headers: HeaderMap::new(),
+            body: "",
+        }]);
         let config = OpenAIResponsesConfig::public(
             "gpt-test",
             Authentication::new(BindingChangingAuth {
@@ -7056,41 +6782,25 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
     }
 
     #[tokio::test]
-    async fn retries_retryable_status_and_honors_none_as_no_retry() {
+    async fn retries_by_default_and_honors_explicit_no_retries() {
         for (resilience, expected_requests, succeeds) in [
-            (
-                Some(ResilienceConfig {
-                    max_retries: 1,
-                    retry_budget: Duration::from_secs(1),
-                    attempt_timeout: None,
-                    stream_idle_timeout: None,
-                    initial_backoff: Duration::ZERO,
-                    max_backoff: Duration::ZERO,
-                }),
-                2,
-                true,
-            ),
-            (None, 1, false),
+            (Some(instant_retries(1, 1)), 2, true),
+            (Some(ResilienceConfig::no_retries()), 1, false),
+            (None, 2, true),
         ] {
-            let client = Arc::new(ScriptedClient {
-                responses: Mutex::new(VecDeque::from([
-                    WireResponse {
-                        status: StatusCode::SERVICE_UNAVAILABLE,
-                        headers: HeaderMap::from_iter([(
-                            header::HeaderName::from_static("x-request-id"),
-                            HeaderValue::from_static("req_503"),
-                        )]),
-                        body: "",
-                    },
-                    WireResponse {
-                        status: StatusCode::OK,
-                        headers: sse_headers(),
-                        body: SUCCESS,
-                    },
-                ])),
-                requests: Mutex::new(Vec::new()),
-            });
+            let client = scripted([
+                WireResponse {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    headers: HeaderMap::from_iter([(
+                        header::HeaderName::from_static("x-request-id"),
+                        HeaderValue::from_static("req_503"),
+                    )]),
+                    body: "",
+                },
+                wire(StatusCode::OK, SUCCESS),
+            ]);
             let mut config = OpenAIResponsesConfig::new("secret", "gpt-test");
+            let default_policy = resilience.is_none();
             config.resilience = resilience;
             let observations = Arc::new(Mutex::new(Vec::new()));
             let captured = observations.clone();
@@ -7108,7 +6818,15 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
             assert_eq!(observations.len(), 1);
             let event = &observations[0];
             assert_eq!(event.retry_number, succeeds.then_some(0));
-            assert_eq!(event.delay, succeeds.then_some(Duration::ZERO));
+            if default_policy {
+                assert!(
+                    event
+                        .delay
+                        .is_some_and(|d| d <= ResilienceConfig::default().initial_backoff)
+                );
+            } else {
+                assert_eq!(event.delay, succeeds.then_some(Duration::ZERO));
+            }
             let RetryCause::HttpRejection(rejection) = &event.cause else {
                 panic!("expected a rejection");
             };
@@ -7390,30 +7108,20 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
             headers,
             body: SUCCESS,
         };
-        let client = Arc::new(ScriptedClient {
-            responses: Mutex::new(VecDeque::from([
-                WireResponse {
-                    status: StatusCode::SERVICE_UNAVAILABLE,
-                    headers: state("state-1"),
-                    body: "",
-                },
-                ok(state("state-1")),
-                ok(state("state-2")),
-                ok(sse_headers()),
-                ok(sse_headers()),
-            ])),
-            requests: Mutex::new(Vec::new()),
-        });
+        let client = scripted([
+            WireResponse {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                headers: state("state-1"),
+                body: "",
+            },
+            ok(state("state-1")),
+            ok(state("state-2")),
+            ok(sse_headers()),
+            ok(sse_headers()),
+        ]);
         let config =
             OpenAIResponsesConfig::chatgpt_private("gpt-test", Authentication::bearer("secret"))
-                .with_resilience(ResilienceConfig {
-                    max_retries: 1,
-                    retry_budget: Duration::from_secs(1),
-                    attempt_timeout: None,
-                    stream_idle_timeout: None,
-                    initial_backoff: Duration::ZERO,
-                    max_backoff: Duration::ZERO,
-                });
+                .with_resilience(instant_retries(1, 1));
         let adapter = OpenAIResponsesAdapter::with_client(config, Http::from_arc(client.clone()));
         let mut session = adapter
             .start_session(SessionConfig::new("session"))
@@ -7460,15 +7168,12 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
             headers,
             body: SUCCESS,
         };
-        let client = Arc::new(ScriptedClient {
-            responses: Mutex::new(VecDeque::from([
-                ok(state("state-1")),
-                ok(sse_headers()),
-                ok(state("state-2")),
-                ok(sse_headers()),
-            ])),
-            requests: Mutex::new(Vec::new()),
-        });
+        let client = scripted([
+            ok(state("state-1")),
+            ok(sse_headers()),
+            ok(state("state-2")),
+            ok(sse_headers()),
+        ]);
         let adapter = OpenAIResponsesAdapter::with_client(
             OpenAIResponsesConfig::chatgpt_private("gpt-test", Authentication::bearer("secret")),
             Http::from_arc(client.clone()),
@@ -7512,15 +7217,8 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
 
     #[tokio::test]
     async fn private_session_id_header_follows_prompt_cache_key() {
-        let ok = || WireResponse {
-            status: StatusCode::OK,
-            headers: sse_headers(),
-            body: SUCCESS,
-        };
-        let client = Arc::new(ScriptedClient {
-            responses: Mutex::new(VecDeque::from([ok(), ok(), ok()])),
-            requests: Mutex::new(Vec::new()),
-        });
+        let ok = || wire(StatusCode::OK, SUCCESS);
+        let client = scripted([ok(), ok(), ok()]);
         let adapter = OpenAIResponsesAdapter::with_client(
             OpenAIResponsesConfig::chatgpt_private("gpt-test", Authentication::bearer("secret")),
             Http::from_arc(client.clone()),
@@ -7580,10 +7278,7 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
             headers,
             body: SUCCESS,
         };
-        let client = Arc::new(ScriptedClient {
-            responses: Mutex::new(VecDeque::from([response.clone(), response])),
-            requests: Mutex::new(Vec::new()),
-        });
+        let client = scripted([response.clone(), response]);
         let config = OpenAIResponsesConfig::chatgpt_private(
             "gpt-test",
             Authentication::new(BindingChangingAuth {
@@ -7607,14 +7302,7 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
 
     #[tokio::test]
     async fn public_profile_sends_no_routing_hint() {
-        let client = Arc::new(ScriptedClient {
-            responses: Mutex::new(VecDeque::from([WireResponse {
-                status: StatusCode::OK,
-                headers: sse_headers(),
-                body: SUCCESS,
-            }])),
-            requests: Mutex::new(Vec::new()),
-        });
+        let client = scripted([wire(StatusCode::OK, SUCCESS)]);
         let adapter = OpenAIResponsesAdapter::with_client(
             OpenAIResponsesConfig::public("gpt-test", Authentication::bearer("secret")),
             Http::from_arc(client.clone()),
@@ -7636,31 +7324,10 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
             "event: response.metadata\ndata: {\"type\":\"response.metadata\",\"sequence_number\":2,\"headers\":{\"X-Codex-Turn-State\":[\"retry-state\"]}}\n\n",
             "event: response.failed\ndata: {\"type\":\"response.failed\",\"sequence_number\":3,\"response\":{\"id\":\"resp-1\",\"model\":\"gpt-test\",\"error\":{\"code\":\"server_error\"}}}\n\n",
         );
-        let client = Arc::new(ScriptedClient {
-            responses: Mutex::new(VecDeque::from([
-                WireResponse {
-                    status: StatusCode::OK,
-                    headers: sse_headers(),
-                    body: FAILED,
-                },
-                WireResponse {
-                    status: StatusCode::OK,
-                    headers: sse_headers(),
-                    body: SUCCESS,
-                },
-            ])),
-            requests: Mutex::new(Vec::new()),
-        });
+        let client = scripted([wire(StatusCode::OK, FAILED), wire(StatusCode::OK, SUCCESS)]);
         let config =
             OpenAIResponsesConfig::chatgpt_private("gpt-test", Authentication::bearer("secret"))
-                .with_resilience(ResilienceConfig {
-                    max_retries: 1,
-                    retry_budget: Duration::from_secs(1),
-                    attempt_timeout: None,
-                    stream_idle_timeout: None,
-                    initial_backoff: Duration::ZERO,
-                    max_backoff: Duration::ZERO,
-                });
+                .with_resilience(instant_retries(1, 1));
         let adapter = OpenAIResponsesAdapter::with_client(config, Http::from_arc(client.clone()));
         let mut session = adapter
             .start_session(SessionConfig::new("session"))
@@ -7672,6 +7339,34 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
         assert!(!requests[0].headers.contains_key(X_CODEX_TURN_STATE));
         assert_eq!(requests[1].headers[X_CODEX_TURN_STATE], "retry-state");
         assert_eq!(requests[0].body, requests[1].body);
+    }
+
+    #[tokio::test]
+    async fn authentication_timeouts_spend_retries_but_not_sends() {
+        let config =
+            OpenAIResponsesConfig::public("gpt-test", Authentication::new(SlowAuthentication))
+                .with_resilience(ResilienceConfig {
+                    attempt_timeout: Some(Duration::from_millis(1)),
+                    ..Default::default()
+                });
+        let recovery = Recovery::new(
+            ProviderRoute::OpenAiResponses,
+            None,
+            1,
+            Duration::MAX,
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        let error = authenticate(&config, None, &recovery, None, None)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.provider_failure().unwrap().reason,
+            ProviderFailureReason::RetryExhausted
+        );
+        assert_eq!(recovery.accounting().attempts, 0);
+        assert_eq!(recovery.retries(), 1);
     }
 
     struct SlowAuthentication;
@@ -7757,14 +7452,11 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
 
     #[tokio::test]
     async fn logical_deadline_also_bounds_reactive_refresh() {
-        let client = Arc::new(ScriptedClient {
-            responses: Mutex::new(VecDeque::from([WireResponse {
-                status: StatusCode::UNAUTHORIZED,
-                headers: HeaderMap::new(),
-                body: "",
-            }])),
-            requests: Mutex::new(Vec::new()),
-        });
+        let client = scripted([WireResponse {
+            status: StatusCode::UNAUTHORIZED,
+            headers: HeaderMap::new(),
+            body: "",
+        }]);
         let config = OpenAIResponsesConfig::public(
             "gpt-test",
             Authentication::new(SlowRefreshAuthentication(AtomicUsize::new(0))),
@@ -7913,30 +7605,9 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
             "event: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"sequence_number\":3,\"item_id\":\"failed-item\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\"}}\n\n",
             "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":4,\"item_id\":\"failed-item\",\"output_index\":0,\"content_index\":0,\"delta\":\"visible\"}\n\n",
         );
-        let client = Arc::new(ScriptedClient {
-            responses: Mutex::new(VecDeque::from([
-                WireResponse {
-                    status: StatusCode::OK,
-                    headers: sse_headers(),
-                    body: PARTIAL,
-                },
-                WireResponse {
-                    status: StatusCode::OK,
-                    headers: sse_headers(),
-                    body: SUCCESS,
-                },
-            ])),
-            requests: Mutex::new(Vec::new()),
-        });
+        let client = scripted([wire(StatusCode::OK, PARTIAL), wire(StatusCode::OK, SUCCESS)]);
         let config =
-            OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(ResilienceConfig {
-                max_retries: 1,
-                retry_budget: Duration::from_secs(1),
-                attempt_timeout: None,
-                stream_idle_timeout: None,
-                initial_backoff: Duration::ZERO,
-                max_backoff: Duration::ZERO,
-            });
+            OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(instant_retries(1, 1));
         let adapter = OpenAIResponsesAdapter::with_client(config, Http::from_arc(client.clone()));
         let mut session = adapter
             .start_session(SessionConfig::new("session"))
@@ -7957,7 +7628,7 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
         assert!(saw_visible);
         assert_eq!(
             error.provider_failure().unwrap().reason,
-            ProviderFailureReason::ReplayUnsafe
+            ProviderFailureReason::Stopped(StopReason::OutputIrrevocable)
         );
         assert_eq!(client.requests.lock().unwrap().len(), 1);
     }
@@ -7970,30 +7641,9 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
             "event: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"sequence_number\":3,\"item_id\":\"failed-item\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\"}}\n\n",
             "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":4,\"item_id\":\"failed-item\",\"output_index\":0,\"content_index\":0,\"delta\":\"replace me\"}\n\n",
         );
-        let client = Arc::new(ScriptedClient {
-            responses: Mutex::new(VecDeque::from([
-                WireResponse {
-                    status: StatusCode::OK,
-                    headers: sse_headers(),
-                    body: PARTIAL,
-                },
-                WireResponse {
-                    status: StatusCode::OK,
-                    headers: sse_headers(),
-                    body: SUCCESS,
-                },
-            ])),
-            requests: Mutex::new(Vec::new()),
-        });
+        let client = scripted([wire(StatusCode::OK, PARTIAL), wire(StatusCode::OK, SUCCESS)]);
         let config =
-            OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(ResilienceConfig {
-                max_retries: 1,
-                retry_budget: Duration::from_secs(1),
-                attempt_timeout: None,
-                stream_idle_timeout: None,
-                initial_backoff: Duration::ZERO,
-                max_backoff: Duration::ZERO,
-            });
+            OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(instant_retries(1, 1));
         let adapter = OpenAIResponsesAdapter::with_client(config, Http::from_arc(client.clone()));
         let session_config = SessionConfig::new("session").with_response_attempt_supersession();
         let mut session = adapter.start_session(session_config).await.unwrap();
@@ -8021,21 +7671,18 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
     #[tokio::test]
     async fn performs_only_one_reactive_refresh() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let client = Arc::new(ScriptedClient {
-            responses: Mutex::new(VecDeque::from([
-                WireResponse {
-                    status: StatusCode::UNAUTHORIZED,
-                    headers: HeaderMap::new(),
-                    body: "",
-                },
-                WireResponse {
-                    status: StatusCode::UNAUTHORIZED,
-                    headers: HeaderMap::new(),
-                    body: "",
-                },
-            ])),
-            requests: Mutex::new(Vec::new()),
-        });
+        let client = scripted([
+            WireResponse {
+                status: StatusCode::UNAUTHORIZED,
+                headers: HeaderMap::new(),
+                body: "",
+            },
+            WireResponse {
+                status: StatusCode::UNAUTHORIZED,
+                headers: HeaderMap::new(),
+                body: "",
+            },
+        ]);
         let config = OpenAIResponsesConfig::public(
             "gpt-test",
             Authentication::new(RefreshingAuth {
@@ -8201,7 +7848,7 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
     }
 
     #[test]
-    fn private_unknown_events_are_ignored_and_statusless_failures_retry_unless_permanent() {
+    fn private_unknown_events_are_ignored_and_errors_are_classified() {
         let unknown = b"event: response.future_hint\ndata: {\"type\":\"response.future_hint\",\"sequence_number\":1}\n\n";
         let mut private = ResponsesSseDecoder::with_policy(
             "gpt-test",
@@ -8216,16 +7863,55 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
         let mut public = ResponsesSseDecoder::new("gpt-test", "session");
         assert!(public.push(unknown).is_err());
 
-        assert!(stream_failure_retryable(
-            OpenAIResponsesProfile::ChatGptPrivate,
-            &json!({"type": "error", "error": {"type": "brand_new_error", "code": "never_seen_before"}}),
-            "error",
-        ));
-        assert!(!stream_failure_retryable(
-            OpenAIResponsesProfile::ChatGptPrivate,
-            &json!({"type": "error", "error": {"type": "invalid_request_error", "code": "invalid_prompt"}}),
-            "error",
-        ));
+        assert_eq!(private.state.progress, 0);
+        for name in ["brand_new_error", "invalid_request_error"] {
+            let upstream =
+                stream_classification(&json!({"type":"error","error":{"type":name}}), "error");
+            assert_eq!(
+                upstream.error_type == UpstreamErrorKind::Unknown,
+                name == "brand_new_error"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_unknown_and_rejected_frames_never_advance_progress() {
+        let mut decoder = ResponsesSseDecoder::new("gpt-test", "session");
+        let state = &mut decoder.state;
+        state.profile = OpenAIResponsesProfile::ChatGptPrivate;
+        state
+            .consume("response.created", &json!({"response":{"id":"r"}}))
+            .unwrap();
+        state
+            .consume("response.future_event", &json!({"delta":"not output"}))
+            .unwrap();
+        assert_eq!(state.progress, 1);
+        state
+            .consume(
+                "response.output_item.added",
+                &json!({"output_index":0,"item":{"id":"m","type":"message"}}),
+            )
+            .unwrap();
+        state.consume("response.content_part.added",&json!({"item_id":"m","output_index":0,"content_index":0,"part":{"type":"output_text"}})).unwrap();
+        let kind = "response.output_text.delta";
+        state.consume_fast_delta(kind, None, "m", 0, 0, "").unwrap();
+        state
+            .consume(
+                kind,
+                &json!({"item_id":"m","output_index":0,"content_index":0,"delta":""}),
+            )
+            .unwrap();
+        assert!(
+            state
+                .consume_fast_delta(kind, None, "wrong", 0, 0, "invalid")
+                .is_err()
+        );
+        assert_eq!(state.progress, 3);
+        assert!(state.events.is_empty());
+        state
+            .consume_fast_delta(kind, None, "m", 0, 0, "x")
+            .unwrap();
+        assert_eq!(state.progress, 4);
     }
 
     #[test]
@@ -8258,7 +7944,7 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
                 ..OpenAIResponsesLimits::default()
             },
             OpenAIResponsesLimits {
-                max_attempt_bytes: DEFAULT_MAX_WIRE_BYTES + 1,
+                max_wire_bytes: DEFAULT_MAX_ATTEMPT_BYTES - 1,
                 ..OpenAIResponsesLimits::default()
             },
         ] {
@@ -8327,51 +8013,46 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
     }
 
     #[test]
-    fn private_response_status_retry_policy_is_scoped() {
-        assert!(retryable_response_status(
-            StatusCode::NOT_FOUND,
-            OpenAIResponsesProfile::ChatGptPrivate,
-        ));
-        assert!(retryable_response_status(
-            StatusCode::from_u16(529).unwrap(),
-            OpenAIResponsesProfile::ChatGptPrivate,
-        ));
-        assert!(!retryable_response_status(
-            StatusCode::NOT_FOUND,
-            OpenAIResponsesProfile::Public,
-        ));
+    fn generic_response_statuses_do_not_prove_permanent_failure() {
+        for route in [
+            ProviderRoute::OpenAiResponses,
+            ProviderRoute::OpenAiChatGptResponses,
+        ] {
+            let recovery = Recovery::new(
+                route,
+                None,
+                2,
+                Duration::MAX,
+                Duration::ZERO,
+                Duration::ZERO,
+            );
+            for status in [502, 529] {
+                let upstream = retry::http_classification(&Value::Null, status);
+                assert!(matches!(
+                    recovery
+                        .decide(Fault::new(ProviderFailureReason::HttpStatus).upstream(upstream)),
+                    Action::Retry(_)
+                ));
+            }
+        }
     }
 
     #[tokio::test]
     async fn private_http_529_retries_and_custom_attribution_is_sent() {
         let status_529 = StatusCode::from_u16(529).unwrap();
-        let client = Arc::new(ScriptedClient {
-            responses: Mutex::new(VecDeque::from([
-                WireResponse {
-                    status: status_529,
-                    headers: HeaderMap::new(),
-                    body: "",
-                },
-                WireResponse {
-                    status: StatusCode::OK,
-                    headers: sse_headers(),
-                    body: SUCCESS,
-                },
-            ])),
-            requests: Mutex::new(Vec::new()),
-        });
+        let client = scripted([
+            WireResponse {
+                status: status_529,
+                headers: HeaderMap::new(),
+                body: "",
+            },
+            wire(StatusCode::OK, SUCCESS),
+        ]);
         let config =
             OpenAIResponsesConfig::chatgpt_private("gpt-test", Authentication::bearer("secret"))
                 .with_user_agent("example-client/test")
                 .with_originator("example-client")
-                .with_resilience(ResilienceConfig {
-                    max_retries: 1,
-                    retry_budget: Duration::from_secs(1),
-                    attempt_timeout: None,
-                    stream_idle_timeout: None,
-                    initial_backoff: Duration::ZERO,
-                    max_backoff: Duration::ZERO,
-                });
+                .with_resilience(instant_retries(1, 1));
         let adapter = OpenAIResponsesAdapter::with_client(config, Http::from_arc(client.clone()));
         let mut session = adapter
             .start_session(SessionConfig::new("session"))
@@ -8556,14 +8237,7 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
             });
             let config = OpenAIResponsesConfig::new("secret", "gpt-test")
                 .with_progress_timeouts(Some(FIRST), None)
-                .with_resilience(ResilienceConfig {
-                    max_retries: 1,
-                    retry_budget: Duration::from_secs(5),
-                    attempt_timeout: None,
-                    stream_idle_timeout: None,
-                    initial_backoff: Duration::ZERO,
-                    max_backoff: Duration::ZERO,
-                });
+                .with_resilience(instant_retries(1, 5));
             let adapter =
                 OpenAIResponsesAdapter::with_client(config, Http::from_arc(client.clone()));
             let mut session = adapter
@@ -8603,21 +8277,10 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
 
     #[tokio::test]
     async fn aggregate_wire_limit_spans_retries() {
-        let client = Arc::new(ScriptedClient {
-            responses: Mutex::new(VecDeque::from([
-                WireResponse {
-                    status: StatusCode::OK,
-                    headers: sse_headers(),
-                    body: "1234567890",
-                },
-                WireResponse {
-                    status: StatusCode::OK,
-                    headers: sse_headers(),
-                    body: "1234567890",
-                },
-            ])),
-            requests: Mutex::new(Vec::new()),
-        });
+        let client = scripted([
+            wire(StatusCode::OK, "1234567890"),
+            wire(StatusCode::OK, "1234567890"),
+        ]);
         let config = OpenAIResponsesConfig::new("secret", "gpt-test")
             .with_limits(OpenAIResponsesLimits {
                 max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
@@ -8626,14 +8289,7 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
                 max_items: DEFAULT_MAX_ITEMS,
                 max_text_bytes: 8,
             })
-            .with_resilience(ResilienceConfig {
-                max_retries: 3,
-                retry_budget: Duration::from_secs(1),
-                attempt_timeout: None,
-                stream_idle_timeout: None,
-                initial_backoff: Duration::ZERO,
-                max_backoff: Duration::ZERO,
-            });
+            .with_resilience(instant_retries(3, 1));
         let adapter = OpenAIResponsesAdapter::with_client(config, Http::from_arc(client.clone()));
         let mut session = adapter
             .start_session(SessionConfig::new("session"))
@@ -8643,7 +8299,7 @@ data: {"type":"response.completed","sequence_number":18,"response":{"id":"resp-1
         let error = turn.next_event(None).await.unwrap_err();
         assert_eq!(
             error.provider_failure().unwrap().reason,
-            ProviderFailureReason::Protocol
+            ProviderFailureReason::Stopped(StopReason::TransferLimit)
         );
         assert_eq!(client.requests.lock().unwrap().len(), 2);
     }

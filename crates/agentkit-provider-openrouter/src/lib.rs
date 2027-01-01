@@ -92,7 +92,7 @@ pub struct OpenRouterConfig {
     pub reasoning_effort: Option<ReasoningEffort>,
     /// Request SSE streaming responses. Defaults to `true`.
     pub streaming: bool,
-    /// Optional retry and timeout policy. `None` preserves single-attempt behavior.
+    /// Retry and timeout overrides. `None` uses `ResilienceConfig::default()`.
     pub resilience: Option<ResilienceConfig>,
     /// Arbitrary extra fields merged into the request body.
     pub extra_body: MetadataMap,
@@ -149,7 +149,7 @@ impl OpenRouterConfig {
         self.with_authentication(Authentication::new(provider))
     }
 
-    /// Enables request and pre-visible-output retries and timeouts.
+    /// Overrides request and stream retries and timeouts.
     pub fn with_resilience(mut self, resilience: ResilienceConfig) -> Self {
         self.resilience = Some(resilience);
         self
@@ -387,7 +387,9 @@ fn context_overflow(body: &str) -> bool {
         return false;
     };
     let overflow = |v: &Value| {
-        v["code"] == "context_length_exceeded" || v["type"] == "context_length_exceeded"
+        v["code"] == "context_length_exceeded"
+            || v["type"] == "context_length_exceeded"
+            || v["metadata"]["error_type"] == "context_length_exceeded"
     };
     if overflow(error) {
         return true;
@@ -514,11 +516,14 @@ impl CompletionsProvider for OpenRouterProvider {
         status: agentkit_http::StatusCode,
         body: &str,
     ) -> Result<(), LoopError> {
-        if status == agentkit_http::StatusCode::BAD_REQUEST && context_overflow(body) {
+        if (status == agentkit_http::StatusCode::BAD_REQUEST || status.is_success())
+            && context_overflow(body)
+        {
             use agentkit_loop::{
                 ProviderClassification, ProviderFailure, ProviderFailureReason, UpstreamErrorKind,
             };
             return Err(LoopError::ProviderFailure(Box::new(ProviderFailure {
+                recovery_complete: false,
                 route: Default::default(),
                 reason: ProviderFailureReason::InvalidRequest,
                 last_attempt_reason: Some(ProviderFailureReason::HttpStatus),
@@ -718,7 +723,7 @@ impl OpenRouterAdapter {
         Ok(Self(CompletionsAdapter::new(provider)?))
     }
 
-    /// Creates an adapter using a caller-supplied HTTP transport and retry policy.
+    /// Creates an adapter using a caller-supplied HTTP transport.
     pub fn with_client(config: OpenRouterConfig, client: agentkit_http::Http) -> Self {
         Self(CompletionsAdapter::with_client(
             OpenRouterProvider::from(config),
@@ -736,7 +741,7 @@ impl OpenRouterAdapter {
         self.with_authentication(Authentication::new(provider))
     }
 
-    /// Enables retry and timeout behavior.
+    /// Overrides retry and timeout settings.
     pub fn with_resilience(self, resilience: ResilienceConfig) -> Self {
         Self(self.0.with_resilience(resilience))
     }
@@ -779,14 +784,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn context_rejections_are_typed_only_for_direct_or_wrapped_bad_requests() {
+    fn context_rejections_include_canonical_in_band_and_wrapped_errors() {
         use agentkit_http::StatusCode;
         let provider = OpenRouterProvider::from(OpenRouterConfig::new("key", "model"));
         for body in [
+            r#"{"error":{"code":400,"metadata":{"error_type":"context_length_exceeded"}}}"#,
             r#"{"error":{"code":"context_length_exceeded","message":"private"}}"#,
             r#"{"error":{"metadata":{"raw":{"error":{"type":"context_length_exceeded","message":"private"}}}}}"#,
             r#"{"error":{"metadata":{"raw":"{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"private\"}}"}}}"#,
         ] {
+            assert!(
+                provider
+                    .preprocess_response(StatusCode::OK, body)
+                    .is_err_and(|e| e.is_context_length_exceeded())
+            );
             let err = provider
                 .preprocess_response(StatusCode::BAD_REQUEST, body)
                 .unwrap_err();

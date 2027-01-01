@@ -16,7 +16,7 @@ pub const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1
 
 const DEFAULT_MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_MAX_ATTEMPT_BYTES: usize = 16 * 1024 * 1024;
-const DEFAULT_MAX_WIRE_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_MAX_WIRE_BYTES: usize = usize::MAX;
 
 /// Gemini API-key authentication for the `x-goog-api-key` header.
 ///
@@ -386,7 +386,7 @@ pub struct GeminiConfig {
     pub extra_headers: HeaderMap,
     /// Whether to request SSE streaming via `:streamGenerateContent?alt=sse`. Defaults to `true`.
     pub streaming: bool,
-    /// Optional retry and timeout policy. `None` preserves single-attempt behavior.
+    /// Retry and timeout overrides. `None` uses [`ResilienceConfig::default`].
     pub resilience: Option<ResilienceConfig>,
     /// Defensive request and wire-byte bounds.
     pub limits: GeminiLimits,
@@ -579,7 +579,7 @@ impl GeminiConfig {
         self.with_authentication(Authentication::new(provider))
     }
 
-    /// Enables request and pre-visible-output retries and timeouts.
+    /// Overrides retry and timeout defaults. Use [`ResilienceConfig::no_retries`] for one send.
     pub fn with_resilience(mut self, resilience: ResilienceConfig) -> Self {
         self.resilience = Some(resilience);
         self
