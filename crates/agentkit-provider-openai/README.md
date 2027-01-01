@@ -50,11 +50,9 @@ non-secret credential identity or generation with
 binding, the adapter fails rather than sending the already encoded, binding-bound
 body. Inference retries by default, with no aggregate transfer or wall-clock
 limit. Use `.with_resilience(ResilienceConfig::no_retries())` for a single
-attempt, or set explicit backoff, timeout and retry limits. An explicit
-`max_wire_bytes` stops the turn with `TransferLimit` when exceeded. A malformed
-or oversized individual attempt can retry when replay is safe. With a finite
-wire limit, an oversized WebSocket message stops the turn because the socket
-cannot report how many bytes it discarded.
+attempt, or set explicit backoff, timeout and retry limits. Exceeding `max_attempt_bytes` or an explicit
+`max_wire_bytes` stops the turn with `TransferLimit`. This includes oversized
+WebSocket messages even when no aggregate limit is set.
 
 Responses retries reuse one clone-cheap serialized request body and a
 body-bound idempotency key. With storage enabled or unspecified, the adapter

@@ -3650,7 +3650,11 @@ impl ResponsesRequestContext {
     }
 
     fn fault(&self, failure: &AttemptFailure, attributable: bool, rejected: bool) -> Fault {
-        let mut fault = Fault::from_error(&failure.error)
+        let mut fault = Fault::from_error(&failure.error);
+        if fault.stop_reason().is_some() {
+            return fault;
+        }
+        fault = fault
             .hint(failure.headers.as_ref().and_then(agentkit_http::retry_hint))
             .unsafe_replay(
                 self.generation_sent
@@ -3768,12 +3772,7 @@ impl LiveAttempt {
         let max_wire_bytes = context.config.limits.max_wire_bytes;
         match chunk {
             // Tungstenite discards fragments without reporting how many bytes arrived.
-            LiveChunk::Oversized if max_wire_bytes != DEFAULT_MAX_WIRE_BYTES => {
-                Err(attempt_failure(StopReason::TransferLimit.error()))
-            }
-            LiveChunk::Oversized => Err(protocol_failure(
-                "Responses WebSocket message exceeds byte limit",
-            )),
+            LiveChunk::Oversized => Err(attempt_failure(StopReason::TransferLimit.error())),
             // Receiving a control frame starts a new idle window, but does not
             // advance the decoder or reset an explicitly configured progress gap.
             LiveChunk::Heartbeat(bytes) => {
@@ -4191,7 +4190,18 @@ async fn status_failure(
     cancellation: Option<&TurnCancellation>,
 ) -> AttemptFailure {
     let config = &context.config;
-    let mut upstream = retry::http_classification(&Value::Null, status.as_u16());
+    // Private gateways can return empty, plain-text or unreadable 404s.
+    // Only a structured rejection supplies evidence beyond the routing status.
+    let private_404 =
+        status == StatusCode::NOT_FOUND && config.profile == OpenAIResponsesProfile::ChatGptPrivate;
+    let mut upstream = if private_404 {
+        ProviderClassification {
+            http_status: Some(404),
+            ..Default::default()
+        }
+    } else {
+        retry::http_classification(&Value::Null, status.as_u16())
+    };
     {
         let read = async {
             let mut bytes = Zeroizing::new(Vec::new());
@@ -4204,16 +4214,16 @@ async fn status_failure(
                 )?;
                 let total = bytes.len().saturating_add(chunk.len());
                 if total > config.limits.max_attempt_bytes {
-                    return Err(protocol_failure(
-                        "Responses rejection exceeds configured attempt byte limit",
-                    ));
+                    return Err(attempt_failure(StopReason::TransferLimit.error()));
                 }
                 if total > 64 * 1024 {
                     return Ok(None);
                 }
                 bytes.extend_from_slice(&chunk);
             }
-            Ok(serde_json::from_slice::<Value>(&bytes).ok())
+            Ok(serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .filter(|value| !private_404 || value.get("error").is_some_and(Value::is_object)))
         };
         let cap = Duration::from_secs(2);
         let timeout = remaining.map_or(cap, |time| time.min(cap));
@@ -4360,9 +4370,7 @@ impl ResponsesSseDecoder {
     fn push(&mut self, bytes: &[u8]) -> Result<(), AttemptFailure> {
         self.received = self.received.saturating_add(bytes.len());
         if self.received > self.max_attempt_bytes {
-            return Err(protocol_failure(
-                "Responses SSE attempt exceeds configured byte limit",
-            ));
+            return Err(attempt_failure(StopReason::TransferLimit.error()));
         }
         if self.buffer_start == self.buffer.len() {
             self.buffer.clear();
@@ -4471,9 +4479,7 @@ impl ResponsesSseDecoder {
     fn charge_websocket_bytes(&mut self, bytes: usize) -> Result<(), AttemptFailure> {
         self.received = self.received.saturating_add(bytes);
         if self.received > self.max_attempt_bytes {
-            return Err(protocol_failure(
-                "Responses WebSocket attempt exceeds byte limit",
-            ));
+            return Err(attempt_failure(StopReason::TransferLimit.error()));
         }
         Ok(())
     }

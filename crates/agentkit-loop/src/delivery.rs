@@ -46,6 +46,7 @@ struct Prefix {
     incoming: Option<PartId>,
     matched: Option<usize>,
     replace_only: bool,
+    usage: Option<agentkit_core::Usage>,
 }
 
 impl Prefix {
@@ -57,7 +58,18 @@ impl Prefix {
     }
     fn project(&mut self, mut event: Event, out: &mut VecDeque<Event>) {
         use Delta::{AppendText, BeginPart};
+        // A matching prefix hides the reset, so publishing speculative usage
+        // would leak counts from a discarded attempt. Keep only the latest snapshot.
+        if let Event::Usage(mut usage) = event {
+            if let Some(previous) = self.usage.take() {
+                usage.tokens = usage.tokens.or(previous.tokens);
+                usage.cost = usage.cost.or(previous.cost);
+            }
+            self.usage = Some(usage);
+            return;
+        }
         if matches!(event, Event::ResponseAttemptSuperseded) {
+            self.usage = None;
             if !self.replace_only && self.visible.is_some() {
                 self.matched = Some(0);
                 self.incoming = None;
@@ -155,6 +167,11 @@ impl Prefix {
                     self.text = String::new()
                 }
             }
+        }
+        if matches!(event, Event::Finished(_))
+            && let Some(usage) = self.usage.take()
+        {
+            out.push_back(Event::Usage(usage));
         }
         out.push_back(event);
     }
@@ -350,13 +367,16 @@ mod tests {
     async fn prefix_uses_content_not_provider_ids_or_chunk_boundaries() {
         use Event::ResponseAttemptSuperseded as Reset;
         let mode = OutputDelivery::Reconcile { max_bytes: 32 };
+        let usage = || Event::Usage(Default::default());
         let input = vec![
+            usage(),
             start("a"),
             text("a", "hi 🍏"),
             Reset,
             start("b"),
             text("b", "hi"),
             Reset,
+            usage(),
             start("c"),
             text("c", "h"),
             text("c", "i 🍏!"),
@@ -370,6 +390,7 @@ mod tests {
                 text("a", "hi 🍏"),
                 text("a", "!"),
                 text("a", "!"),
+                usage(),
                 end()
             ]
         );
@@ -378,7 +399,12 @@ mod tests {
             ("", vec![Reset, start("b")]),
             ("ho", vec![Reset, start("b"), text("b", "ho")]),
         ] {
-            let mut events = vec![start("a"), text("a", "hi"), Reset, start("b")];
+            let mut events = vec![usage(), start("a"), text("a", "hi"), Reset];
+            if s == "ho" {
+                events.push(usage());
+                suffix.push(usage());
+            }
+            events.push(start("b"));
             if !s.is_empty() {
                 events.push(text("b", s))
             }

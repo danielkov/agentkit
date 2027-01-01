@@ -213,7 +213,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-loop"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "agentkit-core",
  "agentkit-task-manager",
@@ -373,7 +373,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-provider-openai"
-version = "0.13.1"
+version = "0.13.2"
 dependencies = [
  "agentkit-adapter-completions",
  "agentkit-core",
