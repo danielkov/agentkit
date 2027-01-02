@@ -2764,6 +2764,15 @@ where
                     }
                     res
                 };
+                let next_result = match next_result {
+                    Ok(Some(ModelTurnEvent::Finished(result))) => {
+                        match cut_off_by_provider(&result.finish_reason, cancellation.as_ref()) {
+                            Some(error) => Err(error),
+                            None => Ok(Some(ModelTurnEvent::Finished(result))),
+                        }
+                    }
+                    other => other,
+                };
                 let event = match next_result {
                     Ok(Some(event)) => event,
                     Err(LoopError::Cancelled) => {
@@ -5515,6 +5524,39 @@ fn record_inference_error(span: &tracing::Span, error: &LoopError) {
 }
 
 /// Inference is unbounded. Context recovery is too, unless the host set a budget.
+/// A provider can report a failure as the finish reason of a response. That
+/// response is not complete, so it is retried like any other provider error.
+fn cut_off_by_provider(
+    reason: &FinishReason,
+    cancellation: Option<&TurnCancellation>,
+) -> Option<LoopError> {
+    let code = match reason {
+        FinishReason::Blocked => UpstreamErrorKind::ContentPolicyViolation,
+        FinishReason::Error => UpstreamErrorKind::Unknown,
+        // OpenRouter reports an upstream failure this way.
+        FinishReason::Other(reason) if reason == "error" => UpstreamErrorKind::Unknown,
+        // Only the caller can cancel its own turn.
+        FinishReason::Cancelled if !cancellation.is_some_and(TurnCancellation::is_cancelled) => {
+            UpstreamErrorKind::Unknown
+        }
+        FinishReason::Cancelled
+        | FinishReason::Completed
+        | FinishReason::ToolCall
+        | FinishReason::MaxTokens
+        | FinishReason::Other(_) => return None,
+    };
+    Some(LoopError::ProviderFailure(Box::new(ProviderFailure {
+        route: ProviderRoute::Unknown,
+        reason: ProviderFailureReason::ResponseFailed,
+        last_attempt_reason: None,
+        upstream: ProviderClassification {
+            code,
+            ..Default::default()
+        },
+        accounting: Default::default(),
+    })))
+}
+
 async fn recovery_bound<T>(
     future: impl std::future::Future<Output = Result<T, LoopError>>,
     recovery: Option<ContextRecoveryInfo>,

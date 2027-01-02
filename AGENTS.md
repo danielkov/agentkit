@@ -15,7 +15,7 @@ No provider error proves that the next attempt will fail:
 Inference ends early only for an `inference::StopReason`:
 
 1. the caller cancelled, or reached a limit that the caller set;
-2. the response is already complete; or
+2. the response is already complete (one that the provider blocked or cut off is not); or
 3. this process could not build the request, so nothing was ever sent.
 
 The defaults set no limit. A long outage is a long wait with a visible reason (`AgentEvent::ProviderRetry`), not a failed turn. Repeated cost, repeated output and a stored duplicate response are accepted trade-offs. Output that is already visible is superseded, never a reason to stop.

@@ -509,6 +509,64 @@ mod context_recovery {
         );
     }
 
+    /// Answers with each reason in turn, then completes.
+    #[derive(Clone)]
+    struct CutOff(StdArc<StdMutex<VecDeque<FinishReason>>>);
+    impl ModelAdapter for CutOff {
+        type Session = Self;
+        async fn start_session(&self, _: SessionConfig) -> Result<Self, LoopError> {
+            Ok(self.clone())
+        }
+    }
+    impl ModelSession for CutOff {
+        type Turn = RecoveryTurn;
+        async fn begin_turn(
+            &mut self,
+            _: TurnRequest,
+            _: Option<&TurnCancellation>,
+        ) -> Result<Self::Turn, LoopError> {
+            let mut event = finished();
+            if let Some(reason) = self.0.lock().unwrap().pop_front()
+                && let ModelTurnEvent::Finished(result) = &mut event
+            {
+                result.finish_reason = reason;
+                result.output_items = vec![Arc::new(Item::text(ItemKind::Assistant, "cut"))];
+            }
+            Ok(RecoveryTurn {
+                cancellations: Default::default(),
+                polls: Default::default(),
+                hold_when_empty: false,
+                retry_after: None,
+                events: VecDeque::from([Ok(event)]),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_response_that_the_provider_cut_off_is_retried() {
+        for reason in [
+            FinishReason::Blocked,
+            FinishReason::Error,
+            FinishReason::Other("error".into()),
+            FinishReason::Cancelled,
+        ] {
+            let pending = StdArc::new(StdMutex::new(VecDeque::from([reason])));
+            let agent = Agent::builder()
+                .model(CutOff(pending.clone()))
+                .input(vec![Item::text(ItemKind::User, "hello")])
+                .build()
+                .unwrap();
+            let mut driver = agent.start(SessionConfig::new("cut-off")).await.unwrap();
+            let LoopStep::Finished(result) = driver.next().await.unwrap() else {
+                panic!("expected completion")
+            };
+            assert_eq!(result.finish_reason, FinishReason::Completed);
+            assert!(pending.lock().unwrap().is_empty());
+            let transcript = driver.snapshot().transcript;
+            assert!(!format!("{transcript:?}").contains("cut"));
+        }
+    }
+
     #[tokio::test]
     async fn provider_delays_outlast_local_backoff_but_allow_cancellation() {
         for site in [
