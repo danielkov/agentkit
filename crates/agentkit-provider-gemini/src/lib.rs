@@ -989,7 +989,8 @@ async fn next_streaming_event(
         };
 
         // The response is complete. Noise after it changes nothing.
-        if state.translator.is_done() {
+        if state.translator.saw_terminal_signal() {
+            state.translator.finalize_into(&mut state.pending);
             continue;
         }
         state.body = Box::pin(futures_util::stream::empty());
@@ -2597,39 +2598,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn trailing_sse_cut_inside_utf8_after_finish_reason_is_retried() {
-        // Complete chunk with finishReason followed by an incomplete UTF-8 byte sequence at EOF
-        let mut raw = br#"data: {"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}]}
+    async fn a_finished_response_survives_a_corrupt_tail() {
+        // An incomplete frame that ends inside a character, and an invalid byte.
+        for tail in [
+            b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"\xE3\x81".as_slice(),
+            b"\xFF",
+        ] {
+            let mut raw = br#"data: {"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}]}
 
-data: {"candidates":[{"content":{"role":"model","parts":[{"text":""#.to_vec();
-        raw.extend_from_slice(&[0xE3, 0x81]); // incomplete 3-byte UTF-8 char
-        let response = Ok(HttpResponse::new(
-            StatusCode::OK,
-            HeaderMap::new(),
-            "https://example.test".into(),
-            Box::pin(stream::once(async move { Ok(Bytes::from(raw)) })),
-        ));
-        let client = Arc::new(SequenceClient::new(vec![response, ok_response(COMPLETE)]));
-        let config = GeminiConfig::new("k", "gemini-2.5-flash").unwrap();
-        let adapter = GeminiAdapter::with_client(config, Http::from_arc(client.clone()));
-        let mut session = adapter
-            .start_session(SessionConfig::new("s1"))
-            .await
-            .unwrap();
-        let mut turn = session
-            .begin_turn(sample_turn_request(), None)
-            .await
-            .unwrap();
-        let mut superseded = false;
-        loop {
-            match turn.next_event(None).await.unwrap().unwrap() {
-                ModelTurnEvent::Finished(_) => break,
-                ModelTurnEvent::ResponseAttemptSuperseded => superseded = true,
-                _ => {}
-            }
+"#.to_vec();
+            raw.extend_from_slice(tail);
+            let response = Ok(HttpResponse::new(
+                StatusCode::OK,
+                HeaderMap::new(),
+                "https://example.test".into(),
+                Box::pin(stream::once(async move { Ok(Bytes::from(raw)) })),
+            ));
+            let client = Arc::new(SequenceClient::new(vec![response, ok_response(COMPLETE)]));
+            let config = GeminiConfig::new("k", "gemini-2.5-flash").unwrap();
+            let adapter = GeminiAdapter::with_client(config, Http::from_arc(client.clone()));
+            let mut session = adapter
+                .start_session(SessionConfig::new("s1"))
+                .await
+                .unwrap();
+            let mut turn = session
+                .begin_turn(sample_turn_request(), None)
+                .await
+                .unwrap();
+            let result = loop {
+                match turn.next_event(None).await.unwrap().unwrap() {
+                    ModelTurnEvent::Finished(result) => break result,
+                    ModelTurnEvent::ResponseAttemptSuperseded => {
+                        panic!("replaced a complete answer")
+                    }
+                    _ => {}
+                }
+            };
+            assert_eq!(result.finish_reason, FinishReason::Completed);
+            assert_eq!(client.calls.load(Ordering::SeqCst), 1);
         }
-        assert!(superseded, "a truncated tail must not emit Finished");
-        assert_eq!(client.calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

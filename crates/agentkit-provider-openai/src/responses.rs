@@ -486,6 +486,7 @@ impl ModelAdapter for OpenAIResponsesAdapter {
             websocket: Arc::new(Mutex::new(websocket::Session::default())),
             turn_state: Arc::new(Mutex::new(None)),
             turn_scope: None,
+            renewed: Arc::default(),
             wire_cache: ResponsesWireCache::default(),
         })
     }
@@ -505,6 +506,8 @@ pub struct OpenAIResponsesSession {
     websocket: Arc<Mutex<websocket::Session>>,
     turn_state: Arc<Mutex<Option<HeaderValue>>>,
     turn_scope: Option<(Option<String>, agentkit_core::TurnId)>,
+    /// A credential for another account, kept for the request that follows.
+    renewed: Arc<Mutex<Option<AuthenticationAttempt>>>,
     wire_cache: ResponsesWireCache,
 }
 
@@ -549,14 +552,20 @@ impl ModelSession for OpenAIResponsesSession {
                 budget: policy.retry_budget,
             });
             deadline_remaining(deadline.as_ref()).map_err(http_loop_error)?;
-            let auth = authenticate(
-                &self.config,
-                None,
-                &recovery,
-                deadline.as_ref(),
-                cancellation,
-            )
-            .await?;
+            let renewed = lock(&self.renewed).take();
+            let auth = match renewed {
+                Some(auth) => auth,
+                None => {
+                    authenticate(
+                        &self.config,
+                        None,
+                        &recovery,
+                        deadline.as_ref(),
+                        cancellation,
+                    )
+                    .await?
+                }
+            };
             // Encode and serialize once. Every status, transport, and stream retry reuses these exact bytes.
             let body = agentkit_http::Bytes::from_owner(
                 encode_request_bound_bytes_cached(
@@ -600,10 +609,12 @@ impl ModelSession for OpenAIResponsesSession {
                     .filter(|cache| !matches!(cache.mode, PromptCacheMode::Disabled))
                     .and_then(|cache| cache.key.clone()),
                 turn_state: self.turn_state.clone(),
+                renewed: self.renewed.clone(),
                 auth,
                 deadline,
                 started_at,
                 wire_bytes: 0,
+                sending: false,
                 recovery,
                 websocket,
             },
@@ -631,7 +642,7 @@ pub struct OpenAIResponsesTurn {
     attempt_output_emitted: bool,
     pending_reopen: bool,
     pending_delay: Duration,
-    pending_refresh: bool,
+    pending_login: Login,
     finished: bool,
 }
 
@@ -725,7 +736,7 @@ impl OpenAIResponsesTurn {
             attempt_output_emitted: false,
             pending_reopen: true,
             pending_delay: Duration::ZERO,
-            pending_refresh: false,
+            pending_login: Login::Keep,
             finished: false,
         };
         if let Err(error) = turn.reopen(cancellation).await {
@@ -770,7 +781,9 @@ impl OpenAIResponsesTurn {
         if let Some(hedge) = self.hedge.as_mut().filter(|hedge| hedge.is_opening()) {
             // A poll dropped here cannot resume the failed original, so start over.
             self.pending_reopen = true;
+            self.context.sending = true;
             let step = cancellable(hedge.step(&self.context.config), cancellation).await?;
+            self.context.sending = false;
             self.pending_reopen = false;
             self.advance_hedge(step)?;
         }
@@ -801,16 +814,18 @@ impl OpenAIResponsesTurn {
     async fn reopen(&mut self, cancellation: Option<&TurnCancellation>) -> Result<(), LoopError> {
         // A dropped poll can leave any of these steps half done. Each one can run again.
         self.hedge = None;
+        // The dropped poll abandoned a send, so the next one is another retry.
+        if std::mem::take(&mut self.context.sending) && !self.context.recovery.reserve_hedge() {
+            return Err(StopReason::SendLimit.error());
+        }
         if !self.pending_delay.is_zero() {
             let delay = self.pending_delay;
             cancellable(self.context.recovery.wait(delay), cancellation).await??;
             self.pending_delay = Duration::ZERO;
         }
 
-        if self.pending_refresh {
-            refresh_authentication(&mut self.context, cancellation).await?;
-            self.pending_refresh = false;
-        }
+        renew_authentication(&mut self.context, self.pending_login, cancellation).await?;
+        self.pending_login = Login::Keep;
         self.attempt = Some(open_live_attempt(&mut self.context, cancellation).await?);
         self.pending_reopen = false;
         Ok(())
@@ -994,6 +1009,7 @@ impl OpenAIResponsesTurn {
                                         ProviderFailureReason::IdleTimeout,
                                     )),
                                     headers: None,
+                                    oversized: false,
                                 })
                             } else {
                                 Err(transport_failure(error))
@@ -1027,17 +1043,17 @@ impl OpenAIResponsesTurn {
                     LiveBody::Http(_) => true,
                     LiveBody::WebSocket(connection) => connection.is_fresh(),
                 };
-                let runaway = attempt.decoder.state.runaway;
+                let resample = attempt.decoder.state.runaway || failure.oversized;
                 let fault = self.context.fault(&failure, attributable)?;
                 if self.hand_over(&failure, fault, cancellation).await? {
                     continue;
                 }
-                if runaway {
+                if resample {
                     // The same key could return the response that was just abandoned.
                     self.context.idempotency_key =
                         stable_idempotency_key(&self.context.idempotency_key, "resample", &[]);
                 }
-                let (delay, refresh) = self.context.decide(fault)?;
+                let (delay, login) = self.context.decide(&failure, fault)?;
                 self.hedge = None;
                 if let Some(attempt) = &self.attempt
                     && matches!(attempt.body, LiveBody::Http(_))
@@ -1059,7 +1075,7 @@ impl OpenAIResponsesTurn {
                 self.attempt = None;
                 self.pending_reopen = true;
                 self.pending_delay = delay;
-                self.pending_refresh = refresh;
+                self.pending_login = login;
                 if self.attempt_output_emitted {
                     self.attempt_output_emitted = false;
                     return Ok(Some(ModelTurnEvent::ResponseAttemptSuperseded));
@@ -3523,6 +3539,18 @@ fn http_loop_error(error: HttpError) -> LoopError {
 struct AttemptFailure {
     error: Box<LoopError>,
     headers: Option<HeaderMap>,
+    /// The response exceeded a local byte limit.
+    oversized: bool,
+}
+
+/// How the next attempt gets its credential.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Login {
+    Keep,
+    /// The account refused the request. Use another one if the user switched.
+    Check,
+    /// The credential itself was rejected.
+    Refresh,
 }
 
 struct ResponsesRequestContext {
@@ -3534,11 +3562,14 @@ struct ResponsesRequestContext {
     session_id: String,
     prompt_cache_key: Option<String>,
     turn_state: Arc<Mutex<Option<HeaderValue>>>,
+    renewed: Arc<Mutex<Option<AuthenticationAttempt>>>,
     auth: AuthenticationAttempt,
     deadline: Option<LogicalDeadline>,
     started_at: Instant,
     /// Received by the current attempt.
     wire_bytes: usize,
+    /// Set while a send is in flight, so that a dropped poll still counts it.
+    sending: bool,
     recovery: Arc<Recovery>,
     websocket: Option<websocket::Lease>,
 }
@@ -3575,20 +3606,36 @@ impl ResponsesRequestContext {
             .is_some_and(|p| rejects_credential(p.upstream));
         Ok(if attributable && rejected {
             fault.credentials()
+        } else if !attributable {
+            // The error can belong to the previous request on this socket. Send
+            // this one again before anything rewrites its context.
+            fault.context_unrepaired()
         } else {
             fault
         })
     }
 
-    /// The wait before the next attempt, and whether it needs a new credential.
-    fn decide(&self, fault: Fault) -> Result<(Duration, bool), LoopError> {
-        self.decision(self.recovery.decide(fault))
+    /// The wait before the next attempt, and how it gets its credential.
+    fn decide(
+        &self,
+        failure: &AttemptFailure,
+        fault: Fault,
+    ) -> Result<(Duration, Login), LoopError> {
+        let (delay, login) = self.decision(self.recovery.decide(fault))?;
+        let refused = failure
+            .error
+            .provider_failure()
+            .is_some_and(|provider| refuses_account(provider.upstream));
+        Ok(match login {
+            Login::Keep if refused => (delay, Login::Check),
+            login => (delay, login),
+        })
     }
 
-    fn decision(&self, action: Action) -> Result<(Duration, bool), LoopError> {
+    fn decision(&self, action: Action) -> Result<(Duration, Login), LoopError> {
         match action {
-            Action::Retry(delay) => Ok((delay, false)),
-            Action::Refresh(delay) => Ok((delay, true)),
+            Action::Retry(delay) => Ok((delay, Login::Keep)),
+            Action::Refresh(delay) => Ok((delay, Login::Refresh)),
             Action::RepairContext => Err(self.recovery.context_error()),
             Action::Stop(stop) => Err(stop.error()),
         }
@@ -3775,23 +3822,30 @@ async fn authenticate(
     }
 }
 
-async fn refresh_authentication(
+async fn renew_authentication(
     context: &mut ResponsesRequestContext,
+    login: Login,
     cancellation: Option<&TurnCancellation>,
 ) -> Result<(), LoopError> {
-    let refreshed = authenticate(
+    let previous = match login {
+        Login::Keep => return Ok(()),
+        Login::Check => None,
+        Login::Refresh => Some(&context.auth),
+    };
+    let renewed = authenticate(
         &context.config,
-        Some(&context.auth),
+        previous,
         &context.recovery,
         context.deadline.as_ref(),
         cancellation,
     )
     .await?;
-    if refreshed.binding() != context.auth.binding() {
+    if renewed.binding() != context.auth.binding() {
         // This body belongs to the old account. The loop encodes it again for the new one.
+        *lock(&context.renewed) = Some(renewed);
         return Err(local_error(ProviderFailureReason::Authentication));
     }
-    context.auth = refreshed;
+    context.auth = renewed;
 
     Ok(())
 }
@@ -3835,6 +3889,7 @@ async fn open_live_attempt(
         context.wire_bytes = 0;
         let opened_at = Instant::now();
         let open_timeout = Some(context.config.open_timeout());
+        context.sending = true;
         let opened = attempt_with_timeout(
             send_live_attempt(context, cancellation, &mut pending.cause),
             open_timeout,
@@ -3842,6 +3897,7 @@ async fn open_live_attempt(
             cancellation,
         )
         .await;
+        context.sending = false;
         // Optional inspection must not replace a known rejection and its
         // Retry-After with an opening timeout.
         let result = match opened {
@@ -3871,14 +3927,12 @@ async fn open_live_attempt(
                 return Ok(attempt);
             }
             Err(failure) => {
-                let (delay, refresh) = context.decide(context.fault(&failure, true)?)?;
+                let (delay, login) = context.decide(&failure, context.fault(&failure, true)?)?;
                 if let Some(cause) = pending.cause.clone() {
                     context.observe_retry(delay, cause);
                 }
                 cancellable(context.recovery.wait(delay), cancellation).await??;
-                if refresh {
-                    refresh_authentication(context, cancellation).await?;
-                }
+                renew_authentication(context, login, cancellation).await?;
             }
         }
     }
@@ -4127,6 +4181,7 @@ async fn status_failure(
         }
     }
     AttemptFailure {
+        oversized: false,
         error: Box::new(provider_error(ProviderFailureReason::HttpStatus, upstream)),
         headers,
     }
@@ -4182,6 +4237,7 @@ where
         Err(error) => Err(AttemptFailure {
             error: Box::new(error),
             headers: None,
+            oversized: false,
         }
         .into()),
     }
@@ -4317,6 +4373,7 @@ impl ResponsesSseDecoder {
                     "Responses SSE closed with a partial event".into(),
                 )),
                 headers: None,
+                oversized: false,
             });
         }
         self.state.validate_finished()
@@ -4331,6 +4388,7 @@ impl ResponsesSseDecoder {
                     "Responses SSE closed with a partial event".into(),
                 )),
                 headers: None,
+                oversized: false,
             });
         }
         self.state.finish()
@@ -4995,6 +5053,7 @@ impl ResponsesState {
                         stream_classification(value, kind),
                     )),
                     headers: None,
+                    oversized: false,
                 })
             }
             "keepalive" => return Ok(()),
@@ -5734,6 +5793,7 @@ impl ResponsesState {
                     "OpenAI Responses SSE stream closed before a terminal event".into(),
                 )),
                 headers: None,
+                oversized: false,
             });
         }
         Ok(())
@@ -6129,7 +6189,10 @@ fn local_failure(_message: &str) -> AttemptFailure {
 }
 
 fn transfer_limit() -> AttemptFailure {
-    protocol_failure("Responses attempt exceeds its byte limit")
+    AttemptFailure {
+        oversized: true,
+        ..protocol_failure("Responses attempt exceeds its byte limit")
+    }
 }
 
 /// No critical section here can leave a partial value behind when it panics.
@@ -6143,10 +6206,30 @@ fn attempt_failure(error: LoopError) -> AttemptFailure {
     AttemptFailure {
         error: Box::new(error),
         headers: None,
+        oversized: false,
     }
 }
 
 /// Stream errors can reject a credential by code alone, without a status.
+/// The credential is valid but its account cannot send this request now.
+fn refuses_account(upstream: ProviderClassification) -> bool {
+    use UpstreamErrorKind::{
+        ContentPolicyViolation, InsufficientQuota, PermissionDenied, RateLimitError,
+        RateLimitExceeded,
+    };
+    matches!(upstream.http_status, Some(402 | 403 | 429))
+        || [upstream.code, upstream.error_type].iter().any(|kind| {
+            matches!(
+                kind,
+                ContentPolicyViolation
+                    | InsufficientQuota
+                    | PermissionDenied
+                    | RateLimitError
+                    | RateLimitExceeded
+            )
+        })
+}
+
 fn rejects_credential(upstream: ProviderClassification) -> bool {
     use UpstreamErrorKind::{
         AuthenticationError, InvalidApiKey, InvalidAuthentication, Unauthorized,

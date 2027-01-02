@@ -277,6 +277,118 @@ async fn a_refresh_that_changes_accounts_hands_the_turn_back_to_be_encoded_again
     );
 }
 
+/// Starts logged in to one account. The user switches after the first request.
+struct SwitchedLogin {
+    asked: AtomicUsize,
+    /// Whether only a refresh returns the new account.
+    only_by_refresh: bool,
+}
+
+#[async_trait]
+impl AuthenticationProvider for SwitchedLogin {
+    async fn authenticate(
+        &self,
+        previous: Option<&AuthenticationAttempt>,
+    ) -> Result<AuthenticationAttempt, HttpError> {
+        let first = self.asked.fetch_add(1, Ordering::SeqCst) == 0;
+        let old = if self.only_by_refresh {
+            previous.is_none()
+        } else {
+            first
+        };
+        let account = if old { "old" } else { "new" };
+        let mut headers = HeaderMap::new();
+        headers.insert("x-account", HeaderValue::from_static(account));
+        Ok(AuthenticationAttempt::stateless(headers).with_binding(account))
+    }
+}
+
+#[tokio::test]
+async fn a_turn_continues_on_the_account_that_the_user_switched_to() {
+    const QUOTA: &str = r#"{"error":{"code":"insufficient_quota"}}"#;
+    for (status, body, only_by_refresh) in [
+        (StatusCode::UNAUTHORIZED, "", true),
+        (StatusCode::TOO_MANY_REQUESTS, QUOTA, false),
+        (StatusCode::PAYMENT_REQUIRED, "", false),
+        (StatusCode::FORBIDDEN, "", false),
+    ] {
+        let config = OpenAIResponsesConfig::new("secret", "gpt-test")
+            .with_resilience(policy(1))
+            .with_authentication_provider(SwitchedLogin {
+                asked: AtomicUsize::new(0),
+                only_by_refresh,
+            });
+        let replies = vec![wire(status, body), wire(StatusCode::OK, SUCCESS)];
+        let (mut session, _, client) = observed(config, replies).await;
+        // The loop encodes the request again for the other account.
+        let error = session.begin_turn(request(), None).await.err().unwrap();
+        assert!(StopReason::of(&error).is_none());
+        let mut turn = session.begin_turn(request(), None).await.unwrap();
+        finish(&mut turn).await.unwrap();
+        let requests = client.requests.lock().unwrap();
+        let accounts: Vec<_> = requests.iter().map(|r| &r.headers["x-account"]).collect();
+        assert_eq!(accounts, ["old", "new"], "HTTP {status}");
+    }
+}
+
+#[tokio::test]
+async fn an_oversized_response_is_not_requested_again_by_the_same_key() {
+    let mut config = OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(policy(1));
+    config.limits.max_text_bytes = 64;
+    config.limits.max_attempt_bytes = 4096;
+    config.limits.max_wire_bytes = 4096;
+    let oversized = format!(": {}\n\n", "x".repeat(5000)).leak();
+    let replies = vec![
+        wire(StatusCode::OK, oversized),
+        wire(StatusCode::OK, SUCCESS),
+    ];
+    let (mut session, _, client) = observed(config, replies).await;
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    finish(&mut turn).await.unwrap();
+    let requests = client.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_ne!(
+        requests[0].headers["idempotency-key"],
+        requests[1].headers["idempotency-key"]
+    );
+}
+
+#[tokio::test]
+async fn dropped_polls_cannot_exceed_the_configured_retry_limit() {
+    /// Ends the first response early and never answers again.
+    struct Stalled(Arc<AtomicUsize>);
+    #[async_trait]
+    impl HttpClient for Stalled {
+        async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+            if self.0.fetch_add(1, Ordering::SeqCst) > 0 {
+                return std::future::pending().await;
+            }
+            Ok(HttpResponse::new(
+                StatusCode::OK,
+                sse_headers(),
+                request.url,
+                Box::pin(futures_util::stream::empty()),
+            ))
+        }
+    }
+    let sends = Arc::new(AtomicUsize::new(0));
+    let config = OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(policy(2));
+    let client = Http::new(Stalled(sends.clone()));
+    let mut session = OpenAIResponsesAdapter::with_client(config, client)
+        .start_session(SessionConfig::new("session"))
+        .await
+        .unwrap();
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    let error = loop {
+        let poll = tokio::time::timeout(Duration::from_millis(20), turn.next_event(None));
+        if let Ok(result) = poll.await {
+            break result.unwrap_err();
+        }
+    };
+    assert_eq!(StopReason::of(&error), Some(StopReason::SendLimit));
+    assert_eq!(sends.load(Ordering::SeqCst), 3);
+}
+
 #[tokio::test]
 async fn stream_exhaustion_preserves_two_classification_layers_and_is_finalized_once() {
     let (mut session, events, client) = observed(

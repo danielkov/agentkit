@@ -947,7 +947,6 @@ impl EventTranslator {
         if self.finished {
             return Ok(());
         }
-        self.finished = true;
 
         let mut output_items = Vec::new();
         let mut aggregate_finish: Option<FinishReason> = None;
@@ -1059,6 +1058,8 @@ impl EventTranslator {
             item.metadata = metadata.clone();
         }
         set_provider_finish_reasons(&mut metadata, native_finish_reasons);
+        // Only a usable result is done. An earlier error is retried instead.
+        self.finished = true;
         events.push_back(ModelTurnEvent::finished(ModelTurnResult {
             finish_reason: aggregate_finish.unwrap_or(FinishReason::Completed),
             output_items: output_items.into_iter().map(std::sync::Arc::new).collect(),

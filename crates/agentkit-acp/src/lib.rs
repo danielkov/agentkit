@@ -269,6 +269,7 @@ struct AcpSessionState {
     additional_directories: Vec<PathBuf>,
     metadata: MetadataMap,
     part_kinds: Arc<Mutex<HashMap<PartId, PartKind>>>,
+    provisional_calls: Arc<Mutex<Vec<agentkit_core::ToolCallId>>>,
 }
 
 #[derive(Default)]
@@ -321,6 +322,7 @@ impl AcpIntegration {
             additional_directories: binding.additional_directories,
             metadata: binding.metadata,
             part_kinds: Arc::new(Mutex::new(HashMap::new())),
+            provisional_calls: Arc::default(),
         };
 
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
@@ -476,7 +478,7 @@ impl AcpIntegration {
     }
 
     fn route_event(&self, session_id: &AgentkitSessionId, event: &AgentEvent) {
-        let notification = {
+        let notifications = {
             let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
             let Some(acp_session_id) = inner.by_agentkit.get(session_id) else {
                 tracing::debug!(%session_id, "dropping ACP event for unbound agentkit session");
@@ -485,16 +487,29 @@ impl AcpIntegration {
             let Some(state) = inner.by_acp.get(acp_session_id) else {
                 return;
             };
+            let abandoned = abandoned_calls(&state.provisional_calls, event);
             let mut part_kinds = state.part_kinds.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(update) = event_to_update(event, &mut part_kinds) else {
-                return;
-            };
-            let notification = acp::SessionNotification::new(state.acp_session_id.clone(), update);
-            (state.client.clone(), notification)
+            let updates = abandoned
+                .iter()
+                .map(|id| {
+                    acp::SessionUpdate::ToolCallUpdate(tool_status_update(
+                        id,
+                        acp::ToolCallStatus::Failed,
+                    ))
+                })
+                .chain(event_to_update(event, &mut part_kinds))
+                .map(|update| {
+                    let notification =
+                        acp::SessionNotification::new(state.acp_session_id.clone(), update);
+                    (state.client.clone(), notification)
+                });
+            updates.collect::<Vec<_>>()
         };
 
-        if let Err(error) = notification.0.notify_session(notification.1) {
-            tracing::debug!(%error, "failed to queue ACP session notification");
+        for (client, notification) in notifications {
+            if let Err(error) = client.notify_session(notification) {
+                tracing::debug!(%error, "failed to queue ACP session notification");
+            }
         }
     }
 }
@@ -1466,6 +1481,28 @@ fn resource_item(resource: &acp::EmbeddedResource) -> Result<Item, AcpRuntimeErr
     }
 }
 
+/// Tracks the tool calls of a response that is not complete, and returns the
+/// ones that a replacement response abandons.
+fn abandoned_calls(
+    provisional: &Mutex<Vec<agentkit_core::ToolCallId>>,
+    event: &AgentEvent,
+) -> Vec<agentkit_core::ToolCallId> {
+    let mut provisional = provisional.lock().unwrap_or_else(|e| e.into_inner());
+    match event {
+        AgentEvent::ToolCallRequested(call) => provisional.push(call.id.clone()),
+        AgentEvent::ResponseAttemptSuperseded => return std::mem::take(&mut *provisional),
+        AgentEvent::TurnStarted { .. }
+        | AgentEvent::TurnFinished(_)
+        | AgentEvent::ToolExecutionStarted(_)
+        | AgentEvent::ToolResultReceived(_) => provisional.clear(),
+        _ => {}
+    }
+    Vec::new()
+}
+
+/// ACP cannot take text back, so a replaced answer is marked instead.
+const RESPONSE_INTERRUPTED: &str = "\n\n[Response interrupted. Trying again.]\n\n";
+
 fn event_to_update(
     event: &AgentEvent,
     part_kinds: &mut HashMap<PartId, PartKind>,
@@ -1499,6 +1536,12 @@ fn event_to_update(
         | AgentEvent::ToolCatalogChanged(_)
         | AgentEvent::MutationStarted { .. }
         | AgentEvent::MutationFinished { .. } => None,
+        AgentEvent::ResponseAttemptSuperseded => {
+            part_kinds.clear();
+            Some(acp::SessionUpdate::AgentMessageChunk(
+                acp::ContentChunk::new(RESPONSE_INTERRUPTED.into()),
+            ))
+        }
         AgentEvent::TurnFinished(_) => {
             part_kinds.clear();
             None
@@ -2867,6 +2910,8 @@ mod tests {
 
     #[tokio::test]
     async fn headless_runtime_failed_turn_returns_rpc_error() {
+        // The failed response is requested again. Without another script, the
+        // adapter reports a local error, and only that ends the turn.
         let adapter = MockAdapter::new();
         adapter.enqueue(failed_turn());
         let integration = AcpIntegration::builder()
@@ -2914,11 +2959,7 @@ mod tests {
                         .await
                         .err()
                         .expect("failed turn should return JSON-RPC error");
-                    assert!(
-                        error
-                            .to_string()
-                            .contains("agent turn finished with an error")
-                    );
+                    assert!(error.to_string().contains("script"), "{error}");
                     cx.send_request(acp::CloseSessionRequest::new(new_session.session_id))
                         .block_task()
                         .await?;
@@ -3123,6 +3164,51 @@ mod tests {
         memory.remember(&session, &first, &AcpApprovalDecision::AllowAlways);
 
         assert_eq!(memory.lookup(&session, &second), None);
+    }
+
+    #[test]
+    fn a_replaced_response_is_marked_and_its_tool_calls_fail() {
+        let integration = AcpIntegration::builder()
+            .name("test")
+            .approval_resolver(AutoApproveResolver)
+            .build()
+            .unwrap();
+        let (client, mut messages) = AcpClientHandle::channel();
+        let agentkit_id = AgentkitSessionId::new("agentkit-session");
+        integration
+            .bind_session(AcpSessionBinding::new(
+                acp::SessionId::new("acp-session"),
+                agentkit_id.clone(),
+                client,
+            ))
+            .unwrap();
+        let text = |chunk: &str| {
+            AgentEvent::ContentDelta(Delta::AppendText {
+                part_id: PartId::new("part"),
+                chunk: chunk.into(),
+            })
+        };
+        let call = ToolCallPart::new("abandoned", "tool", json!({}));
+        for event in [
+            text("the answer is 4"),
+            AgentEvent::ToolCallRequested(call),
+            AgentEvent::ResponseAttemptSuperseded,
+            text("the answer is 5"),
+        ] {
+            integration.route_event(&agentkit_id, &event);
+        }
+        let mut seen = Vec::new();
+        while let Ok(message) = messages.try_recv() {
+            let AcpClientMessage::SessionNotification(notification) = message else {
+                continue;
+            };
+            seen.push(serde_json::to_value(notification.update).unwrap());
+        }
+        assert_eq!(seen[0]["content"]["text"], "the answer is 4");
+        assert_eq!(seen[2]["toolCallId"], "abandoned");
+        assert_eq!(seen[2]["status"], "failed");
+        assert_eq!(seen[3]["content"]["text"], RESPONSE_INTERRUPTED);
+        assert_eq!(seen[4]["content"]["text"], "the answer is 5");
     }
 
     #[test]

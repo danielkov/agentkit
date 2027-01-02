@@ -1500,9 +1500,10 @@ fn no_provider_error_stops_a_turn() {
         script.push_back((200, partial.clone(), Some(frame)));
     }
     script.extend([
+        // The arguments are cut off, but the stream still says that it is done.
         (
             200,
-            Bytes::from_static(b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n"),
+            Bytes::from_static(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"a\"}}]}}]}\n\ndata: [DONE]\n\n"),
             None,
         ),
         (
@@ -1510,7 +1511,11 @@ fn no_provider_error_stops_a_turn() {
             format!("data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"refusal\":\"{refusal}\"}}}}]}}\n\n").into(),
             None,
         ),
-        (200, Bytes::from_static(b"data: [DONE]\n\n"), None),
+        (
+            200,
+            Bytes::from_static(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"recovered\"}}]}\n\ndata: [DONE]\n\n"),
+            None,
+        ),
     ]);
     block_on(async {
         for name in ["OpenAI", "OpenRouter"] {
@@ -1530,7 +1535,10 @@ fn no_provider_error_stops_a_turn() {
             let mut superseded = 0;
             loop {
                 match turn.next_event(None).await.unwrap().unwrap() {
-                    ModelTurnEvent::Finished(_) => break,
+                    ModelTurnEvent::Finished(result) => {
+                        assert!(format!("{result:?}").contains("recovered"));
+                        break;
+                    }
                     ModelTurnEvent::ResponseAttemptSuperseded => superseded += 1,
                     _ => {}
                 }

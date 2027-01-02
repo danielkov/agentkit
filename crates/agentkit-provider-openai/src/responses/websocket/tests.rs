@@ -594,6 +594,45 @@ async fn uncorrelated_overload_replaces_fresh_and_reused_sockets() {
 }
 
 #[tokio::test]
+async fn an_uncorrelated_context_error_does_not_ask_for_a_smaller_context() {
+    for reused in [false, true] {
+        let (endpoint, peer) = server(move |listener| {
+            let mut ws = socket(&listener);
+            if reused {
+                receive(&mut ws);
+                success(&mut ws);
+            }
+            let original = receive(&mut ws);
+            let error = json!({"type": "error", "status": 400, "error": {
+                "type": "invalid_request_error",
+                "code": "context_length_exceeded"
+            }});
+            ws.send(Message::Text(error.to_string().into())).unwrap();
+            if reused {
+                let mut retry = socket(&listener);
+                assert_eq!(receive(&mut retry), original);
+                success(&mut retry);
+            }
+        });
+        let mut cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket);
+        cfg.resilience.as_mut().unwrap().max_retries = 1;
+        let mut session = socket_session(cfg).await;
+        if reused {
+            let mut turn = session.begin_turn(request(), None).await.unwrap();
+            finished(&drain(&mut turn).await.unwrap());
+        }
+        let mut turn = session.begin_turn(request(), None).await.unwrap();
+        let result = drain(&mut turn).await;
+        if reused {
+            finished(&result.unwrap());
+        } else {
+            assert!(result.unwrap_err().is_context_length_exceeded());
+        }
+        peer.join().unwrap();
+    }
+}
+
+#[tokio::test]
 async fn uncorrelated_overload_stops_on_budget_or_cancellation() {
     use agentkit_core::CancellationController;
     for cancel in [false, true] {
