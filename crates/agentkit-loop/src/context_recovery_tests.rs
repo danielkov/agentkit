@@ -511,7 +511,7 @@ mod context_recovery {
 
     /// Answers with each reason in turn, then completes.
     #[derive(Clone)]
-    struct CutOff(StdArc<StdMutex<VecDeque<FinishReason>>>);
+    struct CutOff(StdArc<StdMutex<VecDeque<FinishReason>>>, RetryLimits);
     impl ModelAdapter for CutOff {
         type Session = Self;
         async fn start_session(&self, _: SessionConfig) -> Result<Self, LoopError> {
@@ -520,6 +520,9 @@ mod context_recovery {
     }
     impl ModelSession for CutOff {
         type Turn = RecoveryTurn;
+        fn retry_limits(&self) -> RetryLimits {
+            self.1
+        }
         async fn begin_turn(
             &mut self,
             _: TurnRequest,
@@ -552,7 +555,7 @@ mod context_recovery {
         ] {
             let pending = StdArc::new(StdMutex::new(VecDeque::from([reason])));
             let agent = Agent::builder()
-                .model(CutOff(pending.clone()))
+                .model(CutOff(pending.clone(), RetryLimits::default()))
                 .input(vec![Item::text(ItemKind::User, "hello")])
                 .build()
                 .unwrap();
@@ -564,6 +567,41 @@ mod context_recovery {
             assert!(pending.lock().unwrap().is_empty());
             let transcript = driver.snapshot().transcript;
             assert!(!format!("{transcript:?}").contains("cut"));
+        }
+    }
+
+    #[tokio::test]
+    async fn limits_of_the_caller_hold_across_replacement_requests() {
+        use inference::StopReason;
+        for (limits, stop, sends) in [
+            (
+                RetryLimits { max_retries: 0, ..Default::default() },
+                StopReason::SendLimit,
+                1,
+            ),
+            (
+                RetryLimits { max_retries: 1, ..Default::default() },
+                StopReason::SendLimit,
+                2,
+            ),
+            (
+                // The first wait is at least 125 ms.
+                RetryLimits { budget: Duration::from_millis(60), ..Default::default() },
+                StopReason::DeadlineReached,
+                1,
+            ),
+        ] {
+            let blocked = VecDeque::from(vec![FinishReason::Blocked; 9]);
+            let pending = StdArc::new(StdMutex::new(blocked));
+            let agent = Agent::builder()
+                .model(CutOff(pending.clone(), limits))
+                .input(vec![Item::text(ItemKind::User, "hello")])
+                .build()
+                .unwrap();
+            let mut driver = agent.start(SessionConfig::new("limits")).await.unwrap();
+            let error = driver.next().await.unwrap_err();
+            assert_eq!(StopReason::of(&error), Some(stop));
+            assert_eq!(pending.lock().unwrap().len(), 9 - sends);
         }
     }
 

@@ -248,6 +248,10 @@ impl Recovery {
     pub fn elapsed(&self) -> Duration {
         self.started.elapsed()
     }
+    /// When the budget ends, if it does.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.started.checked_add(self.budget)
+    }
     pub fn retries(&self) -> usize {
         self.state().retries
     }

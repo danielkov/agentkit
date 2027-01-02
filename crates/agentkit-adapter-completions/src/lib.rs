@@ -43,7 +43,7 @@ use agentkit_http::{
 use agentkit_loop::{
     LoopError, ModelAdapter, ModelSession, ModelTurn, ModelTurnEvent, PromptCacheBreakpoint,
     ProviderClassification, ProviderFailure, ProviderFailureReason, ProviderRoute, RetryAccounting,
-    RetryObserver, SessionConfig, TurnRequest, UpstreamErrorKind,
+    RetryLimits, RetryObserver, SessionConfig, TurnRequest, UpstreamErrorKind,
 };
 use futures_util::future::{BoxFuture, Either, select};
 use serde::{Deserialize, Serialize};
@@ -980,6 +980,13 @@ impl<P: CompletionsProvider + 'static> ModelAdapter for CompletionsAdapter<P> {
 
 impl<P: CompletionsProvider + 'static> ModelSession for CompletionsSession<P> {
     type Turn = CompletionsTurn;
+
+    fn retry_limits(&self) -> RetryLimits {
+        RetryLimits {
+            max_retries: self.resilience.max_retries,
+            budget: self.resilience.retry_budget,
+        }
+    }
 
     fn set_retry_observer(&mut self, observer: Option<Arc<dyn RetryObserver>>) {
         self.retry_observer = observer;

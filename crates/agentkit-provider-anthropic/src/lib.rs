@@ -52,7 +52,7 @@ use agentkit_http::{
 use agentkit_loop::inference::{Action, Fault, Recovery, StopReason};
 use agentkit_loop::{
     LoopError, ModelAdapter, ModelSession, ModelTurn, ModelTurnEvent, ProviderClassification,
-    ProviderFailureReason as Reason, ProviderRetryEvent, ProviderRoute, RetryObserver,
+    ProviderFailureReason as Reason, ProviderRetryEvent, ProviderRoute, RetryLimits, RetryObserver,
     SessionConfig, TurnRequest, UpstreamErrorKind,
 };
 #[cfg(test)]
@@ -630,6 +630,13 @@ impl ModelAdapter for AnthropicAdapter {
 
 impl ModelSession for AnthropicSession {
     type Turn = AnthropicTurn;
+    fn retry_limits(&self) -> RetryLimits {
+        RetryLimits {
+            max_retries: self.resilience.max_retries,
+            budget: self.resilience.retry_budget,
+        }
+    }
+
     fn set_retry_observer(&mut self, observer: Option<Arc<dyn RetryObserver>>) {
         self.observer = observer;
     }

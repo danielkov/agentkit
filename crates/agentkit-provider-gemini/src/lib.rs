@@ -51,7 +51,7 @@ use agentkit_http::{
 use agentkit_loop::inference::{Action, Fault, Recovery, RecoveryGuard, StopReason};
 use agentkit_loop::{
     LoopError, ModelAdapter, ModelSession, ModelTurn, ModelTurnEvent, ProviderFailureReason,
-    RetryObserver, SessionConfig, TurnRequest, UpstreamErrorKind,
+    RetryLimits, RetryObserver, SessionConfig, TurnRequest, UpstreamErrorKind,
 };
 #[cfg(test)]
 use async_trait::async_trait;
@@ -599,6 +599,13 @@ impl ModelSession for GeminiSession {
 
     fn retry_after(&self) -> Option<Duration> {
         self.retry_after
+    }
+
+    fn retry_limits(&self) -> RetryLimits {
+        RetryLimits {
+            max_retries: self.resilience.max_retries,
+            budget: self.resilience.retry_budget,
+        }
     }
 
     fn set_retry_observer(&mut self, observer: Option<Arc<dyn RetryObserver>>) {

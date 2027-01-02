@@ -56,7 +56,7 @@ use agentkit_loop::{
     ProviderFailureReason, SessionConfig, TurnRequest,
 };
 use agentkit_loop::{
-    ProviderRoute, RetryObserver,
+    ProviderRoute, RetryLimits, RetryObserver,
     inference::{Action, Fault, Recovery, StopReason},
 };
 #[cfg(test)]
@@ -910,6 +910,14 @@ impl ModelAdapter for CerebrasAdapter {
 
 impl ModelSession for CerebrasSession {
     type Turn = CerebrasTurn;
+
+    fn retry_limits(&self) -> RetryLimits {
+        let policy = self.config.resilience.clone().unwrap_or_default();
+        RetryLimits {
+            max_retries: policy.max_retries,
+            budget: policy.retry_budget,
+        }
+    }
 
     fn set_retry_observer(&mut self, observer: Option<Arc<dyn RetryObserver>>) {
         self.observer = observer;

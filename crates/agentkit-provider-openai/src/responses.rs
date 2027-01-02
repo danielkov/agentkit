@@ -24,8 +24,8 @@ use agentkit_http::{
 use agentkit_loop::{
     LoopError, ModelAdapter, ModelSession, ModelTurn, ModelTurnEvent, ModelTurnResult,
     PromptCacheMode, PromptCacheStrategy, ProviderClassification, ProviderFailure,
-    ProviderFailureReason, ProviderRoute, RetryAccounting, RetryObserver, SessionConfig,
-    TurnRequest, UpstreamErrorKind, set_provider_finish_reasons,
+    ProviderFailureReason, ProviderRoute, RetryAccounting, RetryLimits, RetryObserver,
+    SessionConfig, TurnRequest, UpstreamErrorKind, set_provider_finish_reasons,
 };
 use futures_util::future::{Either, select};
 use serde_json::{Map, Value, json};
@@ -513,6 +513,14 @@ pub struct OpenAIResponsesSession {
 
 impl ModelSession for OpenAIResponsesSession {
     type Turn = OpenAIResponsesTurn;
+
+    fn retry_limits(&self) -> RetryLimits {
+        let policy = self.config.resilience.clone().unwrap_or_default();
+        RetryLimits {
+            max_retries: policy.max_retries,
+            budget: policy.retry_budget,
+        }
+    }
 
     fn set_retry_observer(&mut self, observer: Option<Arc<dyn RetryObserver>>) {
         self.retry_observer = observer;

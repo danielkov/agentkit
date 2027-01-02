@@ -332,6 +332,41 @@ async fn a_turn_continues_on_the_account_that_the_user_switched_to() {
 }
 
 #[tokio::test]
+async fn switching_accounts_does_not_reset_the_limits_of_the_caller() {
+    struct Rotating(AtomicUsize);
+    #[async_trait]
+    impl AuthenticationProvider for Rotating {
+        async fn authenticate(
+            &self,
+            _: Option<&AuthenticationAttempt>,
+        ) -> Result<AuthenticationAttempt, HttpError> {
+            let account = self.0.fetch_add(1, Ordering::SeqCst) % 2;
+            Ok(AuthenticationAttempt::stateless(HeaderMap::new())
+                .with_binding(format!("account-{account}")))
+        }
+    }
+    let client = Arc::new(ScriptedClient {
+        responses: Mutex::new(vec![wire(StatusCode::TOO_MANY_REQUESTS, ""); 9].into()),
+        requests: Mutex::new(Vec::new()),
+    });
+    let config = OpenAIResponsesConfig::new("secret", "gpt-test")
+        .with_resilience(policy(1))
+        .with_authentication_provider(Rotating(AtomicUsize::new(0)));
+    let adapter = OpenAIResponsesAdapter::with_client(config, Http::from_arc(client.clone()));
+    let mut driver = agentkit_loop::Agent::builder()
+        .model(adapter)
+        .input(vec![Item::text(ItemKind::User, "hello")])
+        .build()
+        .unwrap()
+        .start(SessionConfig::new("session"))
+        .await
+        .unwrap();
+    let error = driver.next().await.err().unwrap();
+    assert_eq!(StopReason::of(&error), Some(StopReason::SendLimit));
+    assert_eq!(client.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn an_oversized_response_is_not_requested_again_by_the_same_key() {
     let mut config = OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(policy(1));
     config.limits.max_text_bytes = 64;

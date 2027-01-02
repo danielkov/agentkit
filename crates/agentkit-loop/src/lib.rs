@@ -643,6 +643,24 @@ pub trait ModelAdapter: Send + Sync {
     }
 }
 
+/// Limits that a caller set for one generation. The default sets none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetryLimits {
+    /// Sends after the first one.
+    pub max_retries: usize,
+    /// Total time, including waits and streamed output.
+    pub budget: std::time::Duration,
+}
+
+impl Default for RetryLimits {
+    fn default() -> Self {
+        Self {
+            max_retries: usize::MAX,
+            budget: std::time::Duration::MAX,
+        }
+    }
+}
+
 /// An active model session that can produce sequential turns.
 ///
 /// A session is created once per [`Agent::start`] call and lives for the
@@ -654,6 +672,13 @@ pub trait ModelSession: Send {
     /// Return `None` when that failure supplied no delay.
     fn retry_after(&self) -> Option<std::time::Duration> {
         None
+    }
+
+    /// Limits that the caller configured for one generation and its retries.
+    /// The loop also applies them when a generation needs another `begin_turn`.
+    /// A session that wraps another one must forward this.
+    fn retry_limits(&self) -> RetryLimits {
+        RetryLimits::default()
     }
 
     /// Install a per-session observer for retries inside both begin_turn and next_event.
@@ -2224,7 +2249,13 @@ where
             validate_transcript_invariants(cursor.items)?;
             Ok(cursor.dirty)
         };
-        let dirty = match recovery_bound(mutation, Some(info), cancellation.as_ref()).await {
+        let dirty = match cancellable_recovery(
+            mutation,
+            Bound::new(Some(info), None),
+            cancellation.as_ref(),
+        )
+        .await
+        {
             Ok(dirty) => dirty,
             Err(error @ (LoopError::Cancelled | LoopError::ContextRecoveryDeadlineExceeded)) => {
                 return Err(error);
@@ -2264,24 +2295,19 @@ where
         turn_id: &agentkit_core::TurnId,
         cancellation: Option<&TurnCancellation>,
         recovery: &mut Option<ContextRecoveryInfo>,
+        started: std::time::Instant,
         retries: &mut Option<inference::Recovery>,
     ) -> Result<(), LoopError> {
         let Ok(mut fault) = inference::Fault::from_error(&error) else {
             return Err(error);
         };
-        if error.is_context_length_exceeded() {
-            let first = recovery.is_none();
-            let repaired = self
-                .recover_context(turn_id, cancellation.cloned(), recovery)
-                .await?;
-            if repaired && first {
-                return Ok(());
-            }
-            fault = fault.context_unrepaired();
-        }
+        let observers = self.observers.clone();
+        let session_id = self.observed_session_id.clone();
+        let limits = self
+            .session
+            .as_ref()
+            .map_or_else(RetryLimits::default, ModelSession::retry_limits);
         let retries = retries.get_or_insert_with(|| {
-            let observers = self.observers.clone();
-            let session_id = self.observed_session_id.clone();
             inference::Recovery::new(
                 error
                     .provider_failure()
@@ -2293,19 +2319,30 @@ where
                         AgentEvent::ProviderRetry(event),
                     );
                 })),
-                usize::MAX,
-                std::time::Duration::MAX,
+                limits.max_retries,
+                limits.budget.saturating_sub(started.elapsed()),
                 std::time::Duration::from_millis(250),
                 std::time::Duration::from_secs(30),
             )
         });
         retries.started_attempt();
+        if error.is_context_length_exceeded() {
+            let first = recovery.is_none();
+            let repaired = self
+                .recover_context(turn_id, cancellation.cloned(), recovery)
+                .await?;
+            if repaired && first {
+                return Ok(());
+            }
+            fault = fault.context_unrepaired();
+        }
         let delay = match retries.decide(fault.hint(hint)) {
             inference::Action::Retry(delay) | inference::Action::Refresh(delay) => delay,
             inference::Action::RepairContext => std::time::Duration::ZERO,
-            inference::Action::Stop(_) => return Err(error),
+            inference::Action::Stop(stop) => return Err(retries.finish(stop.error())),
         };
-        cancellable_recovery(retries.wait(delay), *recovery, cancellation).await
+        let bound = Bound::new(*recovery, Some(retries));
+        cancellable_recovery(retries.wait(delay), bound, cancellation).await
     }
 
     async fn continue_active_tool_round(&mut self) -> Result<Option<LoopStep>, LoopError> {
@@ -2552,6 +2589,7 @@ where
         let mut streamed_content = cancellation
             .is_some()
             .then(StreamedAssistantContent::default);
+        let started = std::time::Instant::now();
         let mut retries: Option<inference::Recovery> = None;
         let (mut result, saw_tool_call, latest_usage, chat_span) = 'generation: loop {
             let session = self
@@ -2624,7 +2662,9 @@ where
                 cache: cache.clone(),
                 metadata: MetadataMap::new(),
             };
-            let mut turn = match recovery_bound(
+            // A replacement request stays within the limits of the first one.
+            let bound = Bound::new(recovery, retries.as_ref());
+            let mut turn = match generation_bound(
                 async {
                     if !chat_span.is_disabled()
                         && let Some(capture) = self.telemetry.input_messages
@@ -2652,7 +2692,7 @@ where
                         .await
                 }
                 .instrument(chat_span.clone()),
-                recovery,
+                bound,
                 cancellation.as_ref(),
             )
             .await
@@ -2680,6 +2720,7 @@ where
                             &turn_id,
                             cancellation.as_ref(),
                             &mut recovery,
+                            started,
                             &mut retries,
                         )
                         .await;
@@ -2733,17 +2774,17 @@ where
                         .is_some_and(TurnCancellation::is_cancelled)
                     {
                         Err(LoopError::Cancelled)
-                    } else if recovery.is_some_and(|info| info.expired()) {
-                        Err(LoopError::ContextRecoveryDeadlineExceeded)
+                    } else if let Some(bound) = bound.filter(Bound::expired) {
+                        Err(bound.error())
                     } else {
                         Ok(Some(event))
                     }
                 } else {
-                    let res = if recovery.is_some() {
-                        recovery_bound(
+                    let res = if bound.is_some() {
+                        generation_bound(
                             turn.next_event(cancellation.as_ref())
                                 .instrument(chat_span.clone()),
-                            recovery,
+                            bound,
                             cancellation.as_ref(),
                         )
                         .await
@@ -2811,6 +2852,7 @@ where
                                 &turn_id,
                                 cancellation.as_ref(),
                                 &mut recovery,
+                                started,
                                 &mut retries,
                             )
                             .await;
@@ -5557,21 +5599,55 @@ fn cut_off_by_provider(
     })))
 }
 
-async fn recovery_bound<T>(
-    future: impl std::future::Future<Output = Result<T, LoopError>>,
-    recovery: Option<ContextRecoveryInfo>,
-    cancellation: Option<&TurnCancellation>,
-) -> Result<T, LoopError> {
-    let Some(info) = recovery else {
-        return future.await;
-    };
-    cancellable_recovery(future, Some(info), cancellation).await
+/// The first limit that the caller set for the rest of a generation.
+#[derive(Clone, Copy)]
+struct Bound {
+    at: std::time::Instant,
+    context: bool,
 }
 
-// Backoff is always interruptible, even outside context recovery.
+impl Bound {
+    fn new(
+        recovery: Option<ContextRecoveryInfo>,
+        retries: Option<&inference::Recovery>,
+    ) -> Option<Self> {
+        let context = recovery.and_then(|info| info.deadline);
+        let retries = retries.and_then(inference::Recovery::deadline);
+        [(context, true), (retries, false)]
+            .into_iter()
+            .filter_map(|(at, context)| at.map(|at| Self { at, context }))
+            .min_by_key(|bound| bound.at)
+    }
+
+    fn expired(&self) -> bool {
+        std::time::Instant::now() >= self.at
+    }
+
+    fn error(&self) -> LoopError {
+        if self.context {
+            LoopError::ContextRecoveryDeadlineExceeded
+        } else {
+            inference::StopReason::DeadlineReached.error()
+        }
+    }
+}
+
+/// Without a limit, a generation handles its own cancellation.
+async fn generation_bound<T>(
+    future: impl std::future::Future<Output = Result<T, LoopError>>,
+    bound: Option<Bound>,
+    cancellation: Option<&TurnCancellation>,
+) -> Result<T, LoopError> {
+    match bound {
+        Some(bound) => cancellable_recovery(future, Some(bound), cancellation).await,
+        None => future.await,
+    }
+}
+
+// Waits and context repairs are always interruptible.
 async fn cancellable_recovery<T>(
     future: impl std::future::Future<Output = Result<T, LoopError>>,
-    recovery: Option<ContextRecoveryInfo>,
+    bound: Option<Bound>,
     cancellation: Option<&TurnCancellation>,
 ) -> Result<T, LoopError> {
     let cancelled = async {
@@ -5585,10 +5661,12 @@ async fn cancellable_recovery<T>(
 
     let mut cancelled = std::pin::pin!(cancelled);
     let deadline = async {
-        match recovery.and_then(|info| info.deadline) {
-            Some(deadline) => {
+        match bound {
+            Some(bound) => {
                 futures_timer::Delay::new(
-                    deadline.saturating_duration_since(std::time::Instant::now()),
+                    bound
+                        .at
+                        .saturating_duration_since(std::time::Instant::now()),
                 )
                 .await
             }
@@ -5604,8 +5682,10 @@ async fn cancellable_recovery<T>(
         if cancelled.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Err(LoopError::Cancelled));
         }
-        if recovery.is_some_and(|info| info.expired()) || deadline.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(Err(LoopError::ContextRecoveryDeadlineExceeded));
+        if let Some(bound) = bound
+            && (bound.expired() || deadline.as_mut().poll(cx).is_ready())
+        {
+            return Poll::Ready(Err(bound.error()));
         }
         future.as_mut().poll(cx)
     })
