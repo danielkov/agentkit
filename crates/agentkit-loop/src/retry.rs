@@ -147,7 +147,8 @@ pub struct ProviderFailure {
 #[non_exhaustive]
 pub enum ProviderRetryEvent {
     Scheduled(RetryProgress),
-    /// Emitted once on explicit failure/cancellation, including zero-send failures.
+    /// Emitted once when a limit, a cancellation or an unsendable request ends the
+    /// inference, including zero-send failures. Never for an error that is retried.
     Stopped(ProviderFailure),
     /// Clears retry activity without introducing another successful model result.
     Succeeded {

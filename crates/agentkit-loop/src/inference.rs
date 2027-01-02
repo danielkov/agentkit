@@ -283,6 +283,22 @@ impl Recovery {
         s.retries += 1;
         true
     }
+    /// Count from an earlier start, so that `elapsed` and the budget cover it.
+    pub fn since(mut self, started: Instant) -> Self {
+        self.started = started;
+        self
+    }
+    /// Continue after a generation that another ledger recorded.
+    pub(crate) fn resume(&self, generation: RetryAccounting) {
+        let mut s = self.state();
+        s.last = None;
+        s.upstream = Default::default();
+        let total = &mut s.accounting;
+        total.attempts = total.attempts.saturating_add(generation.attempts.max(1));
+        total.completed_backoff = total
+            .completed_backoff
+            .saturating_add(generation.completed_backoff);
+    }
     pub fn started_attempt(&self) {
         let mut s = self.state();
         s.last = None;
@@ -418,6 +434,8 @@ impl Recovery {
             accounting,
         });
     }
+    /// End this ledger with its accounting on the error. Observers hear of it
+    /// only when the error stops the inference; the loop retries any other.
     pub fn finish(&self, error: LoopError) -> LoopError {
         let stopped = StopReason::of(&error).is_some();
         let (reason, upstream) = match error.provider_failure() {
@@ -460,7 +478,9 @@ impl Recovery {
         if !s.finished {
             s.finished = true;
             drop(s);
-            self.emit(Event::Stopped(failure));
+            if stopped {
+                self.emit(Event::Stopped(failure));
+            }
         }
         if matches!(error, LoopError::Cancelled) {
             error

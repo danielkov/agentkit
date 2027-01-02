@@ -626,6 +626,8 @@ mod context_recovery {
         }
     }
 
+    const LATE: Duration = Duration::from_millis(300);
+
     /// Finds every request too long, within the limits of the caller.
     #[derive(Clone)]
     struct TooLong(RetryLimits);
@@ -645,9 +647,12 @@ mod context_recovery {
             _: TurnRequest,
             _: Option<&TurnCancellation>,
         ) -> Result<Self::Turn, LoopError> {
+            // Like an adapter that retried once by itself before the rejection.
+            tokio::time::sleep(LATE).await;
             let mut error = failure(ProviderFailureReason::HttpStatus);
             if let LoopError::ProviderFailure(failure) = &mut error {
                 failure.upstream.code = UpstreamErrorKind::ContextLengthExceeded;
+                failure.accounting.attempts = 2;
             }
             Err(error)
         }
@@ -670,7 +675,7 @@ mod context_recovery {
 
     #[tokio::test]
     async fn a_context_repair_ends_with_the_generation_it_belongs_to() {
-        let budget = Duration::from_millis(60);
+        let budget = LATE * 2;
         let deadline = StdArc::new(StdMutex::new(None));
         let started = std::time::Instant::now();
         let agent = Agent::builder()
@@ -681,6 +686,10 @@ mod context_recovery {
             .build()
             .unwrap();
         let mut driver = agent.start(SessionConfig::new("repair")).await.unwrap();
+        let events = StdArc::new(StdMutex::new(Vec::new()));
+        driver.observers.push(StdArc::new(RecordingObserver {
+            events: events.clone(),
+        }));
         let error = timeout(Duration::from_secs(5), driver.next())
             .await
             .unwrap()
@@ -689,10 +698,29 @@ mod context_recovery {
             inference::StopReason::of(&error),
             Some(inference::StopReason::DeadlineReached)
         );
-        assert!(error.provider_failure().is_some());
-        // The mutator sees the limit that will end it.
+        // The mutator sees the limit of the generation, not a fresh one.
         let seen = deadline.lock().unwrap().unwrap();
-        assert!(seen < started + Duration::from_secs(5));
+        assert!(seen < started + budget + LATE);
+        let failure = error.provider_failure().unwrap();
+        assert_eq!(failure.accounting.attempts, 2);
+        assert!(failure.accounting.elapsed >= budget);
+        assert_eq!(
+            failure.last_attempt_reason,
+            Some(ProviderFailureReason::HttpStatus)
+        );
+        assert_eq!(
+            failure.upstream.code,
+            UpstreamErrorKind::ContextLengthExceeded
+        );
+        let events = events.lock().unwrap();
+        let stopped: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ProviderRetry(ProviderRetryEvent::Stopped(failure)) => Some(failure),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stopped, [failure]);
     }
 
     #[tokio::test]

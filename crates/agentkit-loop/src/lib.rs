@@ -2234,6 +2234,9 @@ where
                 dirty: false,
             };
             for mutator in &self.mutators {
+                if let Some(bound) = bound.filter(Bound::expired) {
+                    return Err(bound.error());
+                }
                 mutator
                     .mutate(
                         &mut cursor,
@@ -2255,6 +2258,7 @@ where
         if cancellation
             .as_ref()
             .is_some_and(TurnCancellation::is_cancelled)
+            || matches!(repaired, Err(LoopError::Cancelled))
         {
             return Err(LoopError::Cancelled);
         }
@@ -2263,9 +2267,7 @@ where
         }
         let dirty = match repaired {
             Ok(dirty) => dirty,
-            Err(error @ (LoopError::Cancelled | LoopError::ContextRecoveryDeadlineExceeded)) => {
-                return Err(error);
-            }
+            Err(error @ LoopError::ContextRecoveryDeadlineExceeded) => return Err(error),
             // A repair that failed is not evidence that the next one will.
             Err(error) => {
                 tracing::warn!(%error, "context repair failed; the request will be retried");
@@ -2317,12 +2319,19 @@ where
                     );
                 })),
                 limits.max_retries,
-                limits.budget.saturating_sub(started.elapsed()),
+                limits.budget,
                 std::time::Duration::from_millis(250),
                 std::time::Duration::from_secs(30),
             )
+            .since(started)
         });
-        retries.started_attempt();
+        retries.resume(
+            error
+                .provider_failure()
+                .map_or_else(Default::default, |failure| failure.accounting),
+        );
+        // An interrupted repair still reports the rejection that caused it.
+        retries.record(fault);
         if error.is_context_length_exceeded() {
             let first = recovery.is_none();
             let repaired = self
