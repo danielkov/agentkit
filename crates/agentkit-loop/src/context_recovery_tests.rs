@@ -599,10 +599,100 @@ mod context_recovery {
                 .build()
                 .unwrap();
             let mut driver = agent.start(SessionConfig::new("limits")).await.unwrap();
+            let events = StdArc::new(StdMutex::new(Vec::new()));
+            driver.observers.push(StdArc::new(RecordingObserver {
+                events: events.clone(),
+            }));
             let error = driver.next().await.unwrap_err();
             assert_eq!(StopReason::of(&error), Some(stop));
             assert_eq!(pending.lock().unwrap().len(), 9 - sends);
+            // The end is reported once, with the whole ledger.
+            let events = events.lock().unwrap();
+            let stopped: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    AgentEvent::ProviderRetry(ProviderRetryEvent::Stopped(failure)) => {
+                        Some(*failure)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let [failure] = stopped.as_slice() else {
+                panic!("expected one terminal event: {stopped:?}")
+            };
+            assert_eq!(failure.accounting.attempts, sends as u64);
+            assert!(failure.last_attempt_reason.is_some());
+            assert_eq!(error.provider_failure().unwrap().accounting, failure.accounting);
         }
+    }
+
+    /// Finds every request too long, within the limits of the caller.
+    #[derive(Clone)]
+    struct TooLong(RetryLimits);
+    impl ModelAdapter for TooLong {
+        type Session = Self;
+        async fn start_session(&self, _: SessionConfig) -> Result<Self, LoopError> {
+            Ok(self.clone())
+        }
+    }
+    impl ModelSession for TooLong {
+        type Turn = RecoveryTurn;
+        fn retry_limits(&self) -> RetryLimits {
+            self.0
+        }
+        async fn begin_turn(
+            &mut self,
+            _: TurnRequest,
+            _: Option<&TurnCancellation>,
+        ) -> Result<Self::Turn, LoopError> {
+            let mut error = failure(ProviderFailureReason::HttpStatus);
+            if let LoopError::ProviderFailure(failure) = &mut error {
+                failure.upstream.code = UpstreamErrorKind::ContextLengthExceeded;
+            }
+            Err(error)
+        }
+    }
+    struct SlowRepair(StdArc<StdMutex<Option<std::time::Instant>>>);
+    #[async_trait]
+    impl LoopMutator for SlowRepair {
+        async fn mutate(
+            &self,
+            _: &mut TranscriptCursor<'_>,
+            ctx: LoopCtx<'_>,
+        ) -> Result<(), LoopError> {
+            if let Some(recovery) = ctx.recovery {
+                *self.0.lock().unwrap() = recovery.deadline;
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_context_repair_ends_with_the_generation_it_belongs_to() {
+        let budget = Duration::from_millis(60);
+        let deadline = StdArc::new(StdMutex::new(None));
+        let started = std::time::Instant::now();
+        let agent = Agent::builder()
+            .model(TooLong(RetryLimits { budget, ..Default::default() }))
+            .context_recovery(ContextRecoveryPolicy { budget: Some(Duration::from_secs(60)) })
+            .mutator(SlowRepair(deadline.clone()))
+            .input(vec![Item::text(ItemKind::User, "hello")])
+            .build()
+            .unwrap();
+        let mut driver = agent.start(SessionConfig::new("repair")).await.unwrap();
+        let error = timeout(Duration::from_secs(5), driver.next())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            inference::StopReason::of(&error),
+            Some(inference::StopReason::DeadlineReached)
+        );
+        assert!(error.provider_failure().is_some());
+        // The mutator sees the limit that will end it.
+        let seen = deadline.lock().unwrap().unwrap();
+        assert!(seen < started + Duration::from_secs(5));
     }
 
     #[tokio::test]
