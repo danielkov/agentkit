@@ -80,7 +80,7 @@ impl StopReason {
         }
     }
 
-    fn from_reason(reason: Reason) -> Option<Self> {
+    pub(crate) fn from_reason(reason: Reason) -> Option<Self> {
         match reason {
             Reason::Cancelled => Some(Self::Cancelled),
             Reason::RetryBudget => Some(Self::DeadlineReached),
@@ -282,6 +282,22 @@ impl Recovery {
         }
         s.retries += 1;
         true
+    }
+    /// Count from an earlier start, so that `elapsed` and the budget cover it.
+    pub fn since(mut self, started: Instant) -> Self {
+        self.started = started;
+        self
+    }
+    /// Continue after a generation that another ledger recorded.
+    pub(crate) fn resume(&self, generation: RetryAccounting) {
+        let mut s = self.state();
+        s.last = None;
+        s.upstream = Default::default();
+        let total = &mut s.accounting;
+        total.attempts = total.attempts.saturating_add(generation.attempts.max(1));
+        total.completed_backoff = total
+            .completed_backoff
+            .saturating_add(generation.completed_backoff);
     }
     pub fn started_attempt(&self) {
         let mut s = self.state();

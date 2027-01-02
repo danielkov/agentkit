@@ -908,14 +908,9 @@ pub struct ContextRecoveryPolicy {
 pub struct ContextRecoveryInfo {
     /// One-based recovery attempt.
     pub attempt: u32,
-    /// Shared by all recovery attempts. Present only when the host set a budget.
+    /// When the mutation must end: the first of the recovery budget and the
+    /// session's own [`RetryLimits`]. Absent when neither is set.
     pub deadline: Option<std::time::Instant>,
-}
-impl ContextRecoveryInfo {
-    fn expired(&self) -> bool {
-        self.deadline
-            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
-    }
 }
 
 /// Sink for emitting [`AgentEvent`]s from inside a [`LoopMutator`].
@@ -1507,6 +1502,12 @@ where
             let observers = self.observers.clone();
             let observed_session_id = Arc::new(session_id.clone());
             session.set_retry_observer(Some(Arc::new(move |event| {
+                // The adapter is done with this error, but the loop retries it.
+                if let ProviderRetryEvent::Stopped(failure) = &event
+                    && inference::StopReason::from_reason(failure.reason).is_none()
+                {
+                    return;
+                }
                 fan_out_observed_event(
                     &observers,
                     &observed_session_id,
@@ -2208,6 +2209,7 @@ where
         turn_id: &agentkit_core::TurnId,
         cancellation: Option<TurnCancellation>,
         recovery: &mut Option<ContextRecoveryInfo>,
+        retries: &inference::Recovery,
     ) -> Result<bool, LoopError> {
         let info = ContextRecoveryInfo {
             attempt: recovery.map_or(0, |info| info.attempt).saturating_add(1),
@@ -2221,6 +2223,12 @@ where
             },
         };
         *recovery = Some(info);
+        // A repair is part of the generation and ends with whichever limit is first.
+        let bound = Bound::new(Some(info), Some(retries));
+        let visible = ContextRecoveryInfo {
+            deadline: bound.map(|bound| bound.at),
+            ..info
+        };
         let mut candidate = self.transcript.clone();
         let emitter = DriverEmitter {
             session_id: &self.observed_session_id,
@@ -2232,6 +2240,9 @@ where
                 dirty: false,
             };
             for mutator in &self.mutators {
+                if let Some(bound) = bound.filter(Bound::expired) {
+                    return Err(bound.error());
+                }
                 mutator
                     .mutate(
                         &mut cursor,
@@ -2239,7 +2250,7 @@ where
                             session_id: &self.session_id,
                             turn_id: Some(turn_id),
                             point: MutationPoint::ContextLengthRejected,
-                            recovery: Some(info),
+                            recovery: Some(visible),
                             cancellation: cancellation.clone(),
                             emitter: &emitter,
                         },
@@ -2249,32 +2260,26 @@ where
             validate_transcript_invariants(cursor.items)?;
             Ok(cursor.dirty)
         };
-        let dirty = match cancellable_recovery(
-            mutation,
-            Bound::new(Some(info), None),
-            cancellation.as_ref(),
-        )
-        .await
+        let repaired = cancellable_recovery(mutation, bound, cancellation.as_ref()).await;
+        if cancellation
+            .as_ref()
+            .is_some_and(TurnCancellation::is_cancelled)
+            || matches!(repaired, Err(LoopError::Cancelled))
         {
+            return Err(LoopError::Cancelled);
+        }
+        if let Some(bound) = bound.filter(Bound::expired) {
+            return Err(bound.error());
+        }
+        let dirty = match repaired {
             Ok(dirty) => dirty,
-            Err(error @ (LoopError::Cancelled | LoopError::ContextRecoveryDeadlineExceeded)) => {
-                return Err(error);
-            }
+            Err(error @ LoopError::ContextRecoveryDeadlineExceeded) => return Err(error),
             // A repair that failed is not evidence that the next one will.
             Err(error) => {
                 tracing::warn!(%error, "context repair failed; the request will be retried");
                 return Ok(false);
             }
         };
-        if cancellation
-            .as_ref()
-            .is_some_and(TurnCancellation::is_cancelled)
-        {
-            return Err(LoopError::Cancelled);
-        }
-        if info.expired() {
-            return Err(LoopError::ContextRecoveryDeadlineExceeded);
-        }
         if !dirty || candidate == self.transcript || !transcript_has_pending_input(&candidate) {
             return Ok(false);
         }
@@ -2320,17 +2325,25 @@ where
                     );
                 })),
                 limits.max_retries,
-                limits.budget.saturating_sub(started.elapsed()),
+                limits.budget,
                 std::time::Duration::from_millis(250),
                 std::time::Duration::from_secs(30),
             )
+            .since(started)
         });
-        retries.started_attempt();
+        retries.resume(
+            error
+                .provider_failure()
+                .map_or_else(Default::default, |failure| failure.accounting),
+        );
+        // An interrupted repair still reports the rejection that caused it.
+        retries.record(fault);
         if error.is_context_length_exceeded() {
             let first = recovery.is_none();
             let repaired = self
-                .recover_context(turn_id, cancellation.cloned(), recovery)
-                .await?;
+                .recover_context(turn_id, cancellation.cloned(), recovery, retries)
+                .await
+                .map_err(|error| end_recovery(retries, error))?;
             if repaired && first {
                 return Ok(());
             }
@@ -2342,7 +2355,9 @@ where
             inference::Action::Stop(stop) => return Err(retries.finish(stop.error())),
         };
         let bound = Bound::new(*recovery, Some(retries));
-        cancellable_recovery(retries.wait(delay), bound, cancellation).await
+        cancellable_recovery(retries.wait(delay), bound, cancellation)
+            .await
+            .map_err(|error| end_recovery(retries, error))
     }
 
     async fn continue_active_tool_round(&mut self) -> Result<Option<LoopStep>, LoopError> {
@@ -5629,6 +5644,18 @@ impl Bound {
         } else {
             inference::StopReason::DeadlineReached.error()
         }
+    }
+}
+
+/// Report the end of a recovery that a limit or the caller interrupted. Only a
+/// provider failure takes on the accounting; other errors keep their type.
+fn end_recovery(retries: &inference::Recovery, error: LoopError) -> LoopError {
+    match inference::StopReason::of(&error) {
+        Some(stop) if error.provider_failure().is_none() => {
+            retries.finish(stop.error());
+            error
+        }
+        _ => retries.finish(error),
     }
 }
 
