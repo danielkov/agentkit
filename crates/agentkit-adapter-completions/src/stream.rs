@@ -935,21 +935,8 @@ impl EventTranslator {
         Ok(())
     }
 
-    pub(crate) fn has_refusal(&self) -> bool {
-        self.refusal_bytes > 0
-            || self
-                .choices
-                .values()
-                .any(|choice| choice.finish_reason_raw.as_deref() == Some("content_filter"))
-    }
-
     pub(crate) fn is_done(&self) -> bool {
         self.finished
-    }
-
-    /// Whether the local refusal limit stopped the stream. A resend cannot satisfy it.
-    pub(crate) fn exceeded_refusal_limit(&self) -> bool {
-        self.refusal_bytes > MAX_REFUSAL_BYTES
     }
 
     fn finalize_into(

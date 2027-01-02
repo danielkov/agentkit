@@ -17,7 +17,6 @@ struct RecoveryOtelMutator;
 
 fn context_rejection() -> LoopError {
     LoopError::ProviderFailure(Box::new(agentkit_loop::ProviderFailure {
-        recovery_complete: false,
         route: agentkit_loop::ProviderRoute::Unknown,
         reason: agentkit_loop::ProviderFailureReason::InvalidRequest,
         last_attempt_reason: None,
@@ -119,8 +118,7 @@ fn recovery_attempts_have_distinct_otel_spans() {
                     })
                     .input(vec![Item::text(ItemKind::User, "original request")])
                     .context_recovery(agentkit_loop::ContextRecoveryPolicy {
-                        max_attempts: 1,
-                        budget: std::time::Duration::from_secs(5),
+                        budget: Some(std::time::Duration::from_secs(5)),
                     })
                     .mutator(RecoveryOtelMutator)
                     .telemetry(

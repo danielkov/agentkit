@@ -21,7 +21,6 @@ pub(crate) fn provider_error(
     upstream: ProviderClassification,
 ) -> LoopError {
     LoopError::ProviderFailure(Box::new(ProviderFailure {
-        recovery_complete: false,
         route: ProviderRoute::Gemini,
         reason,
         last_attempt_reason: None,
@@ -132,7 +131,6 @@ pub(crate) fn context_length_error(body: &str, status: Option<u16>) -> Option<Lo
         return None;
     }
     Some(LoopError::ProviderFailure(Box::new(ProviderFailure {
-        recovery_complete: false,
         route: ProviderRoute::Gemini,
         reason: ProviderFailureReason::InvalidRequest,
         last_attempt_reason: Some(ProviderFailureReason::InvalidRequest),
@@ -338,7 +336,7 @@ mod tests {
             ProviderFailureReason::HttpStatus,
             classify_http_body(None, 429),
         );
-        let _ = tracker.decide(Fault::from_error(&prior));
+        let _ = tracker.decide(Fault::from_error(&prior).unwrap());
         tracker.started_attempt();
         let terminal = tracker.finish(provider_error(
             ProviderFailureReason::Authentication,

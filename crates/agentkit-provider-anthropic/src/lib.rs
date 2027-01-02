@@ -106,6 +106,15 @@ fn recovery(
     ))
 }
 
+/// Separates a failure to retry from a local stop.
+fn http_fault(error: &HttpError, fallback: Reason) -> Result<Fault, LoopError> {
+    match http_reason(error, fallback) {
+        Reason::RetryBudget => Err(StopReason::DeadlineReached.error()),
+        Reason::Stopped(stop) => Err(stop.error()),
+        reason => Ok(Fault::new(reason)),
+    }
+}
+
 fn http_reason(error: &HttpError, fallback: Reason) -> Reason {
     match error {
         HttpError::Timeout {
@@ -117,10 +126,7 @@ fn http_reason(error: &HttpError, fallback: Reason) -> Reason {
             ..
         } => Reason::IdleTimeout,
         HttpError::Timeout { .. } => Reason::AttemptTimeout,
-        HttpError::InvalidUrl(_) | HttpError::InvalidHeader(_) | HttpError::Serialize(_) => {
-            Reason::InvalidRequest
-        }
-        HttpError::Request(_) if !error.is_retryable_transport() => Reason::InvalidRequest,
+        _ if error.is_unsendable() => Reason::Stopped(StopReason::InvalidInput),
         _ => fallback,
     }
 }
@@ -189,7 +195,6 @@ pub struct AnthropicSession {
     config: Arc<AnthropicConfig>,
     authentication: Option<Authentication>,
     resilience: ResilienceConfig,
-    allow_supersession: bool,
     wire_cache: request::WireFragmentCache,
 }
 
@@ -256,12 +261,7 @@ fn classify_error(value: &serde_json::Value, http_status: Option<u16>) -> Provid
     }
 }
 
-fn has_server_effects(config: &AnthropicConfig) -> bool {
-    !config.server_tools.is_empty() || !config.mcp_servers.is_empty()
-}
-
 struct StreamingState {
-    server_effects: bool,
     recovery: Arc<Recovery>,
     body: BodyStream,
     decoder: SseDecoder,
@@ -269,7 +269,6 @@ struct StreamingState {
     pending: VecDeque<ModelTurnEvent>,
     eof: bool,
     visible_output: bool,
-    allow_supersession: bool,
     idle_timeout: Option<Duration>,
     idle_timer: StreamIdleTimer,
     deadline: Option<LogicalDeadline>,
@@ -312,16 +311,14 @@ impl Drop for PendingRejection<'_> {
 
 impl ReplayRequest {
     fn rejection_fault(&self, upstream: ProviderClassification) -> Fault {
-        let rejected = matches!(upstream.http_status, Some(400..=407 | 409..=499));
         provider_fault(Reason::HttpStatus, upstream)
-            .unsafe_replay(has_server_effects(&self.config) && !rejected)
     }
 
     async fn authentication_attempt(&self) -> Result<AuthenticationAttempt, LoopError> {
         let existing = self
             .authentication_attempt
             .lock()
-            .map_err(|_| LoopError::Provider("authentication state lock poisoned".into()))?
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         if let Some(existing) = existing {
             return Ok(existing);
@@ -333,10 +330,9 @@ impl ReplayRequest {
         &self,
         previous: Option<&AuthenticationAttempt>,
     ) -> Result<AuthenticationAttempt, LoopError> {
-        let authentication = self
-            .authentication
-            .as_ref()
-            .ok_or_else(|| LoopError::Provider(AnthropicError::MissingCredentials.to_string()))?;
+        let authentication = self.authentication.as_ref().ok_or_else(|| {
+            LoopError::Unsupported(AnthropicError::MissingCredentials.to_string())
+        })?;
         let operation = if previous.is_some() {
             "reauthentication"
         } else {
@@ -357,31 +353,21 @@ impl ReplayRequest {
             {
                 Ok(attempt) => break attempt,
                 Err(error) => {
-                    let reason = http_reason(&error, Reason::Authentication);
-                    if reason == Reason::RetryBudget {
-                        return Err(StopReason::DeadlineReached.error());
-                    }
-                    if reason == Reason::Authentication {
-                        return Err(StopReason::CredentialsRequired.error());
-                    }
-                    match self.recovery.decide(Fault::new(reason)) {
-                        Action::Retry(delay) => self.recovery.wait(delay).await?,
+                    let fault = http_fault(&error, Reason::Authentication)?;
+                    match self.recovery.decide(fault) {
+                        Action::Retry(delay) | Action::Refresh(delay) => {
+                            self.recovery.wait(delay).await?
+                        }
                         Action::Stop(stop) => return Err(stop.error()),
-                        _ => return Err(StopReason::InvariantBroken.error()),
+                        Action::RepairContext => return Err(self.recovery.context_error()),
                     }
                 }
             }
         };
-        if let Some(previous) = previous
-            && previous.binding() != attempt.binding()
-        {
-            return Err(StopReason::CredentialsRequired.error());
-        }
         *self
             .authentication_attempt
             .lock()
-            .map_err(|_| LoopError::Provider("authentication state lock poisoned".into()))? =
-            Some(attempt.clone());
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(attempt.clone());
         Ok(attempt)
     }
 
@@ -516,11 +502,8 @@ impl ReplayRequest {
                 upstream = classify_error(&value, Some(status));
             }
             Err(error) if http_reason(&error, Reason::Protocol) == Reason::RetryBudget => {
-                let _ = self.recovery.decide(
-                    Fault::new(Reason::HttpStatus)
-                        .upstream(upstream)
-                        .stop(StopReason::DeadlineReached),
-                );
+                self.recovery
+                    .record(Fault::new(Reason::HttpStatus).upstream(upstream));
                 return Err(StopReason::DeadlineReached.error());
             }
             _ => {}
@@ -530,14 +513,9 @@ impl ReplayRequest {
 
     async fn recover(&self, action: Action, cause: RetryCause) -> Result<(), LoopError> {
         let delay = match action {
-            Action::Retry(delay) => delay,
-            Action::Refresh => {
-                let previous = self.authentication_attempt().await?;
-                self.authenticate(Some(&previous)).await?;
-                Duration::ZERO
-            }
+            Action::Retry(delay) | Action::Refresh(delay) => delay,
             Action::Stop(stop) => return Err(stop.error()),
-            Action::RepairContext => return Err(StopReason::ContextUnrepairable.error()),
+            Action::RepairContext => return Err(self.recovery.context_error()),
         };
         self.client.observe_retry(
             self.started,
@@ -545,8 +523,10 @@ impl ReplayRequest {
             delay,
             cause,
         );
-        if matches!(action, Action::Retry(_)) {
-            self.recovery.wait(delay).await?;
+        self.recovery.wait(delay).await?;
+        if matches!(action, Action::Refresh(_)) {
+            let previous = self.authentication_attempt().await?;
+            self.authenticate(Some(&previous)).await?;
         }
         Ok(())
     }
@@ -604,10 +584,6 @@ impl ReplayRequest {
                     .await?;
                 }
                 Err(error) => {
-                    let reason = http_reason(&error, Reason::Transport);
-                    if reason == Reason::RetryBudget {
-                        return Err(StopReason::DeadlineReached.error());
-                    }
                     let fault = if let HttpError::Request(source) = &error
                         && let Some(status) = source
                             .downcast_ref::<reqwest::Error>()
@@ -618,9 +594,7 @@ impl ReplayRequest {
                             classify_error(&serde_json::Value::Null, Some(status.as_u16()));
                         self.rejection_fault(upstream)
                     } else {
-                        Fault::new(reason).unsafe_replay(
-                            has_server_effects(&self.config) && reason != Reason::InvalidRequest,
-                        )
+                        http_fault(&error, Reason::Transport)?
                     };
                     self.recover(self.recovery.decide(fault), RetryCause::Transport)
                         .await?;
@@ -645,7 +619,6 @@ impl ModelAdapter for AnthropicAdapter {
             config: self.config.clone(),
             authentication: Some(self.config.authentication.clone()),
             resilience: self.config.resilience.clone().unwrap_or_default(),
-            allow_supersession: config.consumer_capabilities.response_attempt_supersession,
             wire_cache: request::WireFragmentCache::default(),
         })
     }
@@ -709,7 +682,6 @@ impl ModelSession for AnthropicSession {
                     });
                     return Ok(AnthropicTurn {
                         inner: TurnInner::Streaming(Box::new(StreamingState {
-                            server_effects: has_server_effects(&config),
                             recovery: recovery.clone(),
                             body: response.bytes_stream(),
                             decoder: SseDecoder::new(),
@@ -717,7 +689,6 @@ impl ModelSession for AnthropicSession {
                             pending: VecDeque::new(),
                             eof: false,
                             visible_output: false,
-                            allow_supersession: self.allow_supersession,
                             idle_timeout,
                             idle_timer: StreamIdleTimer::new(),
                             deadline: deadline.clone(),
@@ -744,23 +715,17 @@ impl ModelSession for AnthropicSession {
                             provider_fault(Reason::Protocol, upstream)
                         }
                     },
-                    Err(error) if http_reason(&error, Reason::Protocol) == Reason::RetryBudget => {
-                        return Err(StopReason::DeadlineReached.error());
-                    }
-                    Err(error) => Fault::new(http_reason(
+                    Err(error) => http_fault(
                         &error,
                         if is_retryable_body_read(status, &error) {
                             Reason::Transport
                         } else {
                             Reason::Protocol
                         },
-                    )),
+                    )?,
                 };
                 replay_request
-                    .recover(
-                        recovery.decide(fault.unsafe_replay(has_server_effects(&config))),
-                        RetryCause::Transport,
-                    )
+                    .recover(recovery.decide(fault), RetryCause::Transport)
                     .await?;
             }
         };
@@ -879,14 +844,12 @@ async fn next_streaming_event(
 ) -> Result<Option<ModelTurnEvent>, LoopError> {
     let StreamingState {
         recovery,
-        server_effects,
         body,
         decoder,
         translator,
         pending,
         eof,
         visible_output,
-        allow_supersession,
         idle_timeout,
         idle_timer,
         deadline,
@@ -945,12 +908,9 @@ async fn next_streaming_event(
                 let records = decoder.feed_bytes(&bytes).map_err(|e| {
                     LoopError::Provider(format!("invalid UTF-8 in Anthropic stream: {e}"))
                 });
-                // The record limit is local; a resend cannot satisfy it.
-                decoder
-                    .check_pending_record()
-                    .map_err(|_| StopReason::BufferLimit.error())?;
                 let mut error_event = false;
                 let result = records.and_then(|records| {
+                    decoder.check_pending_record()?;
                     records.iter().try_for_each(|sse| {
                         error_event = sse.name == "error";
                         translator
@@ -963,13 +923,10 @@ async fn next_streaming_event(
                 });
                 match result {
                     Ok(()) => None,
-                    // Never repeat a completed response or a context overflow.
-                    Err(error)
-                        if translator.is_done()
-                            || (!translator.refused() && error.is_context_length_exceeded()) =>
-                    {
-                        return Err(error);
-                    }
+                    // The response is complete. Noise after it changes nothing.
+                    Err(_) if translator.is_done() => None,
+                    // The loop repairs the context and sends it again.
+                    Err(error) if error.is_context_length_exceeded() => return Err(error),
                     Err(error) => {
                         reason = if error_event {
                             Reason::ResponseFailed
@@ -1006,9 +963,7 @@ async fn next_streaming_event(
                 ..Default::default()
             });
         }
-        let fault = provider_fault(reason, upstream.unwrap_or_default())
-            .unsafe_replay(*server_effects)
-            .visible(*visible_output && !*allow_supersession);
+        let fault = provider_fault(reason, upstream.unwrap_or_default());
         let action = recovery.decide(fault);
         match action {
             Action::Stop(stop) => return Err(stop.error()),
@@ -1187,7 +1142,7 @@ mod tests {
         )
         .with_resilience(policy);
         let mut session = adapter
-            .start_session(SessionConfig::new("session").with_response_attempt_supersession())
+            .start_session(SessionConfig::new("session"))
             .await
             .unwrap();
         session.begin_turn(test_request(), None).await.unwrap()
@@ -1215,7 +1170,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bad_request_stops_despite_server_directed_backoff() {
+    async fn bad_request_waits_as_the_server_asked_and_is_observed() {
         struct BadRequest;
         #[async_trait::async_trait]
         impl HttpClient for BadRequest {
@@ -1241,10 +1196,15 @@ mod tests {
             .start_session(SessionConfig::new("session"))
             .await
             .unwrap();
-        assert!(session.begin_turn(test_request(), None).await.is_err());
+        let request = session.begin_turn(test_request(), None);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), request)
+                .await
+                .is_err()
+        );
         let event = rx.try_recv().unwrap();
-        assert_eq!(event.delay, None);
-        assert_eq!(event.retry_number, None);
+        assert_eq!(event.delay, Some(Duration::from_secs(60)));
+        assert_eq!(event.retry_number, Some(0));
         let RetryCause::HttpRejection(rejection) = event.cause else {
             panic!("expected HTTP rejection")
         };
@@ -1469,74 +1429,83 @@ data: {"type":"error","error":{"type":"invalid_request_error","message":"prompt 
         }
     }
 
+    /// The rule in `agentkit_loop::inference`. Do not exempt an error here.
     #[tokio::test]
-    async fn refusal_without_message_stop_is_terminal_even_with_supersession() {
-        let body = b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"}}\n\n";
-        let (adapter, _events) = observed_adapter(
-            vec![Ok(reply(
+    async fn no_provider_error_stops_a_turn() {
+        fn body(bytes: impl Into<Bytes>) -> BodyStream {
+            Box::pin(stream::iter([Ok(bytes.into())]))
+        }
+        const KINDS: [&str; 10] = [
+            "invalid_request_error",
+            "authentication_error",
+            "billing_error",
+            "permission_error",
+            "not_found_error",
+            "request_too_large",
+            "rate_limit_error",
+            "api_error",
+            "insufficient_quota",
+            "made_up_error",
+        ];
+        const VISIBLE: &str = "event: content_block_start\ndata: {\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n";
+        for (streaming, server_tool) in [(true, false), (true, true), (false, true)] {
+            let mut replies = vec![Err(HttpError::request(std::io::Error::other("reset")))];
+            for status in (300..600).filter(|status| *status != 401) {
+                replies.push(Ok(reply(status, body(""))));
+            }
+            for kind in KINDS {
+                let error = format!(r#"{{"type":"error","error":{{"type":"{kind}"}}}}"#);
+                replies.push(Ok(reply(400, body(error.clone()))));
+                let event = format!("event: error\ndata: {error}\n\n");
+                let partial = [VISIBLE.into(), Bytes::from(event.clone())].map(Ok);
+                replies.push(Ok(reply(200, Box::pin(stream::iter(partial)))));
+                replies.push(Ok(reply(200, body(event))));
+            }
+            replies.push(Ok(reply(
                 200,
-                Box::pin(stream::iter([Ok(Bytes::from_static(body))])),
-            ))],
-            true,
-            2,
-        );
-        let mut session = adapter
-            .start_session(SessionConfig::new("session").with_response_attempt_supersession())
-            .await
-            .unwrap();
-        let mut turn = session.begin_turn(test_request(), None).await.unwrap();
-        let error = turn.next_event(None).await.unwrap_err();
-        assert_eq!(
-            error.provider_failure().unwrap().reason,
-            Reason::Stopped(StopReason::AccessDenied)
-        );
-    }
-
-    #[tokio::test]
-    async fn deterministic_client_and_provider_errors_stop_without_retry() {
-        let builder = reqwest::Client::new().get("://").build().unwrap_err();
-        for (response, reason) in [
-            (Err(HttpError::request(builder)), Reason::InvalidRequest),
-            (
-                Ok(reply(404, Box::pin(stream::empty()))),
-                Reason::InvalidRequest,
-            ),
-            (
-                Ok(reply(
-                    429,
-                    Box::pin(stream::iter([Ok(Bytes::from_static(
-                        br#"{"error":{"code":"insufficient_quota"}}"#,
-                    ))])),
-                )),
-                Reason::Stopped(StopReason::QuotaUnavailable),
-            ),
-        ] {
-            let (adapter, _events) = observed_adapter(vec![response], true, 2);
+                body("event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"refusal\"}}\n\n"),
+            )));
+            replies.push(Ok(reply(200, reset_body())));
+            replies.push(Ok(reply(200, body(if streaming {
+                "event: message_stop\ndata: {}\n\n".to_owned()
+            } else {
+                r#"{"id":"m","model":"model","content":[],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#.to_owned()
+            }))));
+            let (mut adapter, _events) = observed_adapter(replies, streaming, usize::MAX);
+            adapter = adapter.with_resilience(ResilienceConfig {
+                initial_backoff: Duration::ZERO,
+                max_backoff: Duration::ZERO,
+                ..ResilienceConfig::unbounded()
+            });
+            if server_tool {
+                Arc::make_mut(&mut adapter.config)
+                    .server_tools
+                    .push(boxed(RawServerTool::new(
+                        serde_json::json!({"type":"custom","name":"custom"}),
+                    )));
+            }
             let mut session = adapter
                 .start_session(SessionConfig::new("session"))
                 .await
                 .unwrap();
-            let error = session
-                .begin_turn(test_request(), None)
-                .await
-                .err()
-                .unwrap();
-            assert_eq!(error.provider_failure().unwrap().reason, reason);
+            let mut turn = session.begin_turn(test_request(), None).await.unwrap();
+            let mut superseded = 0;
+            loop {
+                match turn.next_event(None).await.unwrap().unwrap() {
+                    ModelTurnEvent::Finished(_) => break,
+                    ModelTurnEvent::ResponseAttemptSuperseded => superseded += 1,
+                    _ => {}
+                }
+            }
+            assert_eq!(superseded, if streaming { KINDS.len() } else { 0 });
         }
     }
 
     #[tokio::test]
-    async fn server_tool_send_cannot_replay_after_lost_headers() {
-        let (mut adapter, _events) = observed_adapter(
-            vec![Err(HttpError::request(std::io::Error::other("reset")))],
-            true,
-            2,
-        );
-        Arc::make_mut(&mut adapter.config)
-            .server_tools
-            .push(boxed(RawServerTool::new(
-                serde_json::json!({"type":"custom","name":"custom"}),
-            )));
+    async fn a_request_that_cannot_be_built_is_never_sent() {
+        let builder = reqwest::Client::new().get("://").build().unwrap_err();
+        let (adapter, _events) =
+            observed_adapter(vec![Err(HttpError::request(builder))], true, usize::MAX);
         let mut session = adapter
             .start_session(SessionConfig::new("session"))
             .await
@@ -1546,30 +1515,7 @@ data: {"type":"error","error":{"type":"invalid_request_error","message":"prompt 
             .await
             .err()
             .unwrap();
-        assert_eq!(
-            error.provider_failure().unwrap().reason,
-            Reason::ReplayUnsafe
-        );
-    }
-
-    #[tokio::test]
-    async fn stream_permission_denial_is_terminal_by_default() {
-        let mut turn = streaming_turn_from(vec![
-            "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"permission_error\"}}\n\n",
-        ]);
-        let TurnInner::Streaming(state) = &mut turn.inner else {
-            unreachable!()
-        };
-        state.recovery = recovery(
-            &ResilienceConfig::default(),
-            None,
-            FailureObserver::default(),
-        );
-        let error = turn.next_event(None).await.unwrap_err();
-        assert_eq!(
-            error.provider_failure().unwrap().reason,
-            Reason::Stopped(StopReason::AccessDenied)
-        );
+        assert_eq!(StopReason::of(&error), Some(StopReason::InvalidInput));
     }
 
     #[tokio::test]
@@ -1854,14 +1800,7 @@ data: {"type":"error","error":{"type":"invalid_request_error","message":"prompt 
                     rx.try_recv().ok(),
                     Some((failure.reason, Some(Reason::Transport)))
                 );
-                assert_eq!(
-                    failure.reason,
-                    if attempt == 0 && streaming {
-                        Reason::Stopped(StopReason::OutputIrrevocable)
-                    } else {
-                        Reason::RetryExhausted
-                    }
-                );
+                assert_eq!(failure.reason, Reason::RetryExhausted);
             }
         }
     }
@@ -1986,6 +1925,8 @@ data: {"type":"error","error":{"type":"invalid_request_error","message":"prompt 
         .with_resilience(ResilienceConfig {
             initial_backoff: Duration::ZERO,
             max_backoff: Duration::ZERO,
+            // Two authentication timeouts and one refresh.
+            max_retries: 3,
             attempt_timeout: Some(Duration::from_millis(5)),
             ..ResilienceConfig::unbounded()
         });
@@ -2151,7 +2092,11 @@ data: {"type":"error","error":{"type":"invalid_request_error","message":"prompt 
             let error = turn.next_event(None).await.unwrap_err();
             assert_eq!(error.is_context_length_exceeded(), expected);
             assert!(!format!("{error:?} {error}").contains("SECRET-PROMPT"));
-            assert_eq!(client.calls.load(Ordering::SeqCst), 2);
+            // Only the configured limit of two retries ends the others.
+            assert_eq!(
+                client.calls.load(Ordering::SeqCst),
+                if expected { 2 } else { 3 }
+            );
         }
     }
 
@@ -2207,60 +2152,68 @@ data: {"type":"error","error":{"type":"invalid_request_error","message":"prompt 
     }
 
     #[tokio::test]
-    async fn failed_refresh_preserves_terminal_401_after_immediate_or_budgeted_retry() {
-        struct Revoked(usize, RefreshingAuthentication);
+    async fn a_login_outage_or_account_switch_is_waited_out() {
+        struct Outage(AtomicUsize);
         #[async_trait]
-        impl AuthenticationProvider for Revoked {
+        impl AuthenticationProvider for Outage {
             async fn authenticate(
                 &self,
-                previous: Option<&AuthenticationAttempt>,
+                _: Option<&AuthenticationAttempt>,
             ) -> Result<AuthenticationAttempt, HttpError> {
-                if self.1.calls.load(Ordering::SeqCst) == self.0 {
-                    return Err(HttpError::Other("revoked".into()));
-                }
-                self.1.authenticate(previous).await
+                let (token, account) = match self.0.fetch_add(1, Ordering::SeqCst) {
+                    0 => ("revoked", "first"),
+                    1..6 => return Err(HttpError::Other("login server down".into())),
+                    6 => ("still-revoked", "first"),
+                    _ => ("valid", "second"),
+                };
+                Authentication::bearer(token)
+                    .authenticate(None)
+                    .await
+                    .map(|grant| grant.with_binding(account))
             }
         }
-        for fail_at in [1, 2] {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let http = Http::new(AlwaysUnauthorized {
-                authorizations: Default::default(),
-            })
-            .with_retry_observer(move |event| tx.send(event).unwrap());
-            let config = AnthropicConfig::new("key", "model", 1024).unwrap();
-            let adapter = AnthropicAdapter::with_client(config, http)
-                .with_authentication_provider(Revoked(
-                    fail_at,
-                    RefreshingAuthentication {
-                        calls: Default::default(),
-                    },
-                ))
-                .with_resilience(ResilienceConfig {
-                    initial_backoff: Duration::ZERO,
-                    ..ResilienceConfig::unbounded()
-                });
-            let mut session = adapter
-                .start_session(SessionConfig::new("session"))
-                .await
-                .unwrap();
-            let error = session
-                .begin_turn(test_request(), None)
-                .await
-                .err()
-                .unwrap();
-            assert_eq!(
-                error.provider_failure().unwrap().reason,
-                Reason::Authentication
-            );
-            let events: Vec<_> = rx.try_iter().collect();
-            assert_eq!(events.len(), if fail_at == 1 { 1 } else { 2 });
-            for (index, event) in events.iter().enumerate() {
-                assert_eq!(event.retry_number.is_none(), index + 1 == events.len());
-                assert!(
-                    matches!(&event.cause, RetryCause::HttpRejection(r) if r.status == StatusCode::UNAUTHORIZED)
-                );
+        struct Server(Arc<std::sync::Mutex<Vec<String>>>);
+        #[async_trait]
+        impl HttpClient for Server {
+            async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+                let token = request.headers[header::AUTHORIZATION]
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                let accepted = token == "Bearer valid";
+                self.0.lock().unwrap().push(token);
+                Ok(if accepted {
+                    let body = Bytes::from_static(b"event: message_stop\ndata: {}\n\n");
+                    reply(200, Box::pin(stream::iter([Ok(body)])))
+                } else {
+                    reply(401, Box::pin(stream::empty()))
+                })
             }
         }
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let adapter = AnthropicAdapter::with_client(
+            AnthropicConfig::new("key", "model", 1024).unwrap(),
+            Http::new(Server(sent.clone())),
+        )
+        .with_authentication_provider(Outage(AtomicUsize::new(0)))
+        .with_resilience(ResilienceConfig {
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+            ..ResilienceConfig::unbounded()
+        });
+        let mut session = adapter
+            .start_session(SessionConfig::new("session"))
+            .await
+            .unwrap();
+        let mut turn = session.begin_turn(test_request(), None).await.unwrap();
+        assert!(matches!(
+            turn.next_event(None).await.unwrap(),
+            Some(ModelTurnEvent::Finished(_))
+        ));
+        assert_eq!(
+            *sent.lock().unwrap(),
+            ["Bearer revoked", "Bearer still-revoked", "Bearer valid"]
+        );
     }
 
     #[tokio::test]
@@ -2347,47 +2300,6 @@ data: {"type":"error","error":{"type":"invalid_request_error","message":"prompt 
             Err(AnthropicError::InvalidMaxTokens) => {}
             other => panic!("expected InvalidMaxTokens, got {:?}", other.map(|_| ())),
         }
-    }
-
-    #[tokio::test]
-    async fn replay_request_reauthenticates_exactly_once() {
-        let client = Arc::new(AlwaysUnauthorized {
-            authorizations: std::sync::Mutex::new(Vec::new()),
-        });
-        let calls = Arc::new(AtomicUsize::new(0));
-        let config = Arc::new(
-            AnthropicConfig::new("unused", "claude-opus-4-7", 1024)
-                .unwrap()
-                .with_streaming(false),
-        );
-        let request = ReplayRequest {
-            recovery: recovery(
-                &ResilienceConfig::default(),
-                None,
-                FailureObserver::default(),
-            ),
-            client: Http::from_arc(client.clone()),
-            config,
-            body: Bytes::from_static(b"{}"),
-            authentication: Some(Authentication::new(RefreshingAuthentication {
-                calls: calls.clone(),
-            })),
-            authentication_attempt: Arc::new(std::sync::Mutex::new(None)),
-            resilience: ResilienceConfig::default(),
-            deadline: None,
-            started: Instant::now(),
-        };
-
-        let error = request.open_response().await.unwrap_err();
-        assert_eq!(
-            error.provider_failure().unwrap().reason,
-            Reason::Authentication
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert_eq!(
-            *client.authorizations.lock().unwrap(),
-            ["Bearer refreshed-0", "Bearer refreshed-1"]
-        );
     }
 
     #[tokio::test]
@@ -2542,7 +2454,6 @@ data: {"type":"error","error":{"type":"invalid_request_error","message":"prompt 
         ));
         AnthropicTurn {
             inner: TurnInner::Streaming(Box::new(StreamingState {
-                server_effects: false,
                 recovery: recovery(
                     &ResilienceConfig::no_retries(),
                     None,
@@ -2554,7 +2465,6 @@ data: {"type":"error","error":{"type":"invalid_request_error","message":"prompt 
                 pending: VecDeque::new(),
                 eof: false,
                 visible_output: false,
-                allow_supersession: false,
                 idle_timeout: None,
                 idle_timer: StreamIdleTimer::new(),
                 deadline: None,
@@ -2588,7 +2498,7 @@ data: {"type":"error","error":{"type":"invalid_request_error","message":"prompt 
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn streaming_turn_requires_supersession_support_after_visible_output() {
+    async fn a_visible_stream_failure_is_not_replayed_past_the_send_limit() {
         let chunk = Bytes::from_static(
             b"event: message_start\ndata: {\"message\":{\"id\":\"m\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\nevent: content_block_start\ndata: {\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
         );
@@ -2604,7 +2514,6 @@ data: {"type":"error","error":{"type":"invalid_request_error","message":"prompt 
         });
         let mut turn = AnthropicTurn {
             inner: TurnInner::Streaming(Box::new(StreamingState {
-                server_effects: false,
                 recovery: recovery(
                     &ResilienceConfig::no_retries(),
                     None,
@@ -2616,7 +2525,6 @@ data: {"type":"error","error":{"type":"invalid_request_error","message":"prompt 
                 pending: VecDeque::new(),
                 eof: false,
                 visible_output: false,
-                allow_supersession: false,
                 idle_timeout: None,
                 idle_timer: StreamIdleTimer::new(),
                 deadline: None,
@@ -2651,7 +2559,6 @@ data: {"type":"error","error":{"type":"invalid_request_error","message":"prompt 
         });
         let mut turn = AnthropicTurn {
             inner: TurnInner::Streaming(Box::new(StreamingState {
-                server_effects: false,
                 recovery: recovery(
                     &ResilienceConfig::no_retries(),
                     None,
@@ -2663,7 +2570,6 @@ data: {"type":"error","error":{"type":"invalid_request_error","message":"prompt 
                 pending: VecDeque::new(),
                 eof: false,
                 visible_output: false,
-                allow_supersession: false,
                 idle_timeout: None,
                 idle_timer: StreamIdleTimer::new(),
                 deadline: None,
@@ -2763,7 +2669,6 @@ fn context_length_failure(value: &serde_json::Value, status: Option<u16>) -> Opt
         return None;
     }
     Some(LoopError::ProviderFailure(Box::new(ProviderFailure {
-        recovery_complete: false,
         route: ProviderRoute::Anthropic,
         reason: ProviderFailureReason::InvalidRequest,
         last_attempt_reason: Some(ProviderFailureReason::InvalidRequest),

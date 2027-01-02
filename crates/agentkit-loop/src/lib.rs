@@ -254,22 +254,6 @@ impl TelemetryConfig {
     }
 }
 
-/// Capabilities supported by the consumer of model-turn events.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionConsumerCapabilities {
-    /// The consumer can discard all events from a superseded response attempt.
-    #[serde(default)]
-    pub response_attempt_supersession: bool,
-}
-
-impl SessionConsumerCapabilities {
-    /// Enables response-attempt supersession support.
-    pub fn with_response_attempt_supersession(mut self) -> Self {
-        self.response_attempt_supersession = true;
-        self
-    }
-}
-
 /// Configuration required to start a new model session.
 ///
 /// Pass this to [`Agent::start`] to initialise the underlying [`ModelSession`]
@@ -292,9 +276,6 @@ pub struct SessionConfig {
     pub metadata: MetadataMap,
     /// Default provider-side prompt caching policy for turns in this session.
     pub cache: Option<PromptCacheRequest>,
-    /// Features that the consumer of model-turn events can safely handle.
-    #[serde(default)]
-    pub consumer_capabilities: SessionConsumerCapabilities,
 }
 
 impl SessionConfig {
@@ -304,7 +285,6 @@ impl SessionConfig {
             session_id: session_id.into(),
             metadata: MetadataMap::new(),
             cache: None,
-            consumer_capabilities: SessionConsumerCapabilities::default(),
         }
     }
 
@@ -323,14 +303,6 @@ impl SessionConfig {
     /// Clears any default prompt cache request for the session.
     pub fn without_cache(mut self) -> Self {
         self.cache = None;
-        self
-    }
-
-    /// Declares that the event consumer can discard superseded response attempts.
-    pub fn with_response_attempt_supersession(mut self) -> Self {
-        self.consumer_capabilities = self
-            .consumer_capabilities
-            .with_response_attempt_supersession();
         self
     }
 }
@@ -893,28 +865,32 @@ pub enum MutationPoint {
     /// A turn has fully ended (assistant final, interrupt, or cancellation)
     /// and any new user input has not yet been dispatched.
     AfterTurnEnded,
-    /// A confirmed context-length rejection before any assistant output.
+    /// A confirmed context-length rejection.
     ContextLengthRejected,
 }
 
-/// Opt-in limits for transcript recovery after confirmed context rejection.
-/// Zero attempts or a zero budget disables recovery. The budget begins at the
-/// first rejection, not at the start of an ordinary model request.
-#[derive(Clone, Copy, Debug)]
+/// Optional limit on recovery from a confirmed context rejection. The default
+/// has none: the loop repairs the context when it can, and otherwise waits and
+/// sends it again.
+#[derive(Clone, Copy, Debug, Default)]
 pub struct ContextRecoveryPolicy {
-    /// Maximum mutation/retry attempts per inference boundary.
-    pub max_attempts: u32,
-    /// Total time allowed for mutation and replacement model generation.
-    pub budget: std::time::Duration,
+    /// Total time for mutation and replacement generation, from the first rejection.
+    pub budget: Option<std::time::Duration>,
 }
 
-/// Bounds for the current context-rejection mutation pass.
+/// The current context-rejection mutation pass.
 #[derive(Clone, Copy, Debug)]
 pub struct ContextRecoveryInfo {
     /// One-based recovery attempt.
     pub attempt: u32,
-    /// Absolute deadline shared by all recovery attempts.
-    pub deadline: std::time::Instant,
+    /// Shared by all recovery attempts. Present only when the host set a budget.
+    pub deadline: Option<std::time::Instant>,
+}
+impl ContextRecoveryInfo {
+    fn expired(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+    }
 }
 
 /// Sink for emitting [`AgentEvent`]s from inside a [`LoopMutator`].
@@ -1466,7 +1442,7 @@ where
     resources: Arc<dyn ToolResources>,
     cancellation: Option<CancellationHandle>,
     mutators: Vec<Arc<dyn LoopMutator>>,
-    context_recovery: Option<ContextRecoveryPolicy>,
+    context_recovery: ContextRecoveryPolicy,
     observers: Vec<Arc<dyn LoopObserver>>,
     transcript_observers: Vec<Arc<dyn TranscriptObserver>>,
     transcript: Vec<Arc<Item>>,
@@ -1500,7 +1476,6 @@ where
     /// Returns [`LoopError`] if the model adapter fails to create a session.
     pub async fn start(&self, config: SessionConfig) -> Result<LoopDriver<M::Session>, LoopError> {
         let session_id = config.session_id.clone();
-        let allow_supersession = config.consumer_capabilities.response_attempt_supersession;
         let default_cache = config.cache.clone();
         let mut session = self.model.start_session(config).await?;
         if !self.observers.is_empty() {
@@ -1526,7 +1501,6 @@ where
             telemetry: self.telemetry,
             default_cache,
             next_turn_cache: None,
-            allow_supersession,
             session: Some(session),
             tool_executor,
             task_manager: self.task_manager.clone(),
@@ -1574,7 +1548,7 @@ where
     resources: Arc<dyn ToolResources>,
     cancellation: Option<CancellationHandle>,
     mutators: Vec<Arc<dyn LoopMutator>>,
-    context_recovery: Option<ContextRecoveryPolicy>,
+    context_recovery: ContextRecoveryPolicy,
     observers: Vec<Arc<dyn LoopObserver>>,
     transcript_observers: Vec<Arc<dyn TranscriptObserver>>,
     transcript: Vec<Arc<Item>>,
@@ -1596,7 +1570,7 @@ where
             resources: Arc::new(()),
             cancellation: None,
             mutators: Vec::new(),
-            context_recovery: None,
+            context_recovery: ContextRecoveryPolicy::default(),
             observers: Vec::new(),
             transcript_observers: Vec::new(),
             transcript: Vec::new(),
@@ -1672,10 +1646,10 @@ where
         self
     }
 
-    /// Enable bounded recovery of confirmed context-length rejections.
-    /// Only model generation is retried; tool execution is never replayed.
+    /// Limit recovery from confirmed context-length rejections. Recovery is always
+    /// on and has no limit by default. Tool execution is never replayed.
     pub fn context_recovery(mut self, policy: ContextRecoveryPolicy) -> Self {
-        self.context_recovery = Some(policy);
+        self.context_recovery = policy;
         self
     }
 
@@ -1820,7 +1794,6 @@ pub struct LoopDriver<S>
 where
     S: ModelSession,
 {
-    allow_supersession: bool,
     session_id: SessionId,
     observed_session_id: Arc<SessionId>,
     provider_name: Option<String>,
@@ -1834,7 +1807,7 @@ where
     resources: Arc<dyn ToolResources>,
     cancellation: Option<CancellationHandle>,
     mutators: Vec<Arc<dyn LoopMutator>>,
-    context_recovery: Option<ContextRecoveryPolicy>,
+    context_recovery: ContextRecoveryPolicy,
     observers: Vec<Arc<dyn LoopObserver>>,
     transcript_observers: Vec<Arc<dyn TranscriptObserver>>,
     transcript: Vec<Arc<Item>>,
@@ -2207,36 +2180,20 @@ where
     /// mutator must never leave an unvalidated canonical transcript behind.
     async fn recover_context(
         &mut self,
-        error: &LoopError,
         turn_id: &agentkit_core::TurnId,
         cancellation: Option<TurnCancellation>,
         recovery: &mut Option<ContextRecoveryInfo>,
     ) -> Result<bool, LoopError> {
-        let Some(policy) = self.context_recovery else {
-            return Ok(false);
-        };
-        if !error.is_context_length_exceeded()
-            || policy.max_attempts == 0
-            || policy.budget.is_zero()
-            || self.mutators.is_empty()
-        {
-            return Ok(false);
-        }
-        let previous_attempt = recovery.map_or(0, |info| info.attempt);
-        if previous_attempt >= policy.max_attempts {
-            return Ok(false);
-        }
-        let deadline = match *recovery {
-            Some(info) => info.deadline,
-            None => std::time::Instant::now()
-                .checked_add(policy.budget)
-                .ok_or_else(|| {
-                    LoopError::InvalidState("context recovery budget is too large".into())
-                })?,
-        };
         let info = ContextRecoveryInfo {
-            attempt: previous_attempt + 1,
-            deadline,
+            attempt: recovery.map_or(0, |info| info.attempt).saturating_add(1),
+            deadline: match *recovery {
+                Some(info) => info.deadline,
+                // A budget too long to represent is no limit.
+                None => self
+                    .context_recovery
+                    .budget
+                    .and_then(|budget| std::time::Instant::now().checked_add(budget)),
+            },
         };
         *recovery = Some(info);
         let mut candidate = self.transcript.clone();
@@ -2267,14 +2224,24 @@ where
             validate_transcript_invariants(cursor.items)?;
             Ok(cursor.dirty)
         };
-        let dirty = recovery_bound(mutation, Some(info), cancellation.as_ref()).await?;
+        let dirty = match recovery_bound(mutation, Some(info), cancellation.as_ref()).await {
+            Ok(dirty) => dirty,
+            Err(error @ (LoopError::Cancelled | LoopError::ContextRecoveryDeadlineExceeded)) => {
+                return Err(error);
+            }
+            // A repair that failed is not evidence that the next one will.
+            Err(error) => {
+                tracing::warn!(%error, "context repair failed; the request will be retried");
+                return Ok(false);
+            }
+        };
         if cancellation
             .as_ref()
             .is_some_and(TurnCancellation::is_cancelled)
         {
             return Err(LoopError::Cancelled);
         }
-        if std::time::Instant::now() >= deadline {
+        if info.expired() {
             return Err(LoopError::ContextRecoveryDeadlineExceeded);
         }
         if !dirty || candidate == self.transcript || !transcript_has_pending_input(&candidate) {
@@ -2285,6 +2252,60 @@ where
             observer.on_transcript_replaced(&self.session_id, &self.transcript);
         }
         Ok(true)
+    }
+
+    /// Prepare the next attempt after any failed generation. Providers normally
+    /// retry by themselves; whatever they return, only a
+    /// [`StopReason`](inference::StopReason) ends the inference here.
+    async fn recover_generation(
+        &mut self,
+        error: LoopError,
+        hint: Option<std::time::Duration>,
+        turn_id: &agentkit_core::TurnId,
+        cancellation: Option<&TurnCancellation>,
+        recovery: &mut Option<ContextRecoveryInfo>,
+        retries: &mut Option<inference::Recovery>,
+    ) -> Result<(), LoopError> {
+        let Ok(mut fault) = inference::Fault::from_error(&error) else {
+            return Err(error);
+        };
+        if error.is_context_length_exceeded() {
+            let first = recovery.is_none();
+            let repaired = self
+                .recover_context(turn_id, cancellation.cloned(), recovery)
+                .await?;
+            if repaired && first {
+                return Ok(());
+            }
+            fault = fault.context_unrepaired();
+        }
+        let retries = retries.get_or_insert_with(|| {
+            let observers = self.observers.clone();
+            let session_id = self.observed_session_id.clone();
+            inference::Recovery::new(
+                error
+                    .provider_failure()
+                    .map_or(ProviderRoute::Unknown, |failure| failure.route),
+                Some(Arc::new(move |event| {
+                    fan_out_observed_event(
+                        &observers,
+                        &session_id,
+                        AgentEvent::ProviderRetry(event),
+                    );
+                })),
+                usize::MAX,
+                std::time::Duration::MAX,
+                std::time::Duration::from_millis(250),
+                std::time::Duration::from_secs(30),
+            )
+        });
+        retries.started_attempt();
+        let delay = match retries.decide(fault.hint(hint)) {
+            inference::Action::Retry(delay) | inference::Action::Refresh(delay) => delay,
+            inference::Action::RepairContext => std::time::Duration::ZERO,
+            inference::Action::Stop(_) => return Err(error),
+        };
+        cancellable_recovery(retries.wait(delay), *recovery, cancellation).await
     }
 
     async fn continue_active_tool_round(&mut self) -> Result<Option<LoopStep>, LoopError> {
@@ -2526,14 +2547,12 @@ where
 
         use tracing::Instrument;
         let mut recovery = None;
-        // Context recovery is unsafe after any content, even if later superseded.
         // Retain visible content for interruption until a replacement produces an event.
-        let mut emitted_output = false;
         let mut supersession_pending = false;
         let mut streamed_content = cancellation
             .is_some()
             .then(StreamedAssistantContent::default);
-        let mut unmanaged = None;
+        let mut retries: Option<inference::Recovery> = None;
         let (mut result, saw_tool_call, latest_usage, chat_span) = 'generation: loop {
             let session = self
                 .session
@@ -2654,25 +2673,18 @@ where
                     record_inference_error(&chat_span, &error);
                     drop(chat_span);
                     let hint = self.session.as_ref().and_then(ModelSession::retry_after);
-                    let retry = if let Some(wait) = inference::recover_raw(
-                        &mut unmanaged,
-                        &error,
-                        hint,
-                        recovery,
-                        cancellation.as_ref(),
-                    )
-                    .await
-                    {
-                        wait
-                    } else if emitted_output {
-                        return Err(error);
-                    } else {
-                        self.recover_context(&error, &turn_id, cancellation.clone(), &mut recovery)
-                            .await
-                    };
+                    let retry = self
+                        .recover_generation(
+                            error,
+                            hint,
+                            &turn_id,
+                            cancellation.as_ref(),
+                            &mut recovery,
+                            &mut retries,
+                        )
+                        .await;
                     match retry {
-                        Ok(true) => continue 'generation,
-                        Ok(false) => return Err(error),
+                        Ok(()) => continue 'generation,
                         Err(LoopError::Cancelled) => {
                             self.task_manager
                                 .on_turn_interrupted(&turn_id)
@@ -2721,9 +2733,7 @@ where
                         .is_some_and(TurnCancellation::is_cancelled)
                     {
                         Err(LoopError::Cancelled)
-                    } else if recovery
-                        .is_some_and(|info| std::time::Instant::now() >= info.deadline)
-                    {
+                    } else if recovery.is_some_and(|info| info.expired()) {
                         Err(LoopError::ContextRecoveryDeadlineExceeded)
                     } else {
                         Ok(Some(event))
@@ -2773,7 +2783,6 @@ where
                     failure => {
                         let error = failure.err().unwrap_or_else(|| {
                             LoopError::ProviderFailure(Box::new(ProviderFailure {
-                                recovery_complete: false,
                                 route: ProviderRoute::Unknown,
                                 reason: ProviderFailureReason::Protocol,
                                 last_attempt_reason: None,
@@ -2786,36 +2795,21 @@ where
                         let retry_after = turn.retry_after();
                         drop(turn);
                         let visible = pending_output || latest_usage.is_some();
-                        if visible && !self.allow_supersession {
-                            return Err(error);
-                        }
-                        let retry = if let Some(wait) = inference::recover_raw(
-                            &mut unmanaged,
-                            &error,
-                            retry_after,
-                            recovery,
-                            cancellation.as_ref(),
-                        )
-                        .await
-                        {
-                            wait
-                        } else if !emitted_output {
-                            self.recover_context(
-                                &error,
+                        let retry = self
+                            .recover_generation(
+                                error,
+                                retry_after,
                                 &turn_id,
-                                cancellation.clone(),
+                                cancellation.as_ref(),
                                 &mut recovery,
+                                &mut retries,
                             )
-                            .await
-                        } else {
-                            return Err(error);
-                        };
+                            .await;
                         match retry {
-                            Ok(true) => {
+                            Ok(()) => {
                                 supersession_pending |= visible;
                                 continue 'generation;
                             }
-                            Ok(false) => return Err(error),
                             Err(LoopError::Cancelled) => {
                                 self.task_manager
                                     .on_turn_interrupted(&turn_id)
@@ -2832,15 +2826,13 @@ where
                         }
                     }
                 };
-                // Context rejection recovery forbids any prior output. Generation
-                // retries only need to supersede events still visible to the consumer.
+                // A retry supersedes events that are still visible to the consumer.
                 pending_output |= matches!(
                     event,
                     ModelTurnEvent::Delta(_)
                         | ModelTurnEvent::ToolCall(_)
                         | ModelTurnEvent::Finished(_)
                 );
-                emitted_output |= pending_output;
                 let attempt_superseded = matches!(event, ModelTurnEvent::ResponseAttemptSuperseded);
                 if attempt_superseded {
                     supersession_pending = false;
@@ -2901,6 +2893,9 @@ where
                     ModelTurnEvent::Finished(result) => break result,
                 }
             };
+            if let Some(retries) = &retries {
+                retries.succeed();
+            }
             break 'generation (result, saw_tool_call, latest_usage, chat_span);
         };
         result.usage = merge_usage(result.usage, latest_usage);
@@ -5519,7 +5514,7 @@ fn record_inference_error(span: &tracing::Span, error: &LoopError) {
     span.record("otel.status_code", "ERROR");
 }
 
-/// Ordinary inference remains unbounded; only recovery has an absolute budget.
+/// Inference is unbounded. Context recovery is too, unless the host set a budget.
 async fn recovery_bound<T>(
     future: impl std::future::Future<Output = Result<T, LoopError>>,
     recovery: Option<ContextRecoveryInfo>,
@@ -5548,11 +5543,10 @@ async fn cancellable_recovery<T>(
 
     let mut cancelled = std::pin::pin!(cancelled);
     let deadline = async {
-        match recovery {
-            Some(info) => {
+        match recovery.and_then(|info| info.deadline) {
+            Some(deadline) => {
                 futures_timer::Delay::new(
-                    info.deadline
-                        .saturating_duration_since(std::time::Instant::now()),
+                    deadline.saturating_duration_since(std::time::Instant::now()),
                 )
                 .await
             }
@@ -5568,9 +5562,7 @@ async fn cancellable_recovery<T>(
         if cancelled.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Err(LoopError::Cancelled));
         }
-        if recovery.is_some_and(|info| std::time::Instant::now() >= info.deadline)
-            || deadline.as_mut().poll(cx).is_ready()
-        {
+        if recovery.is_some_and(|info| info.expired()) || deadline.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Err(LoopError::ContextRecoveryDeadlineExceeded));
         }
         future.as_mut().poll(cx)
@@ -5579,29 +5571,13 @@ async fn cancellable_recovery<T>(
 }
 
 impl LoopError {
-    /// True only for structured, confirmed upstream context-length rejection.
-    /// Only the exact typed code is accepted; error types, messages, generic
-    /// client errors, cancellation, and replay-unsafe failures are ignored.
+    /// True only for a structured upstream context-length rejection that did not
+    /// already end the inference. Messages and generic client errors are ignored.
     pub fn is_context_length_exceeded(&self) -> bool {
-        self.provider_failure().is_some_and(|failure| {
-            inference::refusal(failure.upstream, false).is_none()
-                && failure.upstream.code == UpstreamErrorKind::ContextLengthExceeded
-                && matches!(
-                    failure.reason,
-                    ProviderFailureReason::InvalidRequest
-                        | ProviderFailureReason::HttpStatus
-                        | ProviderFailureReason::ResponseFailed
-                        | ProviderFailureReason::Protocol
-                )
-                && !matches!(
-                    failure.last_attempt_reason,
-                    Some(
-                        ProviderFailureReason::Cancelled
-                            | ProviderFailureReason::ReplayUnsafe
-                            | ProviderFailureReason::Stopped(_)
-                    )
-                )
-        })
+        inference::StopReason::of(self).is_none()
+            && self.provider_failure().is_some_and(|failure| {
+                failure.upstream.code == UpstreamErrorKind::ContextLengthExceeded
+            })
     }
 
     /// Returns structured provider metadata without parsing a rendered error.
@@ -5743,9 +5719,7 @@ mod tests {
     struct DualApprovalAdapter;
 
     struct FakeSession;
-    struct SupersedingSession {
-        supersession_enabled: bool,
-    }
+    struct SupersedingSession {}
     struct InterruptedStreamSession {
         controller: CancellationController,
         scenario: InterruptedStreamScenario,
@@ -6020,10 +5994,8 @@ mod tests {
     impl ModelAdapter for SupersedingAdapter {
         type Session = SupersedingSession;
 
-        async fn start_session(&self, config: SessionConfig) -> Result<Self::Session, LoopError> {
-            Ok(SupersedingSession {
-                supersession_enabled: config.consumer_capabilities.response_attempt_supersession,
-            })
+        async fn start_session(&self, _config: SessionConfig) -> Result<Self::Session, LoopError> {
+            Ok(SupersedingSession {})
         }
     }
 
@@ -6081,7 +6053,6 @@ mod tests {
             _request: TurnRequest,
             _cancellation: Option<&TurnCancellation>,
         ) -> Result<Self::Turn, LoopError> {
-            assert!(self.supersession_enabled);
             Ok(SupersedingTurn {
                 events: VecDeque::from([
                     ModelTurnEvent::Usage(Usage::default()),
@@ -6947,20 +6918,15 @@ mod tests {
     }
 
     #[test]
-    fn session_consumer_capabilities_are_typed_and_serde_defaulted() {
-        let config = SessionConfig::new("session").with_response_attempt_supersession();
-        assert!(config.consumer_capabilities.response_attempt_supersession);
-
+    fn session_config_ignores_capabilities_from_earlier_releases() {
         let decoded: SessionConfig = serde_json::from_value(json!({
             "session_id": "session",
             "metadata": {},
-            "cache": null
+            "cache": null,
+            "consumer_capabilities": { "response_attempt_supersession": true }
         }))
         .unwrap();
-        assert_eq!(
-            decoded.consumer_capabilities,
-            SessionConsumerCapabilities::default()
-        );
+        assert_eq!(decoded, SessionConfig::new("session"));
     }
 
     #[tokio::test]
@@ -6974,7 +6940,7 @@ mod tests {
             .build()
             .unwrap();
         let mut driver = agent
-            .start(SessionConfig::new("supersession-session").with_response_attempt_supersession())
+            .start(SessionConfig::new("supersession-session"))
             .await
             .unwrap();
         driver
@@ -7277,7 +7243,7 @@ mod tests {
             .build()
             .unwrap();
         let mut driver = agent
-            .start(SessionConfig::new("supersede-then-cancel").with_response_attempt_supersession())
+            .start(SessionConfig::new("supersede-then-cancel"))
             .await
             .unwrap();
         driver
@@ -7325,9 +7291,7 @@ mod tests {
             .build()
             .unwrap();
         let mut driver = agent
-            .start(
-                SessionConfig::new("overflow-then-supersede").with_response_attempt_supersession(),
-            )
+            .start(SessionConfig::new("overflow-then-supersede"))
             .await
             .unwrap();
         driver
@@ -10132,7 +10096,6 @@ mod tests {
                 session_id: SessionId::new("session-cache"),
                 metadata: MetadataMap::new(),
                 cache: Some(default_cache.clone()),
-                consumer_capabilities: SessionConsumerCapabilities::default(),
             })
             .await
             .unwrap();

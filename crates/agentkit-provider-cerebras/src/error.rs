@@ -99,7 +99,7 @@ pub enum BuildError {
 
 impl From<BuildError> for LoopError {
     fn from(error: BuildError) -> Self {
-        LoopError::Provider(error.to_string())
+        LoopError::Unsupported(error.to_string())
     }
 }
 

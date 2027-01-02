@@ -66,7 +66,7 @@ Set `ResilienceConfig` on the inference adapter, not on `Http`. Raw requests
 never replay. Inference has no deadline by default. Pass a cancellation handle
 or set `retry_budget` for the operation, `attempt_timeout` for a single attempt,
 and `max_retries` to bound retries. The default stream idle limit is five minutes.
-Adapters pass server delay hints and replay safety information to the shared
+Adapters pass server delay hints to the shared
 [recovery controller](../agentkit-loop/README.md#recover-interrupted-generations).
 
 ## Bring your own client

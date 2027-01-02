@@ -21,28 +21,35 @@ Use it as the central coordinator between model providers, tool execution, and a
 
 ## Recover interrupted generations
 
-Inference retries by default. Supply a cancellation handle for unattended work.
-To bound a request, set the adapter's `ResilienceConfig`. A failure with a named
-stop reason does not start a second retry budget. Only a finished generation
-can dispatch tools. Retrying it never reruns earlier tool invocations.
+Every provider error is retried, with growing waits up to the adapter's maximum
+backoff. This includes rejected credentials, exhausted quota, policy refusals and
+requests that the provider calls invalid: any of them can succeed later without a
+change to the request. Inference ends early only when:
 
-For custom sessions, report transient failures with a typed `ProviderFailure`
-and `recovery_complete: false`. The loop can replay that generation even if the
-adapter counted a send. Set `recovery_complete: true` after handling recovery
-inside the adapter. A plain `LoopError::Provider` cannot authorize a resend.
+- the caller cancels, or reaches a limit that it set in `ResilienceConfig` or
+  `ContextRecoveryPolicy`;
+- the response is already complete; or
+- the request cannot be built, so nothing was ever sent.
 
-When streaming to a UI, start the session with
-`SessionConfig::with_response_attempt_supersession()`. Handle
-`ResponseAttemptSuperseded` by discarding provisional output and usage. To keep
+Supply a cancellation handle for unattended work, and show `AgentEvent::ProviderRetry`
+so that a user can see why a turn is waiting. Only a finished generation can
+dispatch tools. Retrying it never reruns earlier tool invocations.
+
+A custom adapter can return any provider failure as `LoopError::ProviderFailure` or
+`LoopError::Provider`, and the loop sends the generation again. To report a request
+that cannot be built, return `LoopError::Unsupported`.
+
+A response can break after part of it is visible. The retry starts with
+`ResponseAttemptSuperseded`. Handle it by discarding provisional output and usage. To keep
 matching text on screen, wrap a direct turn before assigning message IDs with
 `OutputDelivery::Reconcile { max_bytes }.wrap(turn)`. A single text or reasoning
 part can continue across different chunk boundaries. Other changes, including
 text beyond the retention limit, use full replacement.
 
-For consumers without message replacement, enable supersession upstream and
-use `OutputDelivery::Buffered { max_bytes }.wrap(turn)`. The wrapper withholds
-provisional events until completion and limits their combined serialized size.
-If publication is irreversible, leave supersession disabled instead.
+For consumers without message replacement, use
+`OutputDelivery::Buffered { max_bytes }.wrap(turn)`. The wrapper withholds
+provisional events until completion. Output over the limit is delivered live. If
+shown output cannot be replaced, mark it as interrupted when the retry starts.
 
 ## Quick start
 

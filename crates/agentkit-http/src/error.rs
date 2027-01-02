@@ -53,6 +53,25 @@ impl HttpError {
         Self::Body(Box::new(err))
     }
 
+    /// Whether the request could not be built, so nothing was ever sent.
+    pub fn is_unsendable(&self) -> bool {
+        match self {
+            Self::InvalidUrl(_) | Self::InvalidHeader(_) | Self::Serialize(_) => true,
+            #[cfg(any(feature = "reqwest-client", feature = "reqwest-middleware-client"))]
+            Self::Request(source) => {
+                if let Some(error) = source.downcast_ref::<reqwest::Error>() {
+                    return error.is_builder();
+                }
+                #[cfg(feature = "reqwest-middleware-client")]
+                if let Some(error) = source.downcast_ref::<reqwest_middleware::Error>() {
+                    return error.is_builder();
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     /// Whether the failure is transient at the HTTP transport layer.
     /// The adapter still decides whether replaying its request is safe.
     pub fn is_retryable_transport(&self) -> bool {

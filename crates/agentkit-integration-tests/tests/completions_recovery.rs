@@ -130,7 +130,7 @@ async fn disconnected_completion_replays_within_one_turn_and_commits_one_effect(
         .unwrap();
     let mut driver = start_with_initial_input(
         agent,
-        SessionConfig::new("disconnect").with_response_attempt_supersession(),
+        SessionConfig::new("disconnect"),
         vec![Item::text(ItemKind::User, "increment once")],
     )
     .await;

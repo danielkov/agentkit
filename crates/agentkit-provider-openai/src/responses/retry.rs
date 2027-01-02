@@ -110,7 +110,6 @@ pub(super) fn provider_error(
     upstream: ProviderClassification,
 ) -> LoopError {
     LoopError::ProviderFailure(Box::new(ProviderFailure {
-        recovery_complete: false,
         route: ProviderRoute::Unknown,
         reason,
         last_attempt_reason: None,

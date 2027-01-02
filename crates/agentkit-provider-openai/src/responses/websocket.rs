@@ -24,8 +24,7 @@ pub(super) struct Session {
 /// Writers: checkout, sticky fallback, completion and Drop. Checkout commits the
 /// busy bit and takes the socket under one guard. Only that lease can return it.
 /// Failure/cancellation/unwind drops the private socket; Drop clears the claim.
-/// Poison is fail-closed, never recovered. No callbacks/I/O/destructors run under
-/// the guard. A completed owned turn releases its claim before returning Finished.
+/// No callbacks/I/O/destructors run under the guard, so a poisoned one is still sound. A completed owned turn releases its claim before returning Finished.
 pub(super) struct Lease {
     session: Arc<Mutex<Session>>,
     connection: Option<Box<Connection>>,
@@ -36,11 +35,9 @@ pub(super) struct Lease {
 impl Lease {
     pub(super) fn checkout(session: Arc<Mutex<Session>>) -> Result<Self, LoopError> {
         let (connection, http_only) = {
-            let mut state = session
-                .lock()
-                .map_err(|_| local_error(ProviderFailureReason::Protocol))?;
+            let mut state = lock(&session);
             if state.busy {
-                return Err(LoopError::Provider(
+                return Err(LoopError::InvalidState(
                     "Responses WebSocket session already has an active turn".into(),
                 ));
             }
@@ -59,13 +56,9 @@ impl Lease {
         self.http_only
     }
 
-    fn fallback(&mut self) -> Result<(), AttemptFailure> {
-        self.session
-            .lock()
-            .map_err(|_| local_failure("WebSocket session lock poisoned"))?
-            .http_only = true;
+    fn fallback(&mut self) {
+        lock(&self.session).http_only = true;
         self.http_only = true;
-        Ok(())
     }
 
     pub(super) fn complete(&mut self, mut connection: Box<Connection>, response_id: Option<&str>) {
@@ -93,12 +86,10 @@ impl Drop for Lease {
         } else {
             None
         };
-        // No poison recovery: a poisoned session rejects all future checkouts.
-        let old = if let Ok(mut state) = self.session.lock() {
+        let old = {
+            let mut state = lock(&self.session);
             state.busy = false;
             std::mem::replace(&mut state.idle, returned)
-        } else {
-            returned
         };
         drop(old);
     }
@@ -367,15 +358,6 @@ impl Checkpoint {
 }
 
 impl Connection {
-    pub(super) fn missing_previous(&self, decoder: &ResponsesSseDecoder) -> bool {
-        // Successful-completion-only, single-flight reuse and unique response IDs
-        // ensure this predecessor was never used by an earlier request. A delayed
-        // rejection naming an older predecessor cannot authorize a replay here.
-        self.previous_response_id.as_ref().is_some_and(|id| {
-            decoder.previous_response_missing.as_ref() == Some(id) && !decoder.state.created
-        })
-    }
-
     pub(super) fn observe_event(
         &mut self,
         kind: &str,
@@ -480,9 +462,9 @@ impl Connection {
         }
     }
 
-    pub(super) fn can_retry_rejection(&self) -> bool {
-        // Wrapped errors have no reliable request correlation. On a reused
-        // socket they may belong to a previous turn, even after a pending read.
+    /// Whether an error must belong to this request. On a reused socket it can
+    /// belong to a previous turn, so it cannot authorize a credential refresh.
+    pub(super) fn is_fresh(&self) -> bool {
         self.completed_ids.is_empty()
     }
 
@@ -602,8 +584,6 @@ pub(super) async fn send(
     drop(value);
     let request_text = std::str::from_utf8(&request)
         .map_err(|_| local_failure("could not serialize WebSocket request"))?;
-    // Once send is polled, delivery is ambiguous. The caller checks replay policy.
-    context.generation_sent = true;
     run_bounded_http(
         async {
             *http_cause = None;
@@ -688,10 +668,7 @@ fn serialize_request(
     previous_response_id: Option<&str>,
 ) -> Result<Zeroizing<Vec<u8>>, AttemptFailure> {
     let turn_state = if context.config.profile == OpenAIResponsesProfile::ChatGptPrivate {
-        context
-            .turn_state
-            .lock()
-            .map_err(|_| local_failure("turn-state lock poisoned"))?
+        lock(&context.turn_state)
             .as_ref()
             .and_then(|state| state.to_str().ok())
             .map(str::to_owned)
@@ -755,9 +732,7 @@ fn websocket_upgrade_client(
 ) -> Result<reqwest::Client, AttemptFailure> {
     let proxy_env = (!no_proxy).then(ProxyEnvSnapshot::current);
     {
-        let guard = slot
-            .lock()
-            .map_err(|_| local_failure("WebSocket client lock poisoned"))?;
+        let guard = lock(slot);
         if let Some(cached) = guard.as_ref()
             && cached.proxy_env == proxy_env
         {
@@ -778,11 +753,8 @@ fn websocket_upgrade_client(
     };
     let client = builder
         .build()
-        .map_err(|_| local_failure("could not build WebSocket upgrade client"))?;
-    let mut guard = slot
-        .lock()
-        .map_err(|_| local_failure("WebSocket client lock poisoned"))?;
-    *guard = Some(CachedUpgradeClient {
+        .map_err(|_| protocol_failure("could not build WebSocket upgrade client"))?;
+    *lock(slot) = Some(CachedUpgradeClient {
         proxy_env,
         client: client.clone(),
     });
@@ -836,7 +808,7 @@ async fn connect(
                 .websocket
                 .as_mut()
                 .expect("WebSocket lease")
-                .fallback()?;
+                .fallback();
             context.observe_retry(Duration::ZERO, cause);
             return Ok(None);
         }
@@ -854,10 +826,7 @@ async fn connect(
     if context.config.profile == OpenAIResponsesProfile::ChatGptPrivate
         && let Some(captured) = validated_turn_state_header(response.headers())?
     {
-        *context
-            .turn_state
-            .lock()
-            .map_err(|_| local_failure("turn-state lock poisoned"))? = Some(captured);
+        *lock(&context.turn_state) = Some(captured);
     }
     let socket = response
         .upgrade()

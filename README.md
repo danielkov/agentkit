@@ -136,8 +136,9 @@ Ollama and vLLM authentication is optional.
 Inference retries by default without a total deadline. Provide a cancellation
 handle, or use `.with_resilience(...)` to set `retry_budget` or `max_retries`.
 Use `ResilienceConfig::no_retries()` for one attempt. Each send can incur a charge.
-The controller never changes the model or provider. It stops when the caller's
-limit expires, replay could repeat an effect, or a named failure requires intervention.
+The controller never changes the model or provider. Every provider error is
+retried. It stops only when the caller cancels or reaches a limit that it set, the
+response is complete, or the request cannot be built.
 See [generation recovery](crates/agentkit-loop/README.md#recover-interrupted-generations)
 for partial output and replacement messages. Raw HTTP calls do not replay.
 
