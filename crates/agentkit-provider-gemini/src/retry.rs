@@ -346,10 +346,9 @@ mod tests {
             terminal.provider_failure().unwrap().upstream.http_status,
             Some(403)
         );
-        // The loop retries this error, so nothing has stopped.
         assert!(matches!(
             events.lock().unwrap().last(),
-            Some(ProviderRetryEvent::Scheduled(_))
+            Some(ProviderRetryEvent::Stopped(f)) if f.upstream.http_status == Some(403)
         ));
     }
 }

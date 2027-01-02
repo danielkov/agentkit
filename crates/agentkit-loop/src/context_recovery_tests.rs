@@ -673,6 +673,72 @@ mod context_recovery {
         }
     }
 
+    /// Reports the end of its own recovery, as adapters do, then completes.
+    #[derive(Clone, Default)]
+    struct Reporting(Option<Arc<dyn RetryObserver>>, bool);
+    impl ModelAdapter for Reporting {
+        type Session = Self;
+        async fn start_session(&self, _: SessionConfig) -> Result<Self, LoopError> {
+            Ok(self.clone())
+        }
+    }
+    impl ModelSession for Reporting {
+        type Turn = RecoveryTurn;
+        fn set_retry_observer(&mut self, observer: Option<Arc<dyn RetryObserver>>) {
+            self.0 = observer;
+        }
+        async fn begin_turn(
+            &mut self,
+            _: TurnRequest,
+            _: Option<&TurnCancellation>,
+        ) -> Result<Self::Turn, LoopError> {
+            if !std::mem::replace(&mut self.1, true) {
+                let error = failure(ProviderFailureReason::HttpStatus);
+                self.0
+                    .as_ref()
+                    .unwrap()
+                    .on_retry_event(ProviderRetryEvent::Stopped(
+                        *error.provider_failure().unwrap(),
+                    ));
+                return Err(error);
+            }
+            Ok(RecoveryTurn {
+                cancellations: Default::default(),
+                polls: Default::default(),
+                hold_when_empty: false,
+                retry_after: None,
+                events: VecDeque::from([Ok(finished())]),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_error_handed_to_the_loop_is_not_reported_as_a_stop() {
+        let events = StdArc::new(StdMutex::new(Vec::new()));
+        let agent = Agent::builder()
+            .model(Reporting::default())
+            .observer(RecordingObserver {
+                events: events.clone(),
+            })
+            .input(vec![Item::text(ItemKind::User, "hello")])
+            .build()
+            .unwrap();
+        let mut driver = agent.start(SessionConfig::new("handoff")).await.unwrap();
+        assert!(matches!(
+            driver.next().await.unwrap(),
+            LoopStep::Finished(_)
+        ));
+        let events = events.lock().unwrap();
+        let count = |wanted: fn(&ProviderRetryEvent) -> bool| {
+            events
+                .iter()
+                .filter(|event| matches!(event, AgentEvent::ProviderRetry(retry) if wanted(retry)))
+                .count()
+        };
+        assert_eq!(count(|e| matches!(e, ProviderRetryEvent::Scheduled(_))), 1);
+        assert_eq!(count(|e| matches!(e, ProviderRetryEvent::Stopped(_))), 0);
+    }
+
     #[tokio::test]
     async fn a_context_repair_ends_with_the_generation_it_belongs_to() {
         let budget = LATE * 2;

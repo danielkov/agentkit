@@ -1502,6 +1502,12 @@ where
             let observers = self.observers.clone();
             let observed_session_id = Arc::new(session_id.clone());
             session.set_retry_observer(Some(Arc::new(move |event| {
+                // The adapter is done with this error, but the loop retries it.
+                if let ProviderRetryEvent::Stopped(failure) = &event
+                    && inference::StopReason::from_reason(failure.reason).is_none()
+                {
+                    return;
+                }
                 fan_out_observed_event(
                     &observers,
                     &observed_session_id,

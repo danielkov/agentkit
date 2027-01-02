@@ -80,7 +80,7 @@ impl StopReason {
         }
     }
 
-    fn from_reason(reason: Reason) -> Option<Self> {
+    pub(crate) fn from_reason(reason: Reason) -> Option<Self> {
         match reason {
             Reason::Cancelled => Some(Self::Cancelled),
             Reason::RetryBudget => Some(Self::DeadlineReached),
@@ -434,8 +434,6 @@ impl Recovery {
             accounting,
         });
     }
-    /// End this ledger with its accounting on the error. Observers hear of it
-    /// only when the error stops the inference; the loop retries any other.
     pub fn finish(&self, error: LoopError) -> LoopError {
         let stopped = StopReason::of(&error).is_some();
         let (reason, upstream) = match error.provider_failure() {
@@ -478,9 +476,7 @@ impl Recovery {
         if !s.finished {
             s.finished = true;
             drop(s);
-            if stopped {
-                self.emit(Event::Stopped(failure));
-            }
+            self.emit(Event::Stopped(failure));
         }
         if matches!(error, LoopError::Cancelled) {
             error
