@@ -42,26 +42,23 @@ constructor or `.with_authentication(...)` is shorthand for bearer
 authentication. Both configs and adapters provide
 `.with_authentication_provider(...)` for a custom refresh-capable
 `AuthenticationProvider`; the provider receives the opaque prior authentication
-attempt during the single reactive 401 refresh. The standard static bearer and
+attempt during a reactive 401 refresh. The standard static bearer and
 header constructors attach an ephemeral, non-secret binding automatically.
 Custom providers that need Responses continuation replay must attach a stable,
 non-secret credential identity or generation with
 `AuthenticationAttempt::with_binding`. If a reactive refresh changes that
-binding, the adapter fails rather than sending the already encoded, binding-bound
-body. Inference retries by default, with no aggregate transfer or wall-clock
+binding, the adapter ends its turn and the loop encodes the request again for the
+new credential. Every provider error is retried by default, with no aggregate transfer or wall-clock
 limit. Use `.with_resilience(ResilienceConfig::no_retries())` for a single
-attempt, or set explicit backoff, timeout and retry limits. Exceeding `max_attempt_bytes` or an explicit
-`max_wire_bytes` stops the turn with `TransferLimit`. This includes oversized
-WebSocket messages even when no aggregate limit is set.
+attempt, or set explicit backoff, timeout and retry limits. An attempt that exceeds
+`max_attempt_bytes` or an explicit `max_wire_bytes` is cut off and retried. This
+includes oversized WebSocket messages.
 
 Responses retries reuse one clone-cheap serialized request body and a
-body-bound idempotency key. With storage enabled or unspecified, the adapter
-stops after ambiguous delivery over HTTP or WebSocket: the provider may already
-have stored a response. Events stream as soon as they are decoded. A failed
-attempt is replayed automatically only before its first event becomes visible.
-After visible output, replay is disabled unless the upstream consumer explicitly
-calls `SessionConfig::with_response_attempt_supersession()`. On a visible-attempt
-retry, the adapter emits `ModelTurnEvent::ResponseAttemptSuperseded` after the
+body-bound idempotency key. With storage enabled or unspecified, a retry after a
+lost delivery can leave an extra stored response at the provider. Events stream as
+soon as they are decoded, so an attempt can fail after its output is visible. On
+such a retry, the adapter emits `ModelTurnEvent::ResponseAttemptSuperseded` after the
 failed attempt's events and before replacement output; the loop forwards it as
 `AgentEvent::ResponseAttemptSuperseded`. Consumers must discard every delta, tool
 call, usage update, and reconstruction state from that preceding attempt.
@@ -72,15 +69,15 @@ the built-in HTTP client opens a fresh connection. Custom HTTP clients retain
 control over connection pooling.
 
 Responses default to a 32 MiB serialized request limit, 16 MiB per
-attempt, and no aggregate wire limit across retries. Requests and responses
+attempt, and no separate `max_wire_bytes` limit. Requests and responses
 also default to at most 100,000 collection items/indexes and 8 MiB per text,
 reasoning, ciphertext, or media field. SSE and normalized event traffic is bounded
 by the response byte limits rather than this collection-cardinality limit. Override
 these with `OpenAIResponsesLimits` and
 `.with_limits(...)`; for example, a host can set `max_items` to `10_000` and
-`max_text_bytes` to `1024 * 1024` without changing the aggregate limit.
+`max_text_bytes` to `1024 * 1024` without changing the byte limits.
 Limits must be non-zero; the per-field bound must fit both request and attempt
-bounds, and the per-attempt bound must fit the aggregate wire bound.
+bounds, and `max_attempt_bytes` must not exceed `max_wire_bytes`.
 
 ## Responses WebSocket transport
 
@@ -119,41 +116,24 @@ messages, missing completion, and terminal errors discard it. Buffered unsolicit
 frames force reconnection before another request; known completed response IDs
 are rejected if they reappear on a reused socket. Cancellation never
 sends `response.cancel`. Changed authentication headers or credential binding
-force a new connection; a 401 can refresh once only if the binding is unchanged.
+force a new connection.
 
-WebSocket retries are intentionally more conservative than HTTP retries:
+WebSocket failures are retried like HTTP failures:
 
-- Handshake failures use the same recovery controller as HTTP and in-stream failures.
-- A wrapped HTTP error before `response.created` (and before visible output)
-  may reconnect and retry only on a fresh socket. On reused sockets, errors lack
-  reliable request correlation and may belong to a previous turn, so they
-  cannot trigger authentication refresh. The narrowly
-  scoped missing-continuation recovery is described below.
-- A send failure, disconnect, stall, or timeout after sending
-  reconnects and resends the full request (no `previous_response_id`) within the
-  retry budget, when the request policy sends `store: false`. The server keeps no
-  response state for such a request, so a lost or unfinished delivery cannot
-  create a duplicate stored response or corrupt a continuation. With any other
-  `store` setting these failures are not replayed.
-- Any other upstream failure on the socket is resent the same way when
-  `store: false`: `response.failed`, wrapped errors with any status or code
-  (including the 60-minute `websocket_connection_limit_reached`), any close code,
-  and malformed or inconsistent frames. Context overflows go to context repair.
-  Structured policy, access and quota failures can stop recovery, while a generic
-  HTTP status alone does not prove that another attempt will fail.
-- After visible output, these resends happen only when the consumer opts into
-  response-attempt supersession, exactly as for HTTP: the adapter emits
-  `ModelTurnEvent::ResponseAttemptSuperseded` before the replacement attempt.
-  Otherwise visible WebSocket output is never replayed. Wrapped error statuses and
-  allowlisted retry headers are retained in normal retry observations; raw
-  provider error messages are not exposed.
-- Dropping a pending `next_event` future during authentication refresh or a
-  WebSocket opening operation makes a retained turn fail safely on its next
-  poll. It does not resume with stale credentials or replay an uncertain send.
+- Any upstream failure, send failure, disconnect, stall, timeout, close code or
+  malformed frame reconnects and resends the full request, without
+  `previous_response_id`. Context overflows go to context repair first.
+- On a reused socket, an error can belong to a previous turn, so it cannot trigger
+  an authentication refresh. The request is sent again on a fresh socket, where an
+  authentication error does refresh the credential.
+- Error statuses and allowlisted retry headers are retained in normal retry
+  observations; raw provider error messages are not exposed.
+- A turn can be polled again after a pending `next_event` future is dropped. An
+  interrupted refresh or opening operation starts over.
 
-Request, per-attempt, aggregate wire, field, and item bounds remain in force.
+Request, attempt, field, and item bounds remain in force.
 Frame/message sizes are bounded before JSON decoding; binary messages are
-rejected and heartbeats count toward both attempt and turn limits. WebSocket upgrade
+rejected and heartbeats count toward both byte limits. WebSocket upgrade
 and send operations have a 30-second ceiling; configured attempt, idle, logical
 retry-budget and cancellation bounds also apply. As with HTTP, configure
 `with_resilience` to set stream idle and whole-turn deadlines.

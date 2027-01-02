@@ -479,7 +479,7 @@ impl CompletionsProvider for OpenRouterProvider {
                 }
 
                 if matches!(cache.mode, PromptCacheMode::Required) {
-                    return Err(LoopError::Provider(format!(
+                    return Err(LoopError::Unsupported(format!(
                         "OpenRouter model {} does not support automatic prompt caching controls",
                         self.request_config.model
                     )));
@@ -490,7 +490,7 @@ impl CompletionsProvider for OpenRouterProvider {
             PromptCacheStrategy::Explicit { breakpoints } => {
                 if !model_supports_openrouter_explicit_cache(&self.request_config.model) {
                     if matches!(cache.mode, PromptCacheMode::Required) {
-                        return Err(LoopError::Provider(format!(
+                        return Err(LoopError::Unsupported(format!(
                             "OpenRouter model {} does not support explicit prompt cache breakpoints",
                             self.request_config.model
                         )));
@@ -523,7 +523,6 @@ impl CompletionsProvider for OpenRouterProvider {
                 ProviderClassification, ProviderFailure, ProviderFailureReason, UpstreamErrorKind,
             };
             return Err(LoopError::ProviderFailure(Box::new(ProviderFailure {
-                recovery_complete: false,
                 route: Default::default(),
                 reason: ProviderFailureReason::InvalidRequest,
                 last_attempt_reason: Some(ProviderFailureReason::HttpStatus),

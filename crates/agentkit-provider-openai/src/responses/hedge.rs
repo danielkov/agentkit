@@ -12,7 +12,7 @@ const ACCEPTED: u64 = 1;
 pub(super) struct Hedge {
     /// Private to this copy until it wins, so a losing one cannot change the turn's state.
     turn_state: Arc<Mutex<Option<HeaderValue>>>,
-    /// The turn's wire bytes as if this copy were its only attempt since it was sent.
+    /// Received by this copy.
     wire_bytes: usize,
     stage: Stage,
 }
@@ -44,11 +44,7 @@ impl Hedge {
     }
 
     pub(super) fn open(context: &ResponsesRequestContext) -> Result<Self, LoopError> {
-        let turn_state = context
-            .turn_state
-            .lock()
-            .map_err(|_| local_error(ProviderFailureReason::Protocol))?
-            .clone();
+        let turn_state = lock(&context.turn_state).clone();
         let turn_state = Arc::new(Mutex::new(turn_state));
         let mut config = (*context.config).clone();
         // Never fall back to HTTP for an optional copy.
@@ -62,14 +58,15 @@ impl Hedge {
             idempotency_key: format!("{}-hedge", context.idempotency_key),
             session_id: context.session_id.clone(),
             prompt_cache_key: context.prompt_cache_key.clone(),
+            renewed: context.renewed.clone(),
             turn_state: turn_state.clone(),
             auth: context.auth.clone(),
             deadline: context.deadline.clone(),
-            wire_bytes: context.wire_bytes,
+            wire_bytes: 0,
+            sending: false,
             started_at: context.started_at,
             recovery: context.recovery.clone(),
             websocket: Some(websocket::Lease::checkout(Arc::default())?),
-            generation_sent: false,
         };
         let opening = async move {
             let opened_at = Instant::now();
@@ -98,7 +95,7 @@ impl Hedge {
         };
         Ok(Self {
             turn_state,
-            wire_bytes: context.wire_bytes,
+            wire_bytes: 0,
             stage: Stage::Opening(Box::pin(opening)),
         })
     }
@@ -129,8 +126,6 @@ impl Hedge {
         match step {
             HedgeStep::Opened(opened) => {
                 self.stage = Stage::Live(opened?);
-                // What the original received before the copy was sent belongs to both.
-                self.wire_bytes = context.wire_bytes;
             }
             HedgeStep::Read(read) => {
                 let Stage::Live(attempt) = &mut self.stage else {
@@ -170,15 +165,12 @@ impl Hedge {
         self,
         context: &mut ResponsesRequestContext,
     ) -> Result<LiveAttempt, LoopError> {
-        let protocol = || local_error(ProviderFailureReason::Protocol);
         let Stage::Live(mut attempt) = self.stage else {
-            return Err(protocol());
+            return Err(local_error(ProviderFailureReason::Protocol));
         };
-        let state = self.turn_state.lock().map_err(|_| protocol())?.clone();
-        *context.turn_state.lock().map_err(|_| protocol())? = state;
+        *lock(&context.turn_state) = lock(&self.turn_state).clone();
         attempt.decoder.state.turn_state = context.turn_state.clone();
         context.wire_bytes = self.wire_bytes;
-        context.generation_sent = true;
         Ok(*attempt)
     }
 }

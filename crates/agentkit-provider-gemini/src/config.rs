@@ -312,7 +312,7 @@ pub struct GeminiLimits {
     pub max_request_bytes: usize,
     /// Maximum wire bytes accepted from a single response attempt.
     pub max_attempt_bytes: usize,
-    /// Maximum aggregate wire bytes accepted across all attempts in one logical turn.
+    /// Maximum wire bytes accepted from one attempt, including an error body.
     pub max_wire_bytes: usize,
 }
 

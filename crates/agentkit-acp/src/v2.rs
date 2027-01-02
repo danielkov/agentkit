@@ -199,6 +199,7 @@ struct IntegrationSession {
     next_message: AtomicU64,
     current_messages: Mutex<Option<CurrentMessageIds>>,
     part_kinds: Mutex<HashMap<PartId, PartKind>>,
+    provisional_calls: Mutex<Vec<agentkit_core::ToolCallId>>,
     unsupported_approval: Mutex<Option<(CancellationHandle, u64)>>,
     prompt_state: Mutex<Option<PromptState>>,
 }
@@ -472,6 +473,7 @@ impl AcpIntegration {
             next_message: AtomicU64::new(1),
             current_messages: Mutex::new(None),
             part_kinds: Mutex::new(HashMap::new()),
+            provisional_calls: Mutex::default(),
             unsupported_approval: Mutex::new(None),
             prompt_state: Mutex::new(None),
         });
@@ -721,8 +723,19 @@ impl AcpIntegration {
 
         let ensure_message = matches!(
             event,
-            AgentEvent::ContentDelta(_) | AgentEvent::ToolCallRequested(_)
+            AgentEvent::ContentDelta(_)
+                | AgentEvent::ToolCallRequested(_)
+                | AgentEvent::ResponseAttemptSuperseded
         );
+        for id in crate::abandoned_calls(&session.provisional_calls, event) {
+            let update = tool_status_update(&id, wire::ToolCallStatus::Failed);
+            if let Err(error) = session.update_for(
+                session.acp_session_id.clone(),
+                wire::SessionUpdate::ToolCallUpdate(update),
+            ) {
+                tracing::debug!(%error, "failed to queue ACP v2 abandoned tool call");
+            }
+        }
         match event {
             AgentEvent::TurnStarted { turn_id, .. } => {
                 let prompt_owned = session
@@ -800,6 +813,7 @@ impl AcpIntegration {
         }
         let update = event_to_update(event, current_messages.as_ref(), &mut part_kinds);
         drop(current_messages);
+        drop(part_kinds);
         let Some(update) = update else {
             return;
         };
@@ -808,6 +822,10 @@ impl AcpIntegration {
             update,
         )) {
             tracing::debug!(%error, "failed to queue ACP v2 session update");
+        }
+        if matches!(event, AgentEvent::ResponseAttemptSuperseded) {
+            // The replacement is a message of its own.
+            finish_model_message(&session);
         }
     }
 }
@@ -2007,6 +2025,12 @@ fn event_to_update(
         AgentEvent::RunFailed { message } => {
             tracing::debug!(%message, "agentkit run failed while routing ACP v2 event");
             None
+        }
+        AgentEvent::ResponseAttemptSuperseded => {
+            let id = message_ids?.agent.clone();
+            Some(wire::SessionUpdate::AgentMessageChunk(
+                wire::ContentChunk::new(crate::RESPONSE_INTERRUPTED.into(), id),
+            ))
         }
         _ => None,
     }
@@ -3621,6 +3645,67 @@ mod tests {
                 wire::MessageId::new("acp-session-agent-3"),
             ]
         );
+    }
+
+    #[test]
+    fn a_replaced_response_is_marked_and_its_tool_calls_fail() {
+        let integration = AcpIntegration::default();
+        let (client, mut messages) = ClientHandle::channel();
+        let acp_id = wire::SessionId::new("acp-session");
+        let agentkit_id = AgentkitSessionId::new("agentkit-session");
+        integration
+            .bind_session(AcpSessionBinding::new(
+                acp_id.clone(),
+                agentkit_id.clone(),
+                client,
+            ))
+            .expect("bind session");
+        integration.begin_prompt(&acp_id).expect("begin prompt");
+        let text = |chunk: &str| {
+            AgentEvent::ContentDelta(Delta::AppendText {
+                part_id: PartId::new("part"),
+                chunk: chunk.into(),
+            })
+        };
+        let call = |id: &str| {
+            AgentEvent::ToolCallRequested(ToolCallPart::new(ToolCallId::new(id), "tool", json!({})))
+        };
+        for event in [
+            text("the answer is 4"),
+            call("abandoned"),
+            AgentEvent::ResponseAttemptSuperseded,
+            text("the answer is 5"),
+            call("kept"),
+            AgentEvent::ToolExecutionStarted(ToolCallPart::new(
+                ToolCallId::new("kept"),
+                "tool",
+                json!({}),
+            )),
+            AgentEvent::ResponseAttemptSuperseded,
+        ] {
+            integration.route_event(&agentkit_id, &event);
+        }
+        let mut answers = Vec::new();
+        let mut failed = Vec::new();
+        while let Ok(message) = messages.try_recv() {
+            let ClientMessage::Update(notification) = message else {
+                continue;
+            };
+            match notification.update {
+                wire::SessionUpdate::AgentMessageChunk(chunk) => answers.push(chunk.message_id),
+                wire::SessionUpdate::ToolCallUpdate(update) => {
+                    let update = serde_json::to_value(update).unwrap();
+                    if update["status"] == "failed" {
+                        failed.push(update["toolCallId"].as_str().unwrap().to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        // First answer, its marker, then the replacement as a message of its own.
+        assert_eq!(answers[0], answers[1]);
+        assert_ne!(answers[1], answers[2]);
+        assert_eq!(failed, ["abandoned"]);
     }
 
     #[test]

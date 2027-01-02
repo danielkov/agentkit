@@ -339,7 +339,7 @@ impl CompletionsProvider for OpenAIProvider {
         if matches!(cache.strategy, PromptCacheStrategy::Explicit { .. })
             && matches!(cache.mode, PromptCacheMode::Required)
         {
-            return Err(LoopError::Provider(
+            return Err(LoopError::Unsupported(
                 "OpenAI chat completions does not support explicit cache breakpoints".into(),
             ));
         }
@@ -362,7 +362,6 @@ impl CompletionsProvider for OpenAIProvider {
                 == Some("context_length_exceeded")
         {
             return Err(LoopError::ProviderFailure(Box::new(ProviderFailure {
-                recovery_complete: false,
                 route: ProviderRoute::Unknown,
                 reason: ProviderFailureReason::InvalidRequest,
                 last_attempt_reason: Some(ProviderFailureReason::InvalidRequest),

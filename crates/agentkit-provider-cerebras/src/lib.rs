@@ -56,7 +56,7 @@ use agentkit_loop::{
     ProviderFailureReason, SessionConfig, TurnRequest,
 };
 use agentkit_loop::{
-    ProviderRoute, RetryObserver,
+    ProviderRoute, RetryLimits, RetryObserver,
     inference::{Action, Fault, Recovery, StopReason},
 };
 #[cfg(test)]
@@ -163,7 +163,6 @@ pub struct CerebrasSession {
     client: Http,
     config: Arc<CerebrasConfig>,
     rate_limit_slot: Arc<Mutex<Option<RateLimitSnapshot>>>,
-    allow_supersession: bool,
     observer: Option<Arc<dyn RetryObserver>>,
 }
 
@@ -189,7 +188,6 @@ struct StreamingState {
     pending: VecDeque<ModelTurnEvent>,
     eof: bool,
     visible_output: bool,
-    allow_supersession: bool,
     idle_timeout: Option<Duration>,
     idle_timer: StreamIdleTimer,
     deadline: Option<LogicalDeadline>,
@@ -591,7 +589,6 @@ impl RequestExecutor {
 #[derive(Clone)]
 struct InferenceRequest {
     cancellation: Option<TurnCancellation>,
-    binding: Arc<std::sync::OnceLock<Option<String>>>,
     recovery: Arc<Recovery>,
     executor: RequestExecutor,
     config: Arc<CerebrasConfig>,
@@ -655,15 +652,6 @@ fn recovery(config: &ResilienceConfig, observer: Option<Arc<dyn RetryObserver>>)
 fn upstream_fault(reason: ProviderFailureReason, source: ProviderClassification) -> Fault {
     use agentkit_loop::UpstreamErrorKind as Kind;
     let fault = Fault::new(reason).upstream(source);
-    // Unknown gateway errors (including 400 and 403) may be transient.
-    if matches!(
-        source.http_status,
-        Some(404 | 405 | 410 | 413 | 414 | 415 | 422)
-    ) && source.code == Kind::Unknown
-        && source.error_type == Kind::Unknown
-    {
-        return fault.stop(StopReason::InvalidInput);
-    }
     if source.http_status == Some(401)
         || [source.code, source.error_type].iter().any(|kind| {
             matches!(
@@ -681,39 +669,35 @@ fn upstream_fault(reason: ProviderFailureReason, source: ProviderClassification)
     }
 }
 
-fn http_fault(error: &HttpError) -> Fault {
+/// Separates a failure to retry from a local stop.
+fn http_fault(error: &HttpError, fallback: ProviderFailureReason) -> Result<Fault, LoopError> {
     if let HttpError::Request(source) = error
         && let Some(status) = source
             .downcast_ref::<reqwest::Error>()
             .and_then(reqwest::Error::status)
     {
-        return upstream_fault(
+        return Ok(upstream_fault(
             ProviderFailureReason::HttpStatus,
             ProviderClassification {
                 http_status: Some(status.as_u16()),
                 ..Default::default()
             },
-        );
+        ));
     }
-    match error {
+    Ok(Fault::new(match error {
         HttpError::Timeout {
             operation: "logical request retry budget",
             ..
-        } => Fault::new(ProviderFailureReason::RetryBudget).stop(StopReason::DeadlineReached),
+        } => return Err(StopReason::DeadlineReached.error()),
         HttpError::Timeout {
             operation: "response stream idle",
             ..
-        } => Fault::new(ProviderFailureReason::IdleTimeout),
-        HttpError::Timeout { .. } => Fault::new(ProviderFailureReason::AttemptTimeout),
-        HttpError::InvalidUrl(_) | HttpError::InvalidHeader(_) | HttpError::Serialize(_) => {
-            Fault::new(ProviderFailureReason::InvalidRequest)
-        }
-        HttpError::Other(_) | HttpError::Deserialize(_) => {
-            Fault::new(ProviderFailureReason::Protocol)
-        }
-        _ if error.is_retryable_transport() => Fault::new(ProviderFailureReason::Transport),
-        _ => Fault::new(ProviderFailureReason::InvalidRequest),
-    }
+        } => ProviderFailureReason::IdleTimeout,
+        HttpError::Timeout { .. } => ProviderFailureReason::AttemptTimeout,
+        _ if error.is_unsendable() => return Err(StopReason::InvalidInput.error()),
+        _ if error.is_retryable_transport() => ProviderFailureReason::Transport,
+        _ => fallback,
+    }))
 }
 
 impl InferenceRequest {
@@ -721,22 +705,17 @@ impl InferenceRequest {
         let number = self.recovery.retries();
         let action = self.recovery.decide(fault);
         let delay = match action {
-            Action::Refresh => Duration::ZERO,
-            Action::Retry(delay) => delay,
+            Action::Refresh(delay) | Action::Retry(delay) => delay,
             Action::Stop(stop) => return Err(stop.error()),
-            // `decide` retained the typed context code and the actual send status.
-            Action::RepairContext => return Err(StopReason::InvalidInput.error()),
+            Action::RepairContext => return Err(self.recovery.context_error()),
         };
         if let Some(cause) = cause {
             self.executor
                 .client
                 .observe_retry(self.executor.started, number, delay, cause);
         }
-        if matches!(action, Action::Refresh) {
-            return Ok(true);
-        }
         self.recovery.wait(delay).await?;
-        Ok(false)
+        Ok(matches!(action, Action::Refresh(_)))
     }
 
     async fn authenticate(
@@ -745,19 +724,11 @@ impl InferenceRequest {
     ) -> Result<AuthenticationAttempt, LoopError> {
         loop {
             match self.executor.authenticate(previous).await {
-                Ok(attempt) => {
-                    let binding = self
-                        .binding
-                        .get_or_init(|| attempt.binding().map(str::to_owned));
-                    if binding.as_deref() != attempt.binding() {
-                        return Err(StopReason::CredentialsRequired.error());
-                    }
-                    return Ok(attempt);
+                Ok(attempt) => return Ok(attempt),
+                Err(error) => {
+                    let fault = http_fault(&error, ProviderFailureReason::Authentication)?;
+                    self.recover(fault, None).await?;
                 }
-                Err(error @ HttpError::Timeout { .. }) => {
-                    self.recover(http_fault(&error), None).await?;
-                }
-                Err(_) => return Err(StopReason::CredentialsRequired.error()),
             }
         }
     }
@@ -768,10 +739,9 @@ impl InferenceRequest {
                 .executor
                 .authentication_attempt
                 .lock()
-                .map_err(|_| StopReason::InvariantBroken.error())?
-                .clone()
-                .ok_or_else(|| StopReason::CredentialsRequired.error())?;
-            Some(self.authenticate(Some(&attempt)).await?)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            Some(self.authenticate(attempt.as_ref()).await?)
         } else {
             None
         };
@@ -799,8 +769,10 @@ impl InferenceRequest {
             {
                 Ok(response) => response,
                 Err(error) => {
-                    self.recover(http_fault(&error), Some(RetryCause::Transport))
-                        .await?;
+                    let fault = http_fault(&error, ProviderFailureReason::Transport)?;
+                    if self.recover(fault, Some(RetryCause::Transport)).await? {
+                        refreshed = Some(self.authenticate(Some(&auth)).await?);
+                    }
                     continue;
                 }
             };
@@ -922,12 +894,11 @@ impl InferenceRequest {
 impl ModelAdapter for CerebrasAdapter {
     type Session = CerebrasSession;
 
-    async fn start_session(&self, config: SessionConfig) -> Result<Self::Session, LoopError> {
+    async fn start_session(&self, _: SessionConfig) -> Result<Self::Session, LoopError> {
         Ok(CerebrasSession {
             client: self.client.clone(),
             config: self.config.clone(),
             rate_limit_slot: self.last_rate_limit.clone(),
-            allow_supersession: config.consumer_capabilities.response_attempt_supersession,
             observer: None,
         })
     }
@@ -939,6 +910,14 @@ impl ModelAdapter for CerebrasAdapter {
 
 impl ModelSession for CerebrasSession {
     type Turn = CerebrasTurn;
+
+    fn retry_limits(&self) -> RetryLimits {
+        let policy = self.config.resilience.clone().unwrap_or_default();
+        RetryLimits {
+            max_retries: policy.max_retries,
+            budget: policy.retry_budget,
+        }
+    }
 
     fn set_retry_observer(&mut self, observer: Option<Arc<dyn RetryObserver>>) {
         self.observer = observer;
@@ -998,7 +977,6 @@ impl ModelSession for CerebrasSession {
                 cancellation: cancellation.cloned(),
                 executor,
                 recovery: recovery.clone(),
-                binding: Arc::default(),
                 config: config.clone(),
                 body,
                 content_type,
@@ -1038,7 +1016,6 @@ impl ModelSession for CerebrasSession {
                             pending: VecDeque::new(),
                             eof: false,
                             visible_output: false,
-                            allow_supersession: self.allow_supersession,
                             idle_timeout,
                             idle_timer: StreamIdleTimer::new(),
                             reopening: None,
@@ -1052,9 +1029,9 @@ impl ModelSession for CerebrasSession {
                 let body_text = match inference_request.read_body(response).await {
                     Ok(body) => body,
                     Err(error) => {
-                        inference_request
+                        refresh = inference_request
                             .recover(
-                                http_fault(&error),
+                                http_fault(&error, ProviderFailureReason::Protocol)?,
                                 Some(RetryCause::from_stream_error(&error)),
                             )
                             .await?;
@@ -1205,7 +1182,6 @@ async fn next_streaming_event(
         pending,
         eof,
         visible_output,
-        allow_supersession,
         idle_timeout,
         idle_timer,
         deadline,
@@ -1261,11 +1237,8 @@ async fn next_streaming_event(
                 let records = decoder.feed_bytes(&bytes).map_err(|e| {
                     LoopError::Provider(format!("invalid UTF-8 in Cerebras stream: {e}"))
                 });
-                // The record limit is local; a resend cannot satisfy it.
-                decoder
-                    .check_pending_record()
-                    .map_err(|_| StopReason::BufferLimit.error())?;
                 let result = records.and_then(|records| {
+                    decoder.check_pending_record()?;
                     records.iter().try_for_each(|sse| {
                         translator
                             .handle_into(sse, pending)
@@ -1278,9 +1251,8 @@ async fn next_streaming_event(
                 });
                 match result {
                     Ok(()) => continue,
-                    Err(_) if translator.is_done() => {
-                        return Err(StopReason::AlreadyCompleted.error());
-                    }
+                    // The response is complete. Noise after it changes nothing.
+                    Err(_) if translator.is_done() => continue,
                     Err(_) => {
                         let fault = match upstream {
                             Some(source) => {
@@ -1301,21 +1273,17 @@ async fn next_streaming_event(
                 };
                 (RetryCause::TruncatedStream, Fault::new(reason))
             }
-            Err(error) => (RetryCause::from_stream_error(&error), http_fault(&error)),
+            Err(error) => (
+                RetryCause::from_stream_error(&error),
+                http_fault(&error, ProviderFailureReason::Protocol)?,
+            ),
         };
-        if translator.has_refusal() {
-            return Err(StopReason::AccessDenied.error());
-        }
         let Some(reopen) = replay else {
             return Err(StopReason::SendLimit.error());
         };
         let (cause, fault) = failure;
         *body = Box::pin(futures_util::stream::empty());
-        *reopening = Some(reopen(
-            cause,
-            fault.visible(*visible_output && !*allow_supersession),
-            cancellation.cloned(),
-        ));
+        *reopening = Some(reopen(cause, fault, cancellation.cloned()));
     }
 }
 
@@ -1517,7 +1485,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 error.provider_failure().unwrap().reason,
-                ProviderFailureReason::Authentication
+                ProviderFailureReason::RetryExhausted
             );
             assert_eq!(client.calls.load(Ordering::SeqCst), fail_at);
             let events = observations.lock().unwrap();
@@ -1745,33 +1713,80 @@ mod tests {
         }
     }
 
+    /// The rule in `agentkit_loop::inference`. Do not exempt an error here.
     #[tokio::test]
-    async fn truncated_refusal_never_replays() {
-        let mut turn = streaming_turn_from(vec![
-            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n",
-        ]);
-        let TurnInner::Streaming(state) = &mut turn.inner else {
-            unreachable!()
-        };
-        state.allow_supersession = true;
-        state.replay = Some(Box::new(|_, _, _| panic!("replayed refusal")));
-        loop {
-            match turn.next_event(None).await {
-                Ok(Some(_)) => continue,
-                Err(error) => {
-                    assert_eq!(
-                        error.provider_failure().unwrap().reason,
-                        ProviderFailureReason::Stopped(StopReason::AccessDenied)
-                    );
-                    break;
+    async fn no_provider_error_stops_a_turn() {
+        struct Script(Mutex<VecDeque<(u16, Vec<Bytes>)>>);
+        #[async_trait]
+        impl HttpClient for Script {
+            async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+                let (status, chunks) = self.0.lock().unwrap().pop_front().unwrap();
+                if status == 0 {
+                    return Err(HttpError::request(std::io::Error::other("reset")));
                 }
-                Ok(None) => panic!("expected refusal"),
+                Ok(HttpResponse::new(
+                    StatusCode::from_u16(status).unwrap(),
+                    HeaderMap::new(),
+                    request.url,
+                    Box::pin(stream::iter(chunks.into_iter().map(Ok))),
+                ))
             }
         }
+        let kinds = [
+            "invalid_request_error",
+            "model_not_found",
+            "invalid_api_key",
+            "permission_denied",
+            "insufficient_quota",
+            "content_policy_violation",
+            "rate_limit_exceeded",
+            "server_error",
+            "made_up_error",
+        ];
+        let partial = Bytes::from_static(
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n",
+        );
+        let mut script = VecDeque::from([(0, vec![])]);
+        script.extend((300..600).map(|status| (status, vec![])));
+        for kind in kinds {
+            let error = format!(r#"{{"error":{{"code":"{kind}"}}}}"#);
+            script.push_back((400, vec![error.clone().into()]));
+            let frame = Bytes::from(format!("data: {error}\n\n"));
+            script.push_back((200, vec![frame.clone()]));
+            script.push_back((200, vec![partial.clone(), frame]));
+        }
+        script.push_back((200, vec![Bytes::from_static(
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n",
+        )]));
+        script.push_back((200, vec![Bytes::from_static(b"data: [DONE]\n\n")]));
+        let adapter = CerebrasAdapter::with_client(
+            CerebrasConfig::new("key", "model").unwrap(),
+            Http::new(Script(Mutex::new(script))),
+        )
+        .unwrap()
+        .with_resilience(ResilienceConfig {
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+            ..ResilienceConfig::unbounded()
+        });
+        let mut session = adapter
+            .start_session(SessionConfig::new("session"))
+            .await
+            .unwrap();
+        let mut turn = session.begin_turn(test_request(), None).await.unwrap();
+        let mut superseded = 0;
+        loop {
+            match turn.next_event(None).await.unwrap().unwrap() {
+                ModelTurnEvent::Finished(_) => break,
+                ModelTurnEvent::ResponseAttemptSuperseded => superseded += 1,
+                _ => {}
+            }
+        }
+        assert!(superseded >= kinds.len());
     }
 
     #[tokio::test]
-    async fn stream_quota_stop_keeps_the_error_code_and_sends() {
+    async fn stream_quota_error_keeps_its_code_at_the_send_limit() {
         let body =
             b"data: {\"error\":{\"code\":\"insufficient_quota\",\"message\":\"SECRET\"}}\n\n"
                 .as_slice();
@@ -1793,15 +1808,12 @@ mod tests {
         let mut turn = session.begin_turn(test_request(), None).await.unwrap();
         let error = turn.next_event(None).await.unwrap_err();
         let failure = error.provider_failure().unwrap();
-        assert_eq!(
-            failure.reason,
-            ProviderFailureReason::Stopped(StopReason::QuotaUnavailable)
-        );
+        assert_eq!(failure.reason, ProviderFailureReason::RetryExhausted);
         assert_eq!(
             failure.upstream.code,
             agentkit_loop::UpstreamErrorKind::InsufficientQuota
         );
-        assert_eq!(failure.accounting.attempts, 1);
+        assert_eq!(failure.accounting.attempts, 2);
         assert!(!error.to_string().contains("SECRET"));
     }
 
@@ -1893,7 +1905,7 @@ mod tests {
         .unwrap()
         .with_resilience(policy);
         let mut session = adapter
-            .start_session(SessionConfig::new("session").with_response_attempt_supersession())
+            .start_session(SessionConfig::new("session"))
             .await
             .unwrap();
         session.begin_turn(test_request(), None).await.unwrap()
@@ -1951,7 +1963,7 @@ mod tests {
             (br#"{"type":"context_length_exceeded"}"#, true),
             (
                 br#"{"code":"content_policy_violation","type":"context_length_exceeded"}"#,
-                false,
+                true,
             ),
             (
                 br#"{"error":{"code":"other"},"code":"context_length_exceeded"}"#,
@@ -2091,7 +2103,7 @@ mod tests {
             )
             .unwrap();
             let mut session = adapter
-                .start_session(SessionConfig::new("session").with_response_attempt_supersession())
+                .start_session(SessionConfig::new("session"))
                 .await
                 .unwrap();
             let error = match session.begin_turn(test_request(), None).await {
@@ -2167,7 +2179,6 @@ mod tests {
             unreachable!()
         };
         state.visible_output = true;
-        state.allow_supersession = true;
         let mut started = false;
         state.replay = Some(Box::new(move |_, _, _| {
             assert!(!std::mem::replace(&mut started, true));
@@ -2284,7 +2295,6 @@ mod tests {
                 pending: VecDeque::new(),
                 eof: false,
                 visible_output: false,
-                allow_supersession: false,
                 idle_timeout: None,
                 idle_timer: StreamIdleTimer::new(),
                 reopening: None,
@@ -2314,7 +2324,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn streaming_turn_without_opt_in_does_not_replay_after_visible_output() {
+    async fn streaming_turn_replays_after_visible_output() {
         let body: BodyStream = Box::pin(stream::iter(vec![
             Ok(Bytes::from_static(
                 b"data: {\"id\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n",
@@ -2329,7 +2339,7 @@ mod tests {
                 return Box::pin(async move { Err(stop.error()) });
             }
             count.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { Err(LoopError::Provider("unexpected replay".into())) })
+            Box::pin(async { Err(LoopError::Provider("replay failed".into())) })
         });
         let mut turn = CerebrasTurn {
             recovery: recovery(&ResilienceConfig::no_retries(), None),
@@ -2340,7 +2350,6 @@ mod tests {
                 pending: VecDeque::new(),
                 eof: false,
                 visible_output: false,
-                allow_supersession: false,
                 idle_timeout: None,
                 idle_timer: StreamIdleTimer::new(),
                 reopening: None,
@@ -2359,7 +2368,7 @@ mod tests {
             }
         }
         assert!(visible_events > 0);
-        assert_eq!(replay_count.load(Ordering::SeqCst), 0);
+        assert_eq!(replay_count.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2386,7 +2395,6 @@ mod tests {
                 pending: VecDeque::new(),
                 eof: false,
                 visible_output: false,
-                allow_supersession: false,
                 idle_timeout: None,
                 idle_timer: StreamIdleTimer::new(),
                 reopening: None,
@@ -2558,7 +2566,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn credential_errors_inside_successful_responses_refresh_once() {
+    async fn credential_errors_inside_successful_responses_refresh() {
         for streaming in [false, true] {
             let rejected: &[u8] = if streaming {
                 b"data: {\"error\":{\"code\":\"invalid_api_key\"}}\n\n"
@@ -2574,6 +2582,10 @@ mod tests {
                 .unwrap()
                 .with_authentication_provider(RefreshingAuthentication {
                     calls: calls.clone(),
+                })
+                .with_resilience(ResilienceConfig {
+                    max_retries: 1,
+                    ..ResilienceConfig::unbounded()
                 });
             let mut session = adapter
                 .start_session(SessionConfig::new("session"))
@@ -2584,7 +2596,7 @@ mod tests {
                 Ok(mut turn) => turn.next_event(None).await.unwrap_err(),
             };
             let failure = error.provider_failure().unwrap();
-            assert_eq!(failure.reason, ProviderFailureReason::Authentication);
+            assert_eq!(failure.reason, ProviderFailureReason::RetryExhausted);
             assert_eq!(failure.accounting.attempts, 2);
             assert_eq!(calls.load(Ordering::SeqCst), 2);
         }

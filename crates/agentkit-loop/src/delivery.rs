@@ -6,15 +6,17 @@ use super::{
 };
 use std::{collections::VecDeque, time::Duration};
 
-/// Choose a projection before publishing provisional output. Reconcile and
-/// Buffered require a session started with response-attempt supersession.
+/// Choose a projection before publishing provisional output. A failed attempt is
+/// always retried, so every projection can publish `ResponseAttemptSuperseded`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OutputDelivery {
     /// Match text up to this many bytes. Beyond the bound use full replacement.
     Reconcile { max_bytes: usize },
-    /// Limit the sum of serialized provisional events. Finished is never copied.
+    /// Hold provisional output until the response finishes. Beyond the limit on the
+    /// serialized events, publish them and continue live.
     Buffered { max_bytes: usize },
-    /// Start the session without supersession when output cannot be replaced.
+    /// Publish output as it arrives. When an attempt is superseded, the consumer
+    /// marks what it already showed as interrupted.
     Irreversible,
 }
 
@@ -224,7 +226,10 @@ impl<T: ModelTurn> ModelTurn for ManagedTurn<T> {
         &mut self,
         cancel: Option<&TurnCancellation>,
     ) -> Result<Option<Event>, LoopError> {
-        if matches!(self.projection, Projection::Pass) {
+        if matches!(self.projection, Projection::Pass)
+            && self.ready.is_empty()
+            && self.batch.is_empty()
+        {
             return self.inner.next_event(cancel).await;
         }
         loop {
@@ -255,7 +260,9 @@ impl<T: ModelTurn> ModelTurn for ManagedTurn<T> {
                 e
             };
             match &mut self.projection {
-                Projection::Pass | Projection::Stopped(_) => unreachable!(),
+                Projection::Stopped(_) => unreachable!(),
+                // Left over from a buffer that went live.
+                Projection::Pass => self.ready.push_back(event),
                 Projection::Text(prefix) => prefix.project(event, &mut self.ready),
                 Projection::Buffer {
                     limit,
@@ -272,14 +279,15 @@ impl<T: ModelTurn> ModelTurn for ManagedTurn<T> {
                     }
                     _ => {
                         let mut count = Counter(0);
-                        if serde_json::to_writer(&mut count, &event).is_err() {
-                            return Err(self.stop(StopReason::InvariantBroken));
+                        // An event that cannot be measured exceeds any limit.
+                        let measured = serde_json::to_writer(&mut count, &event).is_ok();
+                        pending.push_back(event);
+                        if !measured || count.0 > *limit - *bytes {
+                            self.ready.append(pending);
+                            self.projection = Projection::Pass;
+                        } else {
+                            *bytes += count.0;
                         }
-                        if count.0 > *limit - *bytes {
-                            return Err(self.stop(StopReason::BufferLimit));
-                        }
-                        *bytes += count.0;
-                        pending.push_back(event)
                     }
                 },
             }
@@ -287,7 +295,9 @@ impl<T: ModelTurn> ModelTurn for ManagedTurn<T> {
     }
     fn drain_ready(&mut self, out: &mut VecDeque<Event>) {
         match &mut self.projection {
-            Projection::Pass => self.inner.drain_ready(out),
+            Projection::Pass if self.ready.is_empty() && self.batch.is_empty() => {
+                self.inner.drain_ready(out)
+            }
             Projection::Text(prefix) => {
                 while self.ready.front().is_some_and(|e| {
                     !matches!(e, Event::Finished(_) | Event::ResponseAttemptSuperseded)
@@ -304,7 +314,7 @@ impl<T: ModelTurn> ModelTurn for ManagedTurn<T> {
                     }
                 }
             }
-            Projection::Buffer { .. } | Projection::Stopped(_) => {}
+            Projection::Pass | Projection::Buffer { .. } | Projection::Stopped(_) => {}
         }
     }
 }
@@ -474,36 +484,25 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn buffered_stop_survives_repoll_and_discards_queued_events() {
+    async fn buffered_cancellation_survives_repoll_and_discards_queued_events() {
         let e = text("a", "x");
-        let len = serde_json::to_vec(&e).unwrap().len();
-        for max_bytes in [len, 2 * len] {
-            let mut turn = OutputDelivery::Buffered { max_bytes }
-                .wrap(Stream([e.clone(), e.clone(), end()].into()));
-            let controller = agentkit_core::CancellationController::new();
-            let cancel = controller.handle().checkpoint();
-            if max_bytes > len {
-                assert_eq!(turn.next_event(None).await.unwrap(), Some(e.clone()));
-                controller.interrupt();
-            }
-            for token in [Some(&cancel), None] {
-                let err = turn.next_event(token).await.unwrap_err();
-                if max_bytes > len {
-                    assert!(matches!(err, LoopError::Cancelled));
-                } else {
-                    assert_eq!(
-                        err.provider_failure().unwrap().reason,
-                        crate::ProviderFailureReason::Stopped(StopReason::BufferLimit)
-                    );
-                }
-                let mut out = VecDeque::new();
-                turn.drain_ready(&mut out);
-                assert!(out.is_empty());
-            }
+        let max_bytes = 2 * serde_json::to_vec(&e).unwrap().len();
+        let mut turn = OutputDelivery::Buffered { max_bytes }
+            .wrap(Stream([e.clone(), e.clone(), end()].into()));
+        let controller = agentkit_core::CancellationController::new();
+        let cancel = controller.handle().checkpoint();
+        assert_eq!(turn.next_event(None).await.unwrap(), Some(e.clone()));
+        controller.interrupt();
+        for token in [Some(&cancel), None] {
+            let err = turn.next_event(token).await.unwrap_err();
+            assert!(matches!(err, LoopError::Cancelled));
+            let mut out = VecDeque::new();
+            turn.drain_ready(&mut out);
+            assert!(out.is_empty());
         }
     }
     #[tokio::test]
-    async fn bounded_delivery_never_leaks_a_failed_attempt() {
+    async fn buffer_withholds_a_failed_attempt_until_it_overflows() {
         let e = text("a", "test");
         let len = serde_json::to_vec(&e).unwrap().len();
         let events = vec![
@@ -514,14 +513,12 @@ mod tests {
         ];
         for max_bytes in [len - 1, len, len + 1] {
             let output = collect(OutputDelivery::Buffered { max_bytes }, events.clone()).await;
-            if max_bytes < len {
-                assert_eq!(
-                    output.unwrap_err().provider_failure().unwrap().reason,
-                    crate::ProviderFailureReason::Stopped(StopReason::BufferLimit)
-                )
+            let expected = if max_bytes < len {
+                events.clone()
             } else {
-                assert_eq!(output.unwrap(), vec![e.clone(), end()])
-            }
+                vec![e.clone(), end()]
+            };
+            assert_eq!(output.unwrap(), expected);
         }
         assert!(
             collect(OutputDelivery::Buffered { max_bytes: len }, vec![e])

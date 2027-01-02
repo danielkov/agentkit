@@ -113,7 +113,7 @@ async fn loop_retries_post_tool_eof_with_exact_committed_history() {
         .unwrap();
     let mut driver = start_with_initial_input(
         agent,
-        SessionConfig::new("post-tool").with_response_attempt_supersession(),
+        SessionConfig::new("post-tool"),
         vec![Item::text(ItemKind::User, "increment once")],
     )
     .await;

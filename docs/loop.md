@@ -413,8 +413,7 @@ Where:
 - `ResponseAttemptSuperseded` invalidates the preceding visible response attempt
 - `Finished` includes normalized finish reason and optional final assistant items
 
-Supersession is opt-in through
-`SessionConfig::with_response_attempt_supersession()`. The model event is ordered
+The supersession event is ordered
 after the failed attempt's events and before replacement output. The loop resets
 its attempt-local tool-call and usage state, then emits
 `AgentEvent::ResponseAttemptSuperseded`. Consumers must discard all deltas, tool

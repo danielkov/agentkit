@@ -54,11 +54,10 @@ Anthropic API key and sends it in `x-api-key`. To send a bearer token in
 an existing `Authentication`, and `.with_authentication_provider(...)` for a
 custom refresh-capable `AuthenticationProvider`.
 
-By default, recoverable failures retry on the same model until cancellation.
+By default, every provider error is retried on the same model until cancellation.
 Use `.with_resilience(...)` to set timeouts and retry limits, or pass
 `ResilienceConfig::no_retries()` to make at most one send.
-After output has been delivered, transient stream failures can only be retried
-when the session enables `with_response_attempt_supersession()`. On receiving
+A stream can fail after output has been delivered. On receiving
 `ResponseAttemptSuperseded`, discard the preceding attempt’s partial output
 and usage before processing replacement events.
 

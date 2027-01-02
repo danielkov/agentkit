@@ -52,7 +52,6 @@ mod context_recovery {
 
     fn failure(reason: ProviderFailureReason) -> LoopError {
         LoopError::ProviderFailure(Box::new(ProviderFailure {
-            recovery_complete: false,
             route: ProviderRoute::Unknown,
             reason,
             last_attempt_reason: None,
@@ -66,7 +65,6 @@ mod context_recovery {
 
     fn rejection() -> LoopError {
         LoopError::ProviderFailure(Box::new(ProviderFailure {
-            recovery_complete: false,
             route: ProviderRoute::Unknown,
             reason: ProviderFailureReason::InvalidRequest,
             last_attempt_reason: None,
@@ -280,7 +278,7 @@ mod context_recovery {
         Fail,
     }
     struct RecoveryMutator {
-        deadline: StdMutex<Option<std::time::Instant>>,
+        deadline: StdMutex<Option<Option<std::time::Instant>>>,
         edit: Edit,
         calls: StdArc<AtomicUsize>,
     }
@@ -366,7 +364,6 @@ mod context_recovery {
     async fn driver(
         site: FailureSite,
         edit: Edit,
-        attempts: u32,
         budget: Duration,
     ) -> (
         LoopDriver<RecoverySession>,
@@ -394,8 +391,7 @@ mod context_recovery {
             .add_tool_source(tools)
             .input(vec![Item::text(ItemKind::User, "hello")])
             .context_recovery(ContextRecoveryPolicy {
-                max_attempts: attempts,
-                budget,
+                budget: Some(budget),
             })
             .mutator(RecoveryMutator {
                 deadline: StdMutex::new(None),
@@ -411,8 +407,7 @@ mod context_recovery {
             agent
                 .start(
                     SessionConfig::new("recovery")
-                        .with_cache(PromptCacheRequest::automatic())
-                        .with_response_attempt_supersession(),
+                        .with_cache(PromptCacheRequest::automatic()),
                 )
                 .await
                 .unwrap(),
@@ -462,7 +457,6 @@ mod context_recovery {
             let (mut driver, requests, calls, _, _) = driver(
                 FailureSite::Transient(reason),
                 Edit::Change,
-                2,
                 Duration::from_secs(1),
             )
             .await;
@@ -478,43 +472,136 @@ mod context_recovery {
     }
 
     #[tokio::test]
-    async fn eof_discards_visible_attempt_only_with_consent() {
-        for consent in [false, true] {
-            let (mut driver, requests, _, _, _) =
-                driver(FailureSite::Eof, Edit::Change, 2, Duration::from_secs(1)).await;
-            driver.allow_supersession = consent;
-            let events = StdArc::new(StdMutex::new(Vec::new()));
-            driver.observers.push(StdArc::new(RecordingObserver {
-                events: events.clone(),
-            }));
-            let result = driver.next().await;
-            if consent {
-                let LoopStep::Finished(result) = result.unwrap() else {
-                    panic!("expected completion")
-                };
-                assert!(result.usage.is_none());
-            } else {
-                assert!(matches!(result, Err(LoopError::ProviderFailure(_))));
+    async fn eof_after_visible_output_is_retried() {
+        let (mut driver, requests, _, _, _) =
+            driver(FailureSite::Eof, Edit::Change, Duration::from_secs(1)).await;
+        let events = StdArc::new(StdMutex::new(Vec::new()));
+        driver.observers.push(StdArc::new(RecordingObserver {
+            events: events.clone(),
+        }));
+        let LoopStep::Finished(result) = driver.next().await.unwrap() else {
+            panic!("expected completion")
+        };
+        assert!(result.usage.is_none());
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        let executions = &driver.session.as_ref().unwrap().executions;
+        assert_eq!(executions.load(Ordering::SeqCst), 0);
+        let events = events.lock().unwrap();
+        let count = |wanted: fn(&AgentEvent) -> bool| events.iter().filter(|e| wanted(e)).count();
+        assert_eq!(
+            count(|e| matches!(e, AgentEvent::ResponseAttemptSuperseded)),
+            1
+        );
+        // The wait is visible, and success clears it.
+        assert_eq!(
+            count(|e| matches!(
+                e,
+                AgentEvent::ProviderRetry(ProviderRetryEvent::Scheduled(_))
+            )),
+            1
+        );
+        assert_eq!(
+            count(|e| matches!(
+                e,
+                AgentEvent::ProviderRetry(ProviderRetryEvent::Succeeded { .. })
+            )),
+            1
+        );
+    }
+
+    /// Answers with each reason in turn, then completes.
+    #[derive(Clone)]
+    struct CutOff(StdArc<StdMutex<VecDeque<FinishReason>>>, RetryLimits);
+    impl ModelAdapter for CutOff {
+        type Session = Self;
+        async fn start_session(&self, _: SessionConfig) -> Result<Self, LoopError> {
+            Ok(self.clone())
+        }
+    }
+    impl ModelSession for CutOff {
+        type Turn = RecoveryTurn;
+        fn retry_limits(&self) -> RetryLimits {
+            self.1
+        }
+        async fn begin_turn(
+            &mut self,
+            _: TurnRequest,
+            _: Option<&TurnCancellation>,
+        ) -> Result<Self::Turn, LoopError> {
+            let mut event = finished();
+            if let Some(reason) = self.0.lock().unwrap().pop_front()
+                && let ModelTurnEvent::Finished(result) = &mut event
+            {
+                result.finish_reason = reason;
+                result.output_items = vec![Arc::new(Item::text(ItemKind::Assistant, "cut"))];
             }
-            assert_eq!(requests.lock().unwrap().len(), 1 + usize::from(consent));
-            assert_eq!(
-                driver
-                    .session
-                    .as_ref()
-                    .unwrap()
-                    .executions
-                    .load(Ordering::SeqCst),
-                0
-            );
-            assert_eq!(
-                events
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|e| matches!(e, AgentEvent::ResponseAttemptSuperseded))
-                    .count(),
-                usize::from(consent)
-            );
+            Ok(RecoveryTurn {
+                cancellations: Default::default(),
+                polls: Default::default(),
+                hold_when_empty: false,
+                retry_after: None,
+                events: VecDeque::from([Ok(event)]),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_response_that_the_provider_cut_off_is_retried() {
+        for reason in [
+            FinishReason::Blocked,
+            FinishReason::Error,
+            FinishReason::Other("error".into()),
+            FinishReason::Cancelled,
+        ] {
+            let pending = StdArc::new(StdMutex::new(VecDeque::from([reason])));
+            let agent = Agent::builder()
+                .model(CutOff(pending.clone(), RetryLimits::default()))
+                .input(vec![Item::text(ItemKind::User, "hello")])
+                .build()
+                .unwrap();
+            let mut driver = agent.start(SessionConfig::new("cut-off")).await.unwrap();
+            let LoopStep::Finished(result) = driver.next().await.unwrap() else {
+                panic!("expected completion")
+            };
+            assert_eq!(result.finish_reason, FinishReason::Completed);
+            assert!(pending.lock().unwrap().is_empty());
+            let transcript = driver.snapshot().transcript;
+            assert!(!format!("{transcript:?}").contains("cut"));
+        }
+    }
+
+    #[tokio::test]
+    async fn limits_of_the_caller_hold_across_replacement_requests() {
+        use inference::StopReason;
+        for (limits, stop, sends) in [
+            (
+                RetryLimits { max_retries: 0, ..Default::default() },
+                StopReason::SendLimit,
+                1,
+            ),
+            (
+                RetryLimits { max_retries: 1, ..Default::default() },
+                StopReason::SendLimit,
+                2,
+            ),
+            (
+                // The first wait is at least 125 ms.
+                RetryLimits { budget: Duration::from_millis(60), ..Default::default() },
+                StopReason::DeadlineReached,
+                1,
+            ),
+        ] {
+            let blocked = VecDeque::from(vec![FinishReason::Blocked; 9]);
+            let pending = StdArc::new(StdMutex::new(blocked));
+            let agent = Agent::builder()
+                .model(CutOff(pending.clone(), limits))
+                .input(vec![Item::text(ItemKind::User, "hello")])
+                .build()
+                .unwrap();
+            let mut driver = agent.start(SessionConfig::new("limits")).await.unwrap();
+            let error = driver.next().await.unwrap_err();
+            assert_eq!(StopReason::of(&error), Some(stop));
+            assert_eq!(pending.lock().unwrap().len(), 9 - sends);
         }
     }
 
@@ -525,7 +612,7 @@ mod context_recovery {
             FailureSite::Partial(Replacement::LongDelay),
         ] {
             let (mut driver, requests, _, _, controller) =
-                driver(site, Edit::Change, 2, Duration::from_secs(1)).await;
+                driver(site, Edit::Change, Duration::from_secs(1)).await;
             let events = StdArc::new(StdMutex::new(Vec::new()));
             driver.observers.push(StdArc::new(RecordingObserver {
                 events: events.clone(),
@@ -567,7 +654,6 @@ mod context_recovery {
             let (mut driver, requests, _, _, _) = driver(
                 FailureSite::Partial(replacement),
                 Edit::Change,
-                2,
                 Duration::from_secs(1),
             )
             .await;
@@ -599,21 +685,20 @@ mod context_recovery {
     }
 
     #[tokio::test]
-    async fn visible_content_blocks_context_mutation_on_replacement() {
+    async fn visible_content_does_not_block_context_repair() {
         for replacement in [Replacement::RejectBegin, Replacement::RejectStream] {
             let (mut driver, requests, calls, _, _) = driver(
                 FailureSite::Partial(replacement),
                 Edit::Change,
-                2,
-                Duration::from_secs(1),
+                Duration::from_millis(50),
             )
             .await;
             assert!(matches!(
                 driver.next().await,
-                Err(LoopError::ProviderFailure(_))
+                Err(LoopError::ContextRecoveryDeadlineExceeded)
             ));
-            assert_eq!(requests.lock().unwrap().len(), 2);
-            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert_eq!(requests.lock().unwrap().len(), 3);
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
         }
     }
 
@@ -622,7 +707,6 @@ mod context_recovery {
         let (mut recovering, requests, _, _, _) = driver(
             FailureSite::ContextThenTransport,
             Edit::Change,
-            2,
             Duration::from_millis(50),
         )
         .await;
@@ -634,7 +718,6 @@ mod context_recovery {
         let (mut driver, requests, _, _, controller) = driver(
             FailureSite::Transient(ProviderFailureReason::Transport),
             Edit::Change,
-            2,
             Duration::from_secs(1),
         )
         .await;
@@ -652,7 +735,7 @@ mod context_recovery {
     async fn begin_and_early_stream_recover_canonical_request() {
         for site in [FailureSite::Begin, FailureSite::EarlyStream] {
             let (mut driver, requests, calls, replacements, _) =
-                driver(site, Edit::Change, 2, Duration::from_secs(1)).await;
+                driver(site, Edit::Change, Duration::from_secs(1)).await;
             assert!(matches!(
                 driver.next().await.unwrap(),
                 LoopStep::Finished(_)
@@ -668,66 +751,73 @@ mod context_recovery {
         }
     }
     #[tokio::test]
-    async fn untyped_context_message_cannot_authorize_replay() {
-        let (mut driver, requests, calls, replacements, _) = driver(FailureSite::NonContext,Edit::Change,2,Duration::from_secs(1)).await;
-        assert!(matches!(driver.next().await, Err(LoopError::Provider(_))));
-        assert_eq!(requests.lock().unwrap().len(),1);
-        assert_eq!(calls.load(Ordering::SeqCst),0);
+    async fn untyped_provider_error_is_retried_without_mutation() {
+        let (mut driver, requests, calls, replacements, _) = driver(
+            FailureSite::NonContext,
+            Edit::Change,
+            Duration::from_secs(1),
+        )
+        .await;
+        assert!(matches!(driver.next().await, Ok(LoopStep::Finished(_))));
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert!(replacements.lock().unwrap().is_empty());
     }
     #[tokio::test]
-    async fn refuses_noop_and_visible_output() {
-        for (site, edit, attempts, expected_calls) in [
-            (FailureSite::Begin, Edit::Noop, 2, 1),
-            (FailureSite::AfterDelta, Edit::Change, 2, 0),
-            (FailureSite::AfterSuperseded, Edit::Change, 2, 0),
-            (FailureSite::AfterTool, Edit::Change, 2, 0),
-            (FailureSite::Begin, Edit::Change, 0, 0),
+    async fn context_rejection_is_retried_whether_or_not_repair_works() {
+        for (site, edit, repaired) in [
+            (FailureSite::Begin, Edit::Noop, false),
+            (FailureSite::Begin, Edit::Fail, false),
+            (FailureSite::Begin, Edit::Invalid, false),
+            (FailureSite::AfterDelta, Edit::Change, true),
+            (FailureSite::AfterSuperseded, Edit::Change, true),
+            (FailureSite::AfterTool, Edit::Change, true),
         ] {
             let (mut driver, requests, calls, replacements, _) =
-                driver(site, edit, attempts, Duration::from_secs(1)).await;
-            assert!(
-                timeout(Duration::from_secs(2), driver.next())
-                    .await
-                    .expect("recovery hung")
-                    .is_err()
-            );
-            assert_eq!(requests.lock().unwrap().len(), 1);
-            assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
-            assert!(replacements.lock().unwrap().is_empty());
+                driver(site, edit, Duration::from_secs(1)).await;
+            assert!(matches!(driver.next().await, Ok(LoopStep::Finished(_))));
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(replacements.lock().unwrap().is_empty(), !repaired);
+            assert_eq!(requests[0].transcript == requests[1].transcript, !repaired);
         }
     }
     #[tokio::test]
-    async fn bounded_exhaustion_and_transactional_failures() {
-        let (mut exhausted, requests, calls, _, _) =
-            driver(FailureSite::Always, Edit::Change, 2, Duration::from_secs(1)).await;
-        assert!(
-            exhausted
-                .next()
-                .await
-                .unwrap_err()
-                .is_context_length_exceeded()
-        );
-        assert_eq!(requests.lock().unwrap().len(), 3);
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        for edit in [Edit::Invalid, Edit::Fail, Edit::Hang] {
+    async fn only_the_host_budget_ends_repeated_rejections() {
+        for (site, edit) in [
+            (FailureSite::Always, Edit::Change),
+            (FailureSite::Begin, Edit::Hang),
+        ] {
             let (mut driver, requests, _, replacements, _) =
-                driver(FailureSite::Begin, edit, 2, Duration::from_millis(20)).await;
-            assert!(
+                driver(site, edit, Duration::from_millis(20)).await;
+            assert!(matches!(
                 timeout(Duration::from_secs(2), driver.next())
                     .await
-                    .expect("recovery hung")
-                    .is_err()
-            );
-            assert_eq!(driver.transcript, requests.lock().unwrap()[0].transcript);
-            assert!(replacements.lock().unwrap().is_empty());
+                    .expect("recovery hung"),
+                Err(LoopError::ContextRecoveryDeadlineExceeded)
+            ));
+            if matches!(edit, Edit::Hang) {
+                assert_eq!(driver.transcript, requests.lock().unwrap()[0].transcript);
+                assert!(replacements.lock().unwrap().is_empty());
+            }
         }
+        let (mut unlimited, requests, calls, _, _) =
+            driver(FailureSite::Always, Edit::Change, Duration::ZERO).await;
+        unlimited.context_recovery = ContextRecoveryPolicy::default();
+        assert!(
+            timeout(Duration::from_millis(700), unlimited.next())
+                .await
+                .is_err()
+        );
+        assert!(requests.lock().unwrap().len() >= 3);
+        assert!(calls.load(Ordering::SeqCst) >= 3);
     }
     #[tokio::test]
     async fn deadline_bounds_replacement_generation() {
         for site in [FailureSite::SlowRetry, FailureSite::SlowStream] {
             let (mut driver, requests, _, _, _) =
-                driver(site, Edit::Change, 2, Duration::from_millis(20)).await;
+                driver(site, Edit::Change, Duration::from_millis(20)).await;
             assert!(matches!(
                 timeout(Duration::from_secs(2), driver.next())
                     .await
@@ -740,7 +830,7 @@ mod context_recovery {
     #[tokio::test]
     async fn cancellation_interrupts_mutation_without_commit() {
         let (mut driver, requests, calls, replacements, controller) =
-            driver(FailureSite::Begin, Edit::Hang, 2, Duration::from_secs(5)).await;
+            driver(FailureSite::Begin, Edit::Hang, Duration::from_secs(5)).await;
         let cancel = async {
             while calls.load(Ordering::SeqCst) == 0 {
                 tokio::task::yield_now().await;
@@ -774,7 +864,6 @@ mod context_recovery {
         let (mut driver, requests, calls, _, _) = driver(
             FailureSite::AfterTools,
             Edit::Change,
-            2,
             Duration::from_secs(1),
         )
         .await;
@@ -811,30 +900,23 @@ mod context_recovery {
         );
     }
     #[tokio::test]
-    async fn budget_starts_at_rejection_and_default_remains_disabled() {
-        let (mut delayed, _, _, _, _) = driver(
-            FailureSite::SlowInitial,
-            Edit::Change,
-            2,
-            Duration::from_millis(20),
-        )
-        .await;
-        assert!(matches!(
-            delayed.next().await.unwrap(),
-            LoopStep::Finished(_)
-        ));
-        let (mut disabled, requests, calls, _, _) =
-            driver(FailureSite::Begin, Edit::Change, 2, Duration::from_secs(1)).await;
-        disabled.context_recovery = None;
-        assert!(
-            disabled
-                .next()
-                .await
-                .unwrap_err()
-                .is_context_length_exceeded()
-        );
-        assert_eq!(requests.lock().unwrap().len(), 1);
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    async fn budget_starts_at_rejection_and_recovery_is_the_default() {
+        for policy in [
+            ContextRecoveryPolicy {
+                budget: Some(Duration::from_millis(20)),
+            },
+            ContextRecoveryPolicy::default(),
+        ] {
+            let (mut driver, requests, calls, _, _) =
+                driver(FailureSite::SlowInitial, Edit::Change, Duration::ZERO).await;
+            driver.context_recovery = policy;
+            assert!(matches!(
+                driver.next().await.unwrap(),
+                LoopStep::Finished(_)
+            ));
+            assert_eq!(requests.lock().unwrap().len(), 2);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
     }
     #[test]
     fn classifier_accepts_only_typed_context_evidence() {
@@ -852,14 +934,13 @@ mod context_recovery {
         );
         failure.upstream.code = UpstreamErrorKind::ContextLengthExceeded;
         failure.upstream.error_type = UpstreamErrorKind::ContentPolicyViolation;
-        assert!(!LoopError::ProviderFailure(Box::new(failure)).is_context_length_exceeded());
+        assert!(LoopError::ProviderFailure(Box::new(failure)).is_context_length_exceeded());
         failure.upstream.error_type = UpstreamErrorKind::InvalidRequestError;
         for reason in [
             ProviderFailureReason::Cancelled,
-            ProviderFailureReason::ReplayUnsafe,
             ProviderFailureReason::RetryBudget,
             ProviderFailureReason::RetryExhausted,
-            ProviderFailureReason::Stopped(crate::inference::StopReason::OutputIrrevocable),
+            ProviderFailureReason::Stopped(crate::inference::StopReason::AlreadyCompleted),
         ] {
             failure.reason = reason;
             assert!(!LoopError::ProviderFailure(Box::new(failure)).is_context_length_exceeded());
@@ -873,18 +954,12 @@ mod context_recovery {
     async fn recovery_without_pending_input_rolls_back() {
         for edit in [Edit::Empty, Edit::AssistantTail] {
             let (mut driver, requests, calls, replacements, _) =
-                driver(FailureSite::Begin, edit, 2, Duration::from_secs(1)).await;
-            assert!(
-                driver
-                    .next()
-                    .await
-                    .unwrap_err()
-                    .is_context_length_exceeded()
-            );
+                driver(FailureSite::Begin, edit, Duration::from_secs(1)).await;
+            assert!(matches!(driver.next().await, Ok(LoopStep::Finished(_))));
             let requests = requests.lock().unwrap();
-            assert_eq!(requests.len(), 1);
+            assert_eq!(requests.len(), 2);
             assert_eq!(calls.load(Ordering::SeqCst), 1);
-            assert_eq!(driver.transcript, requests[0].transcript);
+            assert_eq!(requests[0].transcript, requests[1].transcript);
             assert!(replacements.lock().unwrap().is_empty());
         }
     }
@@ -894,7 +969,6 @@ mod context_recovery {
         let (mut driver, _, _, _, controller) = driver(
             FailureSite::SlowStream,
             Edit::Change,
-            2,
             Duration::from_secs(5),
         )
         .await;
@@ -917,36 +991,22 @@ mod context_recovery {
     }
 
     #[tokio::test]
-    async fn usage_recovery_requires_supersession_and_invalidates_only_on_commit() {
-        for (allow_supersession, edit, succeeds) in [
-            (false, Edit::Change, false),
-            (true, Edit::Noop, false),
-            (true, Edit::Fail, false),
-            (true, Edit::Change, true),
-        ] {
-            let (mut driver, requests, calls, _, _) =
-                driver(FailureSite::EarlyStream, edit, 2, Duration::from_secs(1)).await;
-            driver.allow_supersession = allow_supersession;
+    async fn usage_of_a_rejected_attempt_is_invalidated() {
+        for edit in [Edit::Change, Edit::Noop, Edit::Fail] {
+            let (mut driver, requests, _, _, _) =
+                driver(FailureSite::EarlyStream, edit, Duration::from_secs(1)).await;
             let events = StdArc::new(StdMutex::new(Vec::new()));
             driver.observers.push(StdArc::new(RecordingObserver {
                 events: events.clone(),
             }));
-            let result = driver.next().await;
-            if succeeds {
-                let LoopStep::Finished(result) = result.unwrap() else {
-                    panic!("expected finished")
-                };
-                assert!(
-                    result.usage.is_none(),
-                    "rejected attempt usage must not leak into result"
-                );
-            } else {
-                assert!(result.is_err());
-            }
-            assert_eq!(requests.lock().unwrap().len(), if succeeds { 2 } else { 1 });
-            if !allow_supersession {
-                assert_eq!(calls.load(Ordering::SeqCst), 0);
-            }
+            let LoopStep::Finished(result) = driver.next().await.unwrap() else {
+                panic!("expected finished")
+            };
+            assert!(
+                result.usage.is_none(),
+                "rejected attempt usage must not leak into result"
+            );
+            assert_eq!(requests.lock().unwrap().len(), 2);
             let sequence: Vec<_> = events
                 .lock()
                 .unwrap()
@@ -957,14 +1017,7 @@ mod context_recovery {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(
-                sequence,
-                if succeeds {
-                    vec!["usage", "superseded"]
-                } else {
-                    vec!["usage"]
-                }
-            );
+            assert_eq!(sequence, ["usage", "superseded"]);
         }
     }
 
@@ -1029,7 +1082,7 @@ mod context_recovery {
         tracing::subscriber::set_global_default(subscriber).unwrap();
         async {
             let (mut driver, requests, _, _, _) =
-                driver(FailureSite::Begin, Edit::Change, 2, Duration::from_secs(1)).await;
+                driver(FailureSite::Begin, Edit::Change, Duration::from_secs(1)).await;
             driver.telemetry = TelemetryConfig::default()
                 .with_input_messages(MessageCapture::new(10, 10000).unwrap());
             driver.next().await.unwrap();

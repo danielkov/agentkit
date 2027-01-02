@@ -570,9 +570,7 @@ async fn uncorrelated_overload_replaces_fresh_and_reused_sockets() {
                 cfg.resilience.as_mut().unwrap().max_retries = 1;
                 let adapter = OpenAIResponsesAdapter::new(cfg).unwrap();
                 let mut session = adapter
-                    .start_session(
-                        SessionConfig::new("session").with_response_attempt_supersession(),
-                    )
+                    .start_session(SessionConfig::new("session"))
                     .await
                     .unwrap();
                 if reused {
@@ -596,35 +594,41 @@ async fn uncorrelated_overload_replaces_fresh_and_reused_sockets() {
 }
 
 #[tokio::test]
-async fn uncorrelated_failures_preserve_store_and_supersession_guards() {
-    for wrapped in [false, true] {
-        for case in ["visible", "stored", "unspecified_store"] {
-            let visible = case == "visible";
-            let (endpoint, peer) = server(move |listener| {
-                let mut ws = socket(&listener);
+async fn an_uncorrelated_context_error_does_not_ask_for_a_smaller_context() {
+    for reused in [false, true] {
+        let (endpoint, peer) = server(move |listener| {
+            let mut ws = socket(&listener);
+            if reused {
                 receive(&mut ws);
-                let failure = overload_failure(wrapped, visible);
-                accepted_failed(&mut ws, visible, failure);
-                no_connection_within(&listener, Duration::from_millis(300));
-            });
-            let mut cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket);
-            cfg.profile = OpenAIResponsesProfile::ChatGptPrivate;
-            cfg.resilience.as_mut().unwrap().max_retries = 2;
-            cfg.request_policy.store = match case {
-                "stored" => Some(true),
-                "unspecified_store" => None,
-                _ => Some(false),
-            };
-            let mut session = socket_session(cfg).await;
+                success(&mut ws);
+            }
+            let original = receive(&mut ws);
+            let error = json!({"type": "error", "status": 400, "error": {
+                "type": "invalid_request_error",
+                "code": "context_length_exceeded"
+            }});
+            ws.send(Message::Text(error.to_string().into())).unwrap();
+            if reused {
+                let mut retry = socket(&listener);
+                assert_eq!(receive(&mut retry), original);
+                success(&mut retry);
+            }
+        });
+        let mut cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket);
+        cfg.resilience.as_mut().unwrap().max_retries = 1;
+        let mut session = socket_session(cfg).await;
+        if reused {
             let mut turn = session.begin_turn(request(), None).await.unwrap();
-            let error = drain(&mut turn).await.expect_err(case);
-            assert_eq!(
-                error.provider_failure().unwrap().accounting.attempts,
-                1,
-                "{case}"
-            );
-            peer.join().unwrap();
+            finished(&drain(&mut turn).await.unwrap());
         }
+        let mut turn = session.begin_turn(request(), None).await.unwrap();
+        let result = drain(&mut turn).await;
+        if reused {
+            finished(&result.unwrap());
+        } else {
+            assert!(result.unwrap_err().is_context_length_exceeded());
+        }
+        peer.join().unwrap();
     }
 }
 
@@ -716,7 +720,7 @@ async fn correlated_transient_response_failed_retries_on_fresh_socket() {
             cfg.resilience.as_mut().unwrap().max_retries = 1;
             let adapter = OpenAIResponsesAdapter::new(cfg).unwrap();
             let session_cfg = if visible {
-                SessionConfig::new("session").with_response_attempt_supersession()
+                SessionConfig::new("session")
             } else {
                 SessionConfig::new("session")
             };
@@ -776,34 +780,6 @@ async fn uncorrelated_response_failed_continuation_resends_authoritative_history
 }
 
 #[tokio::test]
-async fn response_failed_unsafe_attempts_are_not_replayed() {
-    for case in ["stored", "visible"] {
-        let visible = case == "visible";
-        let (endpoint, peer) = server(move |listener| {
-            let mut ws = socket(&listener);
-            receive(&mut ws);
-            let failure = transient_response_failed(visible);
-            accepted_failed(&mut ws, visible, failure);
-            no_connection_within(&listener, Duration::from_millis(300));
-        });
-        let mut cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket);
-        cfg.resilience.as_mut().unwrap().max_retries = 2;
-        if case == "stored" {
-            cfg.request_policy.store = Some(true);
-        }
-        let mut session = socket_session(cfg).await;
-        let mut turn = session.begin_turn(request(), None).await.unwrap();
-        let error = drain(&mut turn).await.expect_err(case);
-        assert_eq!(
-            error.provider_failure().unwrap().accounting.attempts,
-            1,
-            "{case}"
-        );
-        peer.join().unwrap();
-    }
-}
-
-#[tokio::test]
 async fn uncorrelated_overload_exhausts_retry_limit_and_supersedes_each_visible_attempt() {
     for visible in [false, true] {
         let (endpoint, peer) = server(move |listener| {
@@ -825,7 +801,7 @@ async fn uncorrelated_overload_exhausts_retry_limit_and_supersedes_each_visible_
         cfg.resilience.as_mut().unwrap().max_retries = 2;
         let adapter = OpenAIResponsesAdapter::new(cfg).unwrap();
         let mut session = adapter
-            .start_session(SessionConfig::new("session").with_response_attempt_supersession())
+            .start_session(SessionConfig::new("session"))
             .await
             .unwrap();
         let mut turn = session.begin_turn(request(), None).await.unwrap();
@@ -856,21 +832,6 @@ async fn uncorrelated_overload_exhausts_retry_limit_and_supersedes_each_visible_
         );
         peer.join().unwrap();
     }
-}
-
-#[test]
-fn poisoned_session_is_fail_closed() {
-    let session = Arc::new(Mutex::new(Session::default()));
-    let poisoned = session.clone();
-    assert!(
-        std::panic::catch_unwind(move || {
-            let _guard = poisoned.lock().unwrap();
-            panic!("poison the session");
-        })
-        .is_err()
-    );
-    assert!(Lease::checkout(session.clone()).is_err());
-    assert!(Lease::checkout(session).is_err());
 }
 
 #[tokio::test]
@@ -1011,7 +972,7 @@ async fn handshake_and_wrapped_401_refresh_credentials_on_fresh_connection() {
     clippy::result_large_err,
     reason = "tungstenite fixes the handshake callback error type"
 )]
-async fn wrapped_401s_refresh_once_only_when_correlated() {
+async fn wrapped_401s_refresh_only_when_correlated() {
     const REJECTED: &str = r#"{"type":"error","status":401,"error":{"type":"authentication_error","code":"invalid_api_key"}}"#;
     fn expecting(listener: &TcpListener, authorization: &'static str) -> Socket {
         tungstenite::accept_hdr(
@@ -1064,7 +1025,7 @@ async fn wrapped_401s_refresh_once_only_when_correlated() {
     let error = drain(&mut turn).await.unwrap_err();
     assert_eq!(
         error.provider_failure().unwrap().reason,
-        ProviderFailureReason::Authentication
+        ProviderFailureReason::RetryExhausted
     );
     peer.join().unwrap();
 }
@@ -1148,10 +1109,11 @@ impl AuthenticationProvider for SuspendedRefresh {
     ) -> Result<AuthenticationAttempt, HttpError> {
         if previous.is_some() {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.started
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            futures_util::future::pending().await
-        } else {
+            if !self.started.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                futures_util::future::pending::<()>().await;
+            }
+        }
+        {
             let mut headers = HeaderMap::new();
             headers.insert("authorization", HeaderValue::from_static("Bearer initial"));
             Ok(AuthenticationAttempt::stateless(headers).with_binding("loopback-identity"))
@@ -1160,12 +1122,10 @@ impl AuthenticationProvider for SuspendedRefresh {
 }
 
 #[tokio::test]
-async fn dropped_refresh_future_repolls_safely_without_replaying_stale_credentials() {
+async fn a_poll_dropped_during_a_refresh_resumes_the_turn() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::task::Poll;
     for handshake_refresh in [false, true] {
-        let (check_tx, check_rx) = std::sync::mpsc::channel();
-        let (checked_tx, checked_rx) = std::sync::mpsc::channel();
         let (endpoint, peer) = server(move |listener| {
             let mut first = socket(&listener);
             receive(&mut first);
@@ -1183,13 +1143,6 @@ async fn dropped_refresh_future_repolls_safely_without_replaying_stale_credentia
             }
             // The rejected socket is discarded before entering authentication.
             assert!(first.read().is_err());
-            check_rx.recv_timeout(WAIT).unwrap();
-            assert_eq!(
-                listener.accept().unwrap_err().kind(),
-                std::io::ErrorKind::WouldBlock,
-                "repoll must not reconnect with stale credentials"
-            );
-            checked_tx.send(()).unwrap();
             let mut fresh = socket(&listener);
             receive(&mut fresh);
             success(&mut fresh);
@@ -1219,22 +1172,9 @@ async fn dropped_refresh_future_repolls_safely_without_replaying_stale_credentia
         .await
         .unwrap();
         drop(pending);
-        let error = turn.next_event(None).await.unwrap_err();
-        assert_eq!(
-            error.provider_failure().unwrap().reason,
-            if handshake_refresh {
-                ProviderFailureReason::ReplayUnsafe
-            } else {
-                ProviderFailureReason::Authentication
-            }
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(turn.next_event(None).await.unwrap().is_none());
-        check_tx.send(()).unwrap();
-        checked_rx.recv_timeout(WAIT).unwrap();
-        // Terminal failure released the claim even though the owned turn remains alive.
-        let mut fresh = session.begin_turn(request(), None).await.unwrap();
-        finished(&drain(&mut fresh).await.unwrap());
+        finished(&drain(&mut turn).await.unwrap());
+        let refreshes = if handshake_refresh { 1 } else { 2 };
+        assert_eq!(calls.load(Ordering::SeqCst), refreshes);
         peer.join().unwrap();
     }
 }
@@ -1497,9 +1437,8 @@ async fn continuation_missing_previous_recovers_once_on_fresh_socket() {
 }
 
 #[tokio::test]
-async fn continuation_missing_previous_after_created_or_output_never_replays() {
+async fn any_continuation_rejection_resends_the_full_request() {
     for case in ["created", "output", "code_only", "stale_id", "out_of_order"] {
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
         let (endpoint, peer) = server(move |listener| {
             let mut ws = socket(&listener);
             receive(&mut ws);
@@ -1543,11 +1482,10 @@ async fn continuation_missing_previous_after_created_or_output_never_replays() {
                 ws.send(Message::Text(error.to_string().into())).unwrap();
             }
             assert!(ws.read().is_err(), "failed socket must be discarded");
-            done_rx.recv_timeout(WAIT).unwrap();
-            assert_eq!(
-                listener.accept().unwrap_err().kind(),
-                std::io::ErrorKind::WouldBlock
-            );
+            let mut fresh = socket(&listener);
+            let full = receive(&mut fresh);
+            assert!(full.get("previous_response_id").is_none());
+            success_id(&mut fresh, "resp-2");
         });
         let mut cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket);
         cfg.request_policy.store = Some(true);
@@ -1558,9 +1496,7 @@ async fn continuation_missing_previous_after_created_or_output_never_replays() {
         append_completed(&mut turn, &mut request).await;
         append_tool_result(&mut request);
         let mut next = session.begin_turn(request, None).await.unwrap();
-        assert!(drain(&mut next).await.is_err());
-        assert!(next.next_event(None).await.unwrap().is_none());
-        done_tx.send(()).unwrap();
+        finished(&drain(&mut next).await.unwrap());
         peer.join().unwrap();
     }
 }
@@ -2314,34 +2250,6 @@ async fn non_progress_traffic_stalls_attempt_and_retries_full_request_on_fresh_s
 }
 
 #[tokio::test]
-async fn ambiguous_delivery_without_store_false_blocks_loop_recovery() {
-    for (store, cause) in [
-        (Some(true), ProviderFailureReason::Transport),
-        (None, ProviderFailureReason::IdleTimeout),
-    ] {
-        let (endpoint, peer) = server(move |listener| {
-            let mut ws = socket(&listener);
-            receive(&mut ws);
-            if cause == ProviderFailureReason::IdleTimeout {
-                keepalive_until_closed(&mut ws);
-            }
-            drop(ws);
-            no_connection_within(&listener, Duration::from_millis(300));
-        });
-        let mut cfg = stall_config(&endpoint);
-        cfg.request_policy.store = store;
-        let mut session = socket_session(cfg).await;
-        let mut turn = session.begin_turn(request(), None).await.unwrap();
-        let error = drain(&mut turn).await.unwrap_err();
-        let failure = error.provider_failure().unwrap();
-        assert_eq!(failure.reason, ProviderFailureReason::ReplayUnsafe);
-        assert_eq!(failure.accounting.attempts, 1);
-        assert_eq!(failure.last_attempt_reason, Some(cause));
-        peer.join().unwrap();
-    }
-}
-
-#[tokio::test]
 async fn silent_socket_after_send_is_retried_on_fresh_socket() {
     let (endpoint, peer) = server(|listener| {
         let mut first = socket(&listener);
@@ -2356,32 +2264,6 @@ async fn silent_socket_after_send_is_retried_on_fresh_socket() {
     let mut turn = session.begin_turn(request(), None).await.unwrap();
     finished(&drain(&mut turn).await.unwrap());
     assert!(start.elapsed() >= STALL);
-    peer.join().unwrap();
-}
-
-#[tokio::test]
-async fn stall_after_visible_output_fails_without_retry() {
-    let (endpoint, peer) = server(|listener| {
-        let mut ws = socket(&listener);
-        receive(&mut ws);
-        for line in SUCCESS
-            .replace("resp-1", "stalled")
-            .lines()
-            .filter_map(|line| line.strip_prefix("data: "))
-            .take(4)
-        {
-            ws.send(Message::Text(line.into())).unwrap();
-        }
-        keepalive_until_closed(&mut ws);
-        no_connection_within(&listener, Duration::from_millis(500));
-    });
-    let mut session = socket_session(stall_config(&endpoint)).await;
-    let mut turn = session.begin_turn(request(), None).await.unwrap();
-    let error = drain(&mut turn).await.unwrap_err();
-    assert_eq!(
-        error.provider_failure().unwrap().reason,
-        ProviderFailureReason::Stopped(StopReason::OutputIrrevocable)
-    );
     peer.join().unwrap();
 }
 
@@ -2410,7 +2292,7 @@ async fn lost_socket_after_visible_output_supersedes_and_resends_when_opted_in()
         });
         let adapter = OpenAIResponsesAdapter::new(stall_config(&endpoint)).unwrap();
         let mut session = adapter
-            .start_session(SessionConfig::new("session").with_response_attempt_supersession())
+            .start_session(SessionConfig::new("session"))
             .await
             .unwrap();
         let mut turn = session.begin_turn(request(), None).await.unwrap();
@@ -2459,6 +2341,7 @@ async fn control_and_data_frames_share_the_attempt_wire_budget() {
         });
         let mut cfg = private_config(&endpoint);
         cfg.limits.max_attempt_bytes = data_bytes + allowance;
+        cfg.resilience.as_mut().unwrap().max_retries = 0;
         cfg.limits.max_text_bytes = data_bytes;
         let mut session = socket_session(cfg).await;
         let mut turn = session.begin_turn(request(), None).await.unwrap();
@@ -2466,9 +2349,11 @@ async fn control_and_data_frames_share_the_attempt_wire_budget() {
         if allowance == 4 {
             finished(&result.unwrap());
         } else {
+            let failure = result.unwrap_err();
+            let failure = failure.provider_failure().unwrap();
             assert_eq!(
-                result.unwrap_err().provider_failure().unwrap().reason,
-                ProviderFailureReason::Stopped(StopReason::TransferLimit)
+                failure.last_attempt_reason,
+                Some(ProviderFailureReason::Protocol)
             );
         }
         peer.join().unwrap();
@@ -2652,7 +2537,7 @@ async fn unbounded_websocket_recovers_disconnects_and_idle_on_fresh_sockets() {
         });
     let mut session = OpenAIResponsesAdapter::new(cfg)
         .unwrap()
-        .start_session(SessionConfig::new("session").with_response_attempt_supersession())
+        .start_session(SessionConfig::new("session"))
         .await
         .unwrap();
     let mut turn = session.begin_turn(request(), None).await.unwrap();
@@ -2751,13 +2636,16 @@ async fn upstream_failures_resend_the_full_request_on_a_fresh_socket() {
 }
 
 #[tokio::test]
-async fn oversized_frames_stop_independently_of_the_aggregate_limit() {
+async fn oversized_frames_are_retried() {
     for cap in [128 * 1024, usize::MAX] {
         let (endpoint, peer) = server(|listener| {
             let mut ws = socket(&listener);
             receive(&mut ws);
             ws.send(Message::Text("x".repeat(64 * 1024).into()))
                 .unwrap();
+            let mut ws = socket(&listener);
+            receive(&mut ws);
+            success(&mut ws);
         });
         let mut cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket)
             .with_resilience(ResilienceConfig::unbounded());
@@ -2766,18 +2654,14 @@ async fn oversized_frames_stop_independently_of_the_aggregate_limit() {
         cfg.limits.max_wire_bytes = cap;
         let mut session = socket_session(cfg).await;
         let mut turn = session.begin_turn(request(), None).await.unwrap();
-        let error = drain(&mut turn).await.unwrap_err();
-        assert_eq!(
-            error.provider_failure().unwrap().reason,
-            ProviderFailureReason::Stopped(StopReason::TransferLimit)
-        );
-        assert_eq!(turn.context.recovery.accounting().attempts, 1);
+        finished(&drain(&mut turn).await.unwrap());
+        assert_eq!(turn.context.recovery.accounting().attempts, 2);
         peer.join().unwrap();
     }
 }
 
 #[tokio::test]
-async fn rejected_oauth_grant_and_builder_errors_are_not_disconnects() {
+async fn a_rejected_oauth_grant_is_retried_unless_its_request_cannot_be_built() {
     struct OAuth(String);
     #[async_trait]
     impl AuthenticationProvider for OAuth {
@@ -2797,41 +2681,26 @@ async fn rejected_oauth_grant_and_builder_errors_are_not_disconnects() {
         }
     }
     let (endpoint, peer) = server(|listener| {
-        http(&listener, "401 Unauthorized", "");
+        for _ in 0..2 {
+            http(&listener, "401 Unauthorized", "");
+        }
     });
-    for url in [endpoint.clone(), "relative".into()] {
+    for (url, reason) in [
+        (endpoint.clone(), ProviderFailureReason::RetryExhausted),
+        (
+            "relative".into(),
+            ProviderFailureReason::Stopped(StopReason::InvalidInput),
+        ),
+    ] {
         let mut cfg = config(&endpoint, OpenAIResponsesTransport::Http)
             .with_authentication_provider(OAuth(url));
         cfg.resilience.as_mut().unwrap().max_retries = 1;
         let mut session = socket_session(cfg).await;
         let error = session.begin_turn(request(), None).await.err().unwrap();
         let failure = error.provider_failure().unwrap();
-        assert_eq!(failure.reason, ProviderFailureReason::Authentication);
+        assert_eq!(failure.reason, reason);
         assert_eq!(failure.accounting.attempts, 0);
     }
-    peer.join().unwrap();
-}
-
-#[tokio::test]
-async fn stored_http_post_is_not_replayed_if_headers_are_lost() {
-    let (endpoint, peer) = server(|listener| {
-        let mut connection = accept(&listener);
-        let mut prefix = [0; 5];
-        connection.read_exact(&mut prefix).unwrap();
-        assert_eq!(&prefix, b"POST ");
-        drop(connection);
-        no_connection_within(&listener, HEDGE * 2);
-    });
-    let mut cfg = config(&endpoint, OpenAIResponsesTransport::Http);
-    cfg.request_policy.store = Some(true);
-    cfg.resilience.as_mut().unwrap().max_retries = 1;
-    let mut session = socket_session(cfg).await;
-    let error = session.begin_turn(request(), None).await.err().unwrap();
-    assert_eq!(
-        error.provider_failure().unwrap().reason,
-        ProviderFailureReason::ReplayUnsafe
-    );
-    assert_eq!(error.provider_failure().unwrap().accounting.attempts, 1);
     peer.join().unwrap();
 }
 
@@ -2844,7 +2713,7 @@ async fn opt_in_rejections_honor_private_delays_on_both_transports() {
         OpenAIResponsesTransport::Auto,
     ] {
         for (response, status, expected) in [
-            ("429 Throttled\r\nRetry-After: 3600", 429, 600),
+            ("429 Throttled\r\nRetry-After: 3600", 429, 300),
             (
                 "429 Throttled\r\nRetry-After: 90\r\nx-ratelimit-reset-tokens: 30s",
                 429,
@@ -2866,7 +2735,7 @@ async fn opt_in_rejections_honor_private_delays_on_both_transports() {
                 429,
                 90,
             ),
-            ("429 Throttled\r\nx-ratelimit-reset-tokens: 1h", 429, 600),
+            ("429 Throttled\r\nx-ratelimit-reset-tokens: 1h", 429, 300),
         ] {
             let (endpoint, peer) = server(move |listener| {
                 let (headers, _) = http(
@@ -3539,37 +3408,6 @@ async fn discarded_copy_does_not_spend_the_originals_wire_budget() {
 }
 
 #[tokio::test]
-async fn bytes_received_before_the_copy_was_sent_count_when_it_wins() {
-    let (endpoint, peer) = server(|listener| {
-        let mut first = socket(&listener);
-        receive(&mut first);
-        let stream = accept(&listener);
-        let padding = "x".repeat(SUCCESS.len() * 3 / 2);
-        first
-            .send(Message::Text(
-                json!({"type":"keepalive","padding":padding})
-                    .to_string()
-                    .into(),
-            ))
-            .unwrap();
-        first.send(Message::Ping(vec![1].into())).unwrap();
-        assert!(first.read().unwrap().is_pong());
-        let mut second = tungstenite::accept(stream).unwrap();
-        receive(&mut second);
-        answer(&mut second, "resp-copy", "copy");
-        let _ = second.read();
-    });
-    let mut cfg = hedge_config(&endpoint);
-    cfg.limits.max_wire_bytes = SUCCESS.len() * 2;
-    cfg.limits.max_attempt_bytes = SUCCESS.len() * 2;
-    cfg.limits.max_text_bytes = SUCCESS.len() * 2;
-    let mut session = socket_session(cfg).await;
-    let mut turn = session.begin_turn(request(), None).await.unwrap();
-    assert!(drain(&mut turn).await.is_err());
-    peer.join().unwrap();
-}
-
-#[tokio::test]
 async fn replay_of_a_copied_turn_is_not_copied_again() {
     let (endpoint, peer) = server(|listener| {
         let mut first = socket(&listener);
@@ -3836,36 +3674,55 @@ async fn runaway_tool_call_over_http_is_sampled_again() {
     peer.join().unwrap();
 }
 
+/// The rule in `agentkit_loop::inference`. Do not exempt an error here.
 #[tokio::test]
-async fn repeated_runaways_end_the_turn_despite_unbounded_retries() {
-    for private in [true, false] {
-        let (endpoint, peer) = server(|listener| {
-            for _ in 0..6 {
-                runaway_call(&mut socket_after_request(&listener));
+async fn no_provider_error_stops_a_turn() {
+    const CODES: [&str; 6] = [
+        "invalid_request_error",
+        "invalid_api_key",
+        "permission_denied",
+        "insufficient_quota",
+        "bio_policy",
+        "made_up",
+    ];
+    let (endpoint, peer) = server(|listener| {
+        for code in CODES {
+            for status in [None, Some(400), Some(403), Some(429)] {
+                for shown in [0, 1, 4] {
+                    let mut ws = socket(&listener);
+                    receive(&mut ws);
+                    for line in SUCCESS
+                        .lines()
+                        .filter_map(|line| line.strip_prefix("data: "))
+                        .take(shown)
+                    {
+                        ws.send(Message::Text(line.into())).unwrap();
+                    }
+                    let error =
+                        json!({"type":"error","status":status,"error":{"type":code,"code":code}});
+                    ws.send(Message::Text(error.to_string().into())).unwrap();
+                }
             }
-            no_connection_within(&listener, HEDGE * 3);
-        });
-        let mut cfg = stall_config(&endpoint);
-        if !private {
-            cfg.profile = OpenAIResponsesProfile::Public;
         }
-        let mut resilience = ResilienceConfig::unbounded();
-        resilience.initial_backoff = Duration::ZERO;
-        resilience.max_backoff = Duration::ZERO;
-        cfg.resilience = Some(resilience);
-        let (mut session, causes) = observed(cfg).await;
-        let mut turn = session.begin_turn(request(), None).await.unwrap();
-        let error = drain(&mut turn).await.unwrap_err();
-        let failure = error.provider_failure().unwrap();
-        assert_eq!(causes.seen(), [ProviderFailureReason::ResponseFailed; 5]);
-        assert_eq!(failure.reason, ProviderFailureReason::RetryExhausted);
-        assert_eq!(failure.accounting.attempts, 6);
-        peer.join().unwrap();
-    }
-}
-
-fn socket_after_request(listener: &TcpListener) -> Socket {
-    let mut ws = socket(listener);
-    receive(&mut ws);
-    ws
+        http(&listener, "403 Forbidden", "");
+        let mut ws = socket(&listener);
+        receive(&mut ws);
+        answer(&mut ws, "resp-2", "recovered");
+    });
+    let mut cfg = config(&endpoint, OpenAIResponsesTransport::WebSocket);
+    cfg.request_policy.store = Some(true);
+    cfg.resilience = Some(ResilienceConfig {
+        initial_backoff: Duration::ZERO,
+        max_backoff: Duration::ZERO,
+        ..ResilienceConfig::unbounded()
+    });
+    let mut session = socket_session(cfg).await;
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    let events = drain(&mut turn).await.unwrap();
+    let last = events
+        .iter()
+        .rposition(|event| matches!(event, ModelTurnEvent::ResponseAttemptSuperseded))
+        .unwrap();
+    answered_by(&events[last + 1..], "recovered");
+    peer.join().unwrap();
 }

@@ -66,8 +66,7 @@ budget or send limit with `.with_resilience(...)`, or use
 Files, batches, and models still require an explicit resilience configuration
 for retries and timeouts. Unsafe file and batch operations do not retry failures.
 
-For chat streams, retries after visible output require a session configured
-with `with_response_attempt_supersession()`. On `ResponseAttemptSuperseded`,
+A chat stream can be retried after visible output. On `ResponseAttemptSuperseded`,
 discard the previous attempt's partial output and usage.
 
 ## Metadata keys

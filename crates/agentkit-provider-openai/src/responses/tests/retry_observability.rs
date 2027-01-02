@@ -251,7 +251,7 @@ async fn http_replays_distinguish_clean_eof_from_explicit_provider_failure() {
 }
 
 #[tokio::test]
-async fn failed_immediate_refresh_reports_only_the_terminal_http_rejection() {
+async fn a_refresh_that_changes_accounts_hands_the_turn_back_to_be_encoded_again() {
     let config = OpenAIResponsesConfig::new("secret", "gpt-test").with_authentication_provider(
         BindingChangingAuth {
             calls: Arc::new(AtomicUsize::new(0)),
@@ -266,15 +266,162 @@ async fn failed_immediate_refresh_reports_only_the_terminal_http_rejection() {
     assert!(session.begin_turn(request(), None).await.is_err());
     assert_eq!(client.requests.lock().unwrap().len(), 1);
     let observations = observations.lock().unwrap();
-    assert_eq!(observations.len(), 1);
-    assert_eq!(observations[0].retry_number, None);
-    let RetryCause::HttpRejection(rejection) = &observations[0].cause else {
+    assert_eq!(observations.len(), 2);
+    assert_eq!(observations[1].retry_number, None);
+    let RetryCause::HttpRejection(rejection) = &observations[1].cause else {
         panic!("expected rejection")
     };
     assert_eq!(
         rejection.provider_request_id.as_deref(),
         Some("req_immediate")
     );
+}
+
+/// Starts logged in to one account. The user switches after the first request.
+struct SwitchedLogin {
+    asked: AtomicUsize,
+    /// Whether only a refresh returns the new account.
+    only_by_refresh: bool,
+}
+
+#[async_trait]
+impl AuthenticationProvider for SwitchedLogin {
+    async fn authenticate(
+        &self,
+        previous: Option<&AuthenticationAttempt>,
+    ) -> Result<AuthenticationAttempt, HttpError> {
+        let first = self.asked.fetch_add(1, Ordering::SeqCst) == 0;
+        let old = if self.only_by_refresh {
+            previous.is_none()
+        } else {
+            first
+        };
+        let account = if old { "old" } else { "new" };
+        let mut headers = HeaderMap::new();
+        headers.insert("x-account", HeaderValue::from_static(account));
+        Ok(AuthenticationAttempt::stateless(headers).with_binding(account))
+    }
+}
+
+#[tokio::test]
+async fn a_turn_continues_on_the_account_that_the_user_switched_to() {
+    const QUOTA: &str = r#"{"error":{"code":"insufficient_quota"}}"#;
+    for (status, body, only_by_refresh) in [
+        (StatusCode::UNAUTHORIZED, "", true),
+        (StatusCode::TOO_MANY_REQUESTS, QUOTA, false),
+        (StatusCode::PAYMENT_REQUIRED, "", false),
+        (StatusCode::FORBIDDEN, "", false),
+    ] {
+        let config = OpenAIResponsesConfig::new("secret", "gpt-test")
+            .with_resilience(policy(1))
+            .with_authentication_provider(SwitchedLogin {
+                asked: AtomicUsize::new(0),
+                only_by_refresh,
+            });
+        let replies = vec![wire(status, body), wire(StatusCode::OK, SUCCESS)];
+        let (mut session, _, client) = observed(config, replies).await;
+        // The loop encodes the request again for the other account.
+        let error = session.begin_turn(request(), None).await.err().unwrap();
+        assert!(StopReason::of(&error).is_none());
+        let mut turn = session.begin_turn(request(), None).await.unwrap();
+        finish(&mut turn).await.unwrap();
+        let requests = client.requests.lock().unwrap();
+        let accounts: Vec<_> = requests.iter().map(|r| &r.headers["x-account"]).collect();
+        assert_eq!(accounts, ["old", "new"], "HTTP {status}");
+    }
+}
+
+#[tokio::test]
+async fn switching_accounts_does_not_reset_the_limits_of_the_caller() {
+    struct Rotating(AtomicUsize);
+    #[async_trait]
+    impl AuthenticationProvider for Rotating {
+        async fn authenticate(
+            &self,
+            _: Option<&AuthenticationAttempt>,
+        ) -> Result<AuthenticationAttempt, HttpError> {
+            let account = self.0.fetch_add(1, Ordering::SeqCst) % 2;
+            Ok(AuthenticationAttempt::stateless(HeaderMap::new())
+                .with_binding(format!("account-{account}")))
+        }
+    }
+    let client = Arc::new(ScriptedClient {
+        responses: Mutex::new(vec![wire(StatusCode::TOO_MANY_REQUESTS, ""); 9].into()),
+        requests: Mutex::new(Vec::new()),
+    });
+    let config = OpenAIResponsesConfig::new("secret", "gpt-test")
+        .with_resilience(policy(1))
+        .with_authentication_provider(Rotating(AtomicUsize::new(0)));
+    let adapter = OpenAIResponsesAdapter::with_client(config, Http::from_arc(client.clone()));
+    let mut driver = agentkit_loop::Agent::builder()
+        .model(adapter)
+        .input(vec![Item::text(ItemKind::User, "hello")])
+        .build()
+        .unwrap()
+        .start(SessionConfig::new("session"))
+        .await
+        .unwrap();
+    let error = driver.next().await.err().unwrap();
+    assert_eq!(StopReason::of(&error), Some(StopReason::SendLimit));
+    assert_eq!(client.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn an_oversized_response_is_not_requested_again_by_the_same_key() {
+    let mut config = OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(policy(1));
+    config.limits.max_text_bytes = 64;
+    config.limits.max_attempt_bytes = 4096;
+    config.limits.max_wire_bytes = 4096;
+    let oversized = format!(": {}\n\n", "x".repeat(5000)).leak();
+    let replies = vec![
+        wire(StatusCode::OK, oversized),
+        wire(StatusCode::OK, SUCCESS),
+    ];
+    let (mut session, _, client) = observed(config, replies).await;
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    finish(&mut turn).await.unwrap();
+    let requests = client.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_ne!(
+        requests[0].headers["idempotency-key"],
+        requests[1].headers["idempotency-key"]
+    );
+}
+
+#[tokio::test]
+async fn dropped_polls_cannot_exceed_the_configured_retry_limit() {
+    /// Ends the first response early and never answers again.
+    struct Stalled(Arc<AtomicUsize>);
+    #[async_trait]
+    impl HttpClient for Stalled {
+        async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+            if self.0.fetch_add(1, Ordering::SeqCst) > 0 {
+                return std::future::pending().await;
+            }
+            Ok(HttpResponse::new(
+                StatusCode::OK,
+                sse_headers(),
+                request.url,
+                Box::pin(futures_util::stream::empty()),
+            ))
+        }
+    }
+    let sends = Arc::new(AtomicUsize::new(0));
+    let config = OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(policy(2));
+    let client = Http::new(Stalled(sends.clone()));
+    let mut session = OpenAIResponsesAdapter::with_client(config, client)
+        .start_session(SessionConfig::new("session"))
+        .await
+        .unwrap();
+    let mut turn = session.begin_turn(request(), None).await.unwrap();
+    let error = loop {
+        let poll = tokio::time::timeout(Duration::from_millis(20), turn.next_event(None));
+        if let Ok(result) = poll.await {
+            break result.unwrap_err();
+        }
+    };
+    assert_eq!(StopReason::of(&error), Some(StopReason::SendLimit));
+    assert_eq!(sends.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test]
@@ -376,7 +523,7 @@ async fn already_cancelled_and_invalid_preflight_have_zero_sends() {
             if cancel {
                 ProviderFailureReason::Cancelled
             } else {
-                ProviderFailureReason::InvalidRequest
+                ProviderFailureReason::Stopped(StopReason::InvalidInput)
             }
         );
         assert_eq!(failure.accounting.attempts, 0);
@@ -413,7 +560,7 @@ async fn cancellation_of_deferred_stream_retry_preserves_supersession_order() {
         vec![wire(StatusCode::OK, partial)],
     )
     .await;
-    session.session = SessionConfig::new("session").with_response_attempt_supersession();
+    session.session = SessionConfig::new("session");
     let controller = Arc::new(CancellationController::new());
     let cancellation = TurnCancellation::new(controller.handle());
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -550,6 +697,7 @@ impl AuthenticationProvider for FailingAuthentication {
 async fn initial_auth_failure_has_typed_zero_send_summary_without_raw_source() {
     let (mut session, events, client) = observed(
         OpenAIResponsesConfig::new("secret", "gpt-test")
+            .with_resilience(policy(0))
             .with_authentication_provider(FailingAuthentication),
         vec![],
     )
@@ -559,7 +707,7 @@ async fn initial_auth_failure_has_typed_zero_send_summary_without_raw_source() {
         Ok(_) => panic!("unexpected success"),
     };
     let failure = error.provider_failure().unwrap();
-    assert_eq!(failure.reason, ProviderFailureReason::Authentication);
+    assert_eq!(failure.reason, ProviderFailureReason::RetryExhausted);
     assert_eq!(failure.accounting.attempts, 0);
     assert_eq!(failure.last_attempt_reason, None);
     assert_eq!(
@@ -668,10 +816,7 @@ async fn driver_delivers_terminal_accounting_when_retry_observer_cancels() {
         })
         .build()
         .unwrap();
-    let mut driver = agent
-        .start(SessionConfig::new("session").with_response_attempt_supersession())
-        .await
-        .unwrap();
+    let mut driver = agent.start(SessionConfig::new("session")).await.unwrap();
     driver.next().await.unwrap();
     let events = events.lock().unwrap();
     assert_eq!(events.len(), 2);
@@ -774,7 +919,7 @@ async fn completed_deferred_stream_wait_survives_a_later_interrupted_wait() {
         vec![wire(StatusCode::OK, partial); 2],
     )
     .await;
-    session.session = SessionConfig::new("session").with_response_attempt_supersession();
+    session.session = SessionConfig::new("session");
     let mut turn = session.begin_turn(request(), None).await.unwrap();
     superseded(&mut turn).await;
     // Inject fixed delays at the existing deferred-wait seam rather than relying
@@ -841,9 +986,9 @@ async fn cancellation_during_initial_auth_and_refresh_preserves_phase_accounting
         controller.interrupt();
         assert!(matches!(future.await, Err(LoopError::Cancelled)));
         let observations = observations.lock().unwrap();
-        assert_eq!(observations.len(), usize::from(!initial));
+        assert_eq!(observations.len(), if initial { 0 } else { 2 });
         if !initial {
-            assert_eq!(observations[0].retry_number, None);
+            assert_eq!(observations[1].retry_number, None);
         }
         let events = events.lock().unwrap();
         let Some(ProviderRetryEvent::Stopped(failure)) = events.last() else {
@@ -1019,7 +1164,7 @@ async fn invalid_endpoint_preflight_never_executes_or_retries_real_transport() {
             Ok(_) => panic!("invalid endpoint accepted"),
         };
         let failure = error.provider_failure().unwrap();
-        assert_eq!(failure.reason, ProviderFailureReason::InvalidRequest);
+        assert_eq!(StopReason::of(&error), Some(StopReason::InvalidInput));
         assert_eq!(failure.last_attempt_reason, None);
         assert_eq!(failure.upstream, ProviderClassification::default());
         assert_eq!(failure.accounting.attempts, 0);
@@ -1053,7 +1198,7 @@ async fn invalid_local_headers_preflight_have_zero_attempts_and_no_retry() {
             Ok(_) => panic!("invalid local header accepted"),
         };
         let failure = error.provider_failure().unwrap();
-        assert_eq!(failure.reason, ProviderFailureReason::InvalidRequest);
+        assert_eq!(StopReason::of(&error), Some(StopReason::InvalidInput));
         assert_eq!(failure.accounting.attempts, 0);
         assert_eq!(failure.accounting.completed_backoff, Duration::ZERO);
         assert_eq!(failure.last_attempt_reason, None);
@@ -1191,7 +1336,7 @@ async fn unbounded_sse_recovers_empty_partial_and_accepted_disconnects() {
         .collect(),
     )
     .await;
-    session.session = SessionConfig::new("session").with_response_attempt_supersession();
+    session.session = SessionConfig::new("session");
     let mut turn = session.begin_turn(request(), None).await.unwrap();
     assert!(turn.context.deadline.is_none());
     superseded(&mut turn).await;
@@ -1262,52 +1407,6 @@ async fn stream_failures_stop_at_the_configured_retry_limit() {
 }
 
 #[tokio::test]
-async fn local_wire_limits_are_never_retried() {
-    let mut config = OpenAIResponsesConfig::new("secret", "gpt-test")
-        .with_resilience(ResilienceConfig::unbounded());
-    config.limits.max_text_bytes = 4096;
-    config.limits.max_attempt_bytes = 4096;
-
-    let body: &'static str = std::str::from_utf8(&[b'x'; 5000]).unwrap();
-    let (mut session, _, client) = observed(config, vec![wire(StatusCode::OK, body)]).await;
-    let mut turn = session.begin_turn(request(), None).await.unwrap();
-    assert_eq!(
-        finish(&mut turn)
-            .await
-            .unwrap_err()
-            .provider_failure()
-            .unwrap()
-            .reason,
-        ProviderFailureReason::Stopped(StopReason::TransferLimit)
-    );
-    assert_eq!(client.requests.lock().unwrap().len(), 1);
-}
-
-#[tokio::test]
-async fn bare_404_is_retryable_only_on_the_private_route() {
-    for body in ["", "404 page not found\n", "{}"] {
-        let responses = vec![
-            wire(StatusCode::NOT_FOUND, body),
-            wire(StatusCode::OK, SUCCESS),
-        ];
-        let public = OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(policy(1));
-        let (mut session, _, client) = observed(public, responses.clone()).await;
-        let error = session.begin_turn(request(), None).await.err().unwrap();
-        assert_eq!(
-            error.provider_failure().unwrap().reason,
-            ProviderFailureReason::InvalidRequest
-        );
-        assert_eq!(client.requests.lock().unwrap().len(), 1);
-        let private =
-            OpenAIResponsesConfig::chatgpt_private("gpt-test", "secret").with_resilience(policy(1));
-        let (mut session, _, client) = observed(private, responses).await;
-        let mut turn = session.begin_turn(request(), None).await.unwrap();
-        finish(&mut turn).await.unwrap();
-        assert_eq!(client.requests.lock().unwrap().len(), 2);
-    }
-}
-
-#[tokio::test]
 async fn oversized_output_is_retried_before_publication() {
     const PREFIX: &str = r#"data: {"type":"response.created","response":{"id":"r","model":"gpt-test"}}
 
@@ -1336,27 +1435,6 @@ data: {"type":"response.content_part.added","item_id":"m","output_index":0,"cont
         finish(&mut turn).await.unwrap();
         assert_eq!(client.requests.lock().unwrap().len(), 2);
     }
-}
-
-#[tokio::test]
-async fn completed_http_response_with_invalid_output_is_never_repeated() {
-    let body = r#"data: {"type":"response.created","response":{"id":"r","model":"gpt-test"}}
-
-data: {"type":"response.output_item.added","output_index":0,"item":{"id":"m","type":"message"}}
-
-data: {"type":"response.completed","response":{"id":"r"}}
-
-"#;
-    let config = OpenAIResponsesConfig::new("secret", "gpt-test")
-        .with_resilience(ResilienceConfig::unbounded());
-    let (mut session, _, client) = observed(config, vec![wire(StatusCode::OK, body)]).await;
-    let mut turn = session.begin_turn(request(), None).await.unwrap();
-    let error = finish(&mut turn).await.unwrap_err();
-    assert_eq!(
-        error.provider_failure().unwrap().reason,
-        ProviderFailureReason::Stopped(StopReason::AlreadyCompleted)
-    );
-    assert_eq!(client.requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -1507,183 +1585,6 @@ async fn fresh_turn_has_independent_retry_allowance() {
 }
 
 #[tokio::test]
-async fn visible_output_precedes_unclassified_retry_exhaustion() {
-    let visible_failure = r#"event: response.created
-data: {"type":"response.created","sequence_number":1,"response":{"id":"resp-1","model":"gpt-test"}}
-
-event: response.output_item.added
-data: {"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"id":"msg-1","type":"message"}}
-
-event: response.content_part.added
-data: {"type":"response.content_part.added","sequence_number":3,"item_id":"msg-1","output_index":0,"content_index":0,"part":{"type":"output_text"}}
-
-event: response.output_text.delta
-data: {"type":"response.output_text.delta","sequence_number":4,"item_id":"msg-1","output_index":0,"content_index":0,"delta":"hello"}
-
-event: response.failed
-data: {"type":"response.failed","sequence_number":5,"response":{"error":{}}}
-
-"#;
-    let mut responses = vec![wire(StatusCode::OK, "data: {\"type\":\"error\"}\n\n"); 5];
-    responses.push(wire(StatusCode::OK, visible_failure));
-    let (mut session, _, client) = observed(
-        OpenAIResponsesConfig::chatgpt_private("gpt-test", "secret").with_resilience(
-            ResilienceConfig {
-                initial_backoff: Duration::ZERO,
-                max_backoff: Duration::ZERO,
-                ..ResilienceConfig::unbounded()
-            },
-        ),
-        responses,
-    )
-    .await;
-    let mut turn = session.begin_turn(request(), None).await.unwrap();
-    let error = finish(&mut turn).await.unwrap_err();
-    assert_eq!(
-        error.provider_failure().unwrap().reason,
-        ProviderFailureReason::Stopped(StopReason::OutputIrrevocable)
-    );
-    assert_eq!(client.requests.lock().unwrap().len(), 6);
-}
-
-#[tokio::test]
-async fn controller_honors_wrapped_policy_codes_over_status() {
-    for body in [
-        "data: {\"type\":\"error\",\"status\":429,\"error\":{\"code\":\"bio_policy\"}}\n\n",
-        "data: {\"type\":\"error\",\"status\":429,\"error\":{\"code\":\"misalignment_policy_violation\"}}\n\n",
-    ] {
-        for resilience in [policy(1), ResilienceConfig::unbounded()] {
-            let (mut session, _, client) = observed(
-                OpenAIResponsesConfig::chatgpt_private("gpt-test", "secret")
-                    .with_resilience(resilience),
-                vec![wire(StatusCode::OK, body), wire(StatusCode::OK, SUCCESS)],
-            )
-            .await;
-
-            let mut turn = session.begin_turn(request(), None).await.unwrap();
-            let error = finish(&mut turn).await.unwrap_err();
-            let failure = error.provider_failure().unwrap();
-            assert_eq!(
-                failure.reason,
-                ProviderFailureReason::Stopped(StopReason::AccessDenied)
-            );
-            assert_eq!(
-                failure.upstream.code,
-                UpstreamErrorKind::ContentPolicyViolation
-            );
-            assert_eq!(client.requests.lock().unwrap().len(), 1);
-        }
-    }
-}
-
-#[tokio::test]
-async fn stored_http_generation_is_not_replayed_on_ambiguous_delivery() {
-    for store in [Some(true), None] {
-        for (status, body) in [
-            (StatusCode::BAD_GATEWAY, ""),
-            (StatusCode::REQUEST_TIMEOUT, ""),
-            (StatusCode::OK, ""),
-            (
-                StatusCode::OK,
-                "event: error\ndata: {\"type\":\"error\",\"status\":502,\"error\":{\"message\":\"gateway\"}}\n\n",
-            ),
-        ] {
-            let mut cfg = OpenAIResponsesConfig::new("secret", "gpt-test");
-            cfg.request_policy.store = store;
-            let (mut session, _, client) =
-                observed(cfg, vec![wire(status, body), wire(StatusCode::OK, SUCCESS)]).await;
-            let error = match session.begin_turn(request(), None).await {
-                Ok(mut turn) => finish(&mut turn).await.unwrap_err(),
-                Err(error) => error,
-            };
-            assert_eq!(
-                error.provider_failure().unwrap().reason,
-                ProviderFailureReason::ReplayUnsafe
-            );
-            assert_eq!(client.requests.lock().unwrap().len(), 1);
-        }
-    }
-}
-
-#[tokio::test]
-async fn structured_proof_required_to_stop_rejections() {
-    for (status, body) in [
-        (
-            StatusCode::NOT_FOUND,
-            r#"{"error":{"code":"resource_not_found"}}"#,
-        ),
-        (
-            StatusCode::OK,
-            "data: {\"type\":\"error\",\"status\":404,\"error\":{\"code\":\"resource_not_found\"}}\n\n",
-        ),
-        (
-            StatusCode::TOO_MANY_REQUESTS,
-            r#"{"error":{"code":"insufficient_quota"}}"#,
-        ),
-        (
-            StatusCode::OK,
-            r#"data: {"type":"response.created","sequence_number":1,"response":{"id":"resp-1","model":"gpt-test"}}
-
-data: {"type":"response.failed","sequence_number":2,"response":{"error":{"code":"image_too_large"}}}
-
-"#,
-        ),
-        (
-            StatusCode::OK,
-            r#"data: {"type":"response.created","sequence_number":1,"response":{"id":"resp-1","model":"gpt-test"}}
-
-data: {"type":"response.failed","sequence_number":2,"response":{"error":{"code":"data_residency_mismatch"}}}
-
-"#,
-        ),
-        (
-            StatusCode::OK,
-            "data: {\"type\":\"error\",\"error\":{\"code\":\"bio_policy\"}}\n\n",
-        ),
-        (
-            StatusCode::OK,
-            "data: {\"type\":\"error\",\"error\":{\"code\":\"misalignment_policy_violation\"}}\n\n",
-        ),
-        (
-            StatusCode::NOT_FOUND,
-            r#"{"error":{"code":"model_not_found"}}"#,
-        ),
-        (
-            StatusCode::BAD_REQUEST,
-            r#"{"error":{"type":"invalid_request_error"}}"#,
-        ),
-        (
-            StatusCode::OK,
-            "data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_custom_input\"}}\n\n",
-        ),
-        (
-            StatusCode::OK,
-            "data: {\"type\":\"error\",\"status\":429,\"error\":{\"code\":\"insufficient_quota\"}}\n\n",
-        ),
-    ] {
-        let (mut session, _, client) = observed(
-            OpenAIResponsesConfig::chatgpt_private("gpt-test", "secret")
-                .with_resilience(ResilienceConfig::unbounded()),
-            vec![wire(status, body), wire(StatusCode::OK, SUCCESS)],
-        )
-        .await;
-
-        let error = match session.begin_turn(request(), None).await {
-            Ok(mut turn) => finish(&mut turn).await.unwrap_err(),
-            Err(error) => error,
-        };
-        assert!(matches!(
-            error.provider_failure().unwrap().reason,
-            ProviderFailureReason::InvalidRequest
-                | ProviderFailureReason::Stopped(
-                    StopReason::AccessDenied | StopReason::QuotaUnavailable
-                )
-        ));
-        assert_eq!(client.requests.lock().unwrap().len(), 1);
-    }
-}
-
-#[tokio::test]
 async fn unbounded_backoff_with_extreme_timeouts_remains_cancellable() {
     let mut overloaded = wire(StatusCode::SERVICE_UNAVAILABLE, "");
     overloaded
@@ -1750,7 +1651,7 @@ async fn stalled_rejection_keeps_retry_after_when_opening_deadline_expires() {
         if let ProviderRetryEvent::Scheduled(progress) = event {
             assert_eq!(progress.accounting.attempts, 1);
             assert_eq!(progress.upstream.http_status, Some(429));
-            assert_eq!(progress.next_delay, Duration::from_secs(172800));
+            assert_eq!(progress.next_delay, Duration::from_secs(300));
             controller.interrupt();
         }
     })));
@@ -1761,42 +1662,6 @@ async fn stalled_rejection_keeps_retry_after_when_opening_deadline_expires() {
     .await
     .unwrap();
     assert!(matches!(result, Err(LoopError::Cancelled)));
-}
-
-#[tokio::test]
-async fn rejection_chunks_count_toward_attempt_and_wire_limits_even_above_inspection_cap() {
-    let body: &'static str = std::str::from_utf8(&[b'x'; 65537]).unwrap();
-    for (size, attempt, wire_limit, sends) in [
-        (8000, 4096, 12288, 1),
-        (8000, 8192, 12288, 2),
-        (65537, 70000, 90000, 2),
-    ] {
-        let mut config =
-            OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(ResilienceConfig {
-                initial_backoff: Duration::ZERO,
-                max_backoff: Duration::ZERO,
-                ..ResilienceConfig::unbounded()
-            });
-        config.limits.max_text_bytes = attempt;
-        config.limits.max_attempt_bytes = attempt;
-        config.limits.max_wire_bytes = wire_limit;
-        let response = wire(StatusCode::TOO_MANY_REQUESTS, &body[..size]);
-        let (mut session, _, client) = observed(config, vec![response; sends]).await;
-        let error = session.begin_turn(request(), None).await.err().unwrap();
-        assert!(
-            error
-                .provider_failure()
-                .unwrap()
-                .upstream
-                .http_status
-                .is_some()
-        );
-        assert_eq!(
-            error.provider_failure().unwrap().reason,
-            ProviderFailureReason::Stopped(StopReason::TransferLimit)
-        );
-        assert_eq!(client.requests.lock().unwrap().len(), sends);
-    }
 }
 
 #[tokio::test]
@@ -1889,41 +1754,7 @@ async fn recovery_respects_disabled_and_exhausted_retries() {
 }
 
 #[tokio::test]
-async fn recovery_rejections_charge_attempt_and_aggregate_limits_before_resending() {
-    let body: &'static str = std::str::from_utf8(&[b'x'; 8000]).unwrap();
-    for (status, attempt, sends) in [
-        (StatusCode::NOT_FOUND, 4096, 1),
-        (StatusCode::BAD_GATEWAY, 4096, 1),
-        (StatusCode::FORBIDDEN, 4096, 1),
-        (StatusCode::TOO_MANY_REQUESTS, 4096, 1),
-        (StatusCode::from_u16(530).unwrap(), 8192, 2),
-    ] {
-        let mut config =
-            OpenAIResponsesConfig::new("secret", "gpt-test").with_resilience(policy(2));
-        config.request_policy.store = Some(sends == 1);
-        config.limits.max_text_bytes = attempt;
-        config.limits.max_attempt_bytes = attempt;
-        config.limits.max_wire_bytes = 12288;
-        let (mut session, _, client) = observed(config, vec![wire(status, body); sends]).await;
-        let error = session.begin_turn(request(), None).await.err().unwrap();
-        assert!(
-            error
-                .provider_failure()
-                .unwrap()
-                .upstream
-                .http_status
-                .is_some()
-        );
-        assert_eq!(
-            error.provider_failure().unwrap().reason,
-            ProviderFailureReason::Stopped(StopReason::TransferLimit)
-        );
-        assert_eq!(client.requests.lock().unwrap().len(), sends);
-    }
-}
-
-#[tokio::test]
-async fn later_unauthorized_reopens_stop_after_one_refresh_or_send_limit() {
+async fn every_unauthorized_reopen_refreshes_within_the_send_limit() {
     struct Grants {
         change_binding: bool,
     }
@@ -1948,7 +1779,7 @@ async fn later_unauthorized_reopens_stop_after_one_refresh_or_send_limit() {
         }
     }
     for (change_binding, retries, reason, sends) in [
-        (false, 3, ProviderFailureReason::Authentication, 3),
+        (false, 2, ProviderFailureReason::RetryExhausted, 3),
         (true, 2, ProviderFailureReason::Authentication, 1),
         (false, 1, ProviderFailureReason::RetryExhausted, 2),
     ] {
@@ -2057,4 +1888,90 @@ async fn deadline_bound_responses_turn_checks_deadline_between_buffered_events()
         !saw_append_text.load(Ordering::SeqCst),
         "buffered AppendText must not be delivered after provider deadline expires"
     );
+}
+
+const PARTIAL: &str = r#"data: {"type":"response.created","sequence_number":1,"response":{"id":"resp-0","model":"gpt-test"}}
+
+data: {"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"id":"msg-0","type":"message"}}
+
+data: {"type":"response.content_part.added","sequence_number":3,"item_id":"msg-0","output_index":0,"content_index":0,"part":{"type":"output_text"}}
+
+data: {"type":"response.output_text.delta","sequence_number":4,"item_id":"msg-0","output_index":0,"content_index":0,"delta":"partial"}
+
+"#;
+
+/// The rule in `agentkit_loop::inference`. Do not exempt an error here.
+#[tokio::test]
+async fn no_provider_error_stops_a_turn() {
+    let created = PARTIAL.split_inclusive("\n\n").next().unwrap();
+    let errors = [
+        "invalid_request_error",
+        "invalid_api_key",
+        "permission_denied",
+        "insufficient_quota",
+        "model_not_found",
+        "image_too_large",
+        "data_residency_mismatch",
+        "bio_policy",
+        "misalignment_policy_violation",
+        "made_up",
+    ]
+    .map(|code| format!(r#""error":{{"type":"{code}","code":"{code}"}}"#));
+    for private in [false, true] {
+        for store in [None, Some(true), Some(false)] {
+            let mut replies = Vec::new();
+            for status in 300..600 {
+                replies.push(wire(StatusCode::from_u16(status).unwrap(), ""));
+            }
+            for error in &errors {
+                let body = |body: String| -> &'static str { body.leak() };
+                let event = format!("data: {{\"type\":\"error\",{error}}}\n\n");
+                let failed = |sequence: u8| {
+                    format!(
+                        "data: {{\"type\":\"response.failed\",\"sequence_number\":{sequence},\"response\":{{{error}}}}}\n\n"
+                    )
+                };
+                replies.push(wire(StatusCode::BAD_REQUEST, body(format!("{{{error}}}"))));
+                replies.push(wire(StatusCode::OK, body(event.clone())));
+                replies.push(wire(
+                    StatusCode::OK,
+                    body(format!("{created}{}", failed(2))),
+                ));
+                replies.push(wire(StatusCode::OK, body(format!("{PARTIAL}{event}"))));
+                replies.push(wire(
+                    StatusCode::OK,
+                    body(format!("{PARTIAL}{}", failed(5))),
+                ));
+            }
+            // Cut short, unreadable, too large, and completed without valid output.
+            replies.push(wire(StatusCode::OK, ""));
+            replies.push(wire(StatusCode::OK, PARTIAL));
+            replies.push(wire(StatusCode::OK, "data: not json\n\n"));
+            replies.push(wire(StatusCode::OK, "x".repeat(70 * 1024).leak()));
+            replies.push(wire(
+                StatusCode::OK,
+                format!("{PARTIAL}data: {{\"type\":\"response.completed\",\"sequence_number\":5,\"response\":{{\"id\":\"resp-0\"}}}}\n\n").leak(),
+            ));
+            replies.push(wire(StatusCode::OK, SUCCESS));
+            let sends = replies.len();
+            let mut config = if private {
+                OpenAIResponsesConfig::chatgpt_private("gpt-test", "secret")
+            } else {
+                OpenAIResponsesConfig::new("secret", "gpt-test")
+            }
+            .with_resilience(ResilienceConfig {
+                initial_backoff: Duration::ZERO,
+                max_backoff: Duration::ZERO,
+                ..ResilienceConfig::unbounded()
+            });
+            config.request_policy.store = store;
+            config.limits.max_text_bytes = 64 * 1024;
+            config.limits.max_attempt_bytes = 64 * 1024;
+            config.limits.max_wire_bytes = 64 * 1024;
+            let (mut session, _, client) = observed(config, replies).await;
+            let mut turn = session.begin_turn(request(), None).await.unwrap();
+            assert_eq!(finish(&mut turn).await.unwrap(), 1);
+            assert_eq!(client.requests.lock().unwrap().len(), sends);
+        }
+    }
 }

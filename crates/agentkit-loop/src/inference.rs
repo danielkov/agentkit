@@ -1,5 +1,11 @@
-//! Policy and accounting for a logical inference. The transport owns sockets and
-//! parsers, never a second eligibility policy. Only failures enter `decide`.
+//! Policy and accounting for a logical inference.
+//!
+//! Every provider error is retried. No status, code, message, credential, quota,
+//! policy or transport failure proves that the next attempt will fail: accounts
+//! are topped up, policies change, login servers come back, and providers reject
+//! valid requests. A [`Fault`] therefore has no way to ask for a stop. Inference
+//! ends only for a [`StopReason`], and each one is a fact about the caller or the
+//! request, never about what a provider said. Do not add one for a provider error.
 use crate::{
     LoopError, ProviderClassification, ProviderFailure, ProviderFailureReason as Reason,
     ProviderRetryEvent as Event, ProviderRoute, RetryAccounting, RetryObserver, RetryProgress,
@@ -12,25 +18,23 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Evidence required to abandon an inference. Never infer one from an unknown
-/// upstream status, a malformed response, or the text of an error.
+/// The complete list of reasons to abandon an inference.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StopReason {
+    /// The caller cancelled.
     Cancelled,
+    /// The time budget that the caller set ran out.
     DeadlineReached,
+    /// The retry limit that the caller set ran out.
     SendLimit,
-    TransferLimit,
+    /// The request could not be built, so nothing was ever sent.
     InvalidInput,
-    CredentialsRequired,
-    AccessDenied,
-    QuotaUnavailable,
-    ContextUnrepairable,
-    EffectUncertain,
-    OutputIrrevocable,
+    /// The response already completed.
     AlreadyCompleted,
-    InvariantBroken,
-    BufferLimit,
+    /// Reads codes that earlier releases recorded. Never stops an inference.
+    #[serde(other)]
+    Retired,
 }
 impl StopReason {
     /// Stable diagnostic label; never includes request or provider strings.
@@ -39,17 +43,9 @@ impl StopReason {
             Self::Cancelled => "cancelled",
             Self::DeadlineReached => "deadline_reached",
             Self::SendLimit => "send_limit",
-            Self::TransferLimit => "transfer_limit",
             Self::InvalidInput => "invalid_input",
-            Self::CredentialsRequired => "credentials_required",
-            Self::AccessDenied => "access_denied",
-            Self::QuotaUnavailable => "quota_unavailable",
-            Self::ContextUnrepairable => "context_unrepairable",
-            Self::EffectUncertain => "effect_uncertain",
-            Self::OutputIrrevocable => "output_irrevocable",
             Self::AlreadyCompleted => "already_completed",
-            Self::InvariantBroken => "invariant_broken",
-            Self::BufferLimit => "buffer_limit",
+            Self::Retired => "retired",
         }
     }
 
@@ -59,16 +55,9 @@ impl StopReason {
             Cancelled => return LoopError::Cancelled,
             DeadlineReached => Reason::RetryBudget,
             SendLimit => Reason::RetryExhausted,
-            CredentialsRequired => Reason::Authentication,
-            InvalidInput => Reason::InvalidRequest,
-            EffectUncertain => Reason::ReplayUnsafe,
-            AccessDenied | TransferLimit | QuotaUnavailable | ContextUnrepairable
-            | OutputIrrevocable | AlreadyCompleted | InvariantBroken | BufferLimit => {
-                Reason::Stopped(self)
-            }
+            InvalidInput | AlreadyCompleted | Retired => Reason::Stopped(self),
         };
         LoopError::ProviderFailure(Box::new(ProviderFailure {
-            recovery_complete: true,
             reason,
             route: ProviderRoute::Unknown,
             upstream: Default::default(),
@@ -76,60 +65,78 @@ impl StopReason {
             accounting: Default::default(),
         }))
     }
+
+    /// The stop that an error represents, or `None` when it must be retried.
+    pub fn of(error: &LoopError) -> Option<Self> {
+        match error {
+            LoopError::Cancelled => Some(Self::Cancelled),
+            LoopError::ContextRecoveryDeadlineExceeded => Some(Self::DeadlineReached),
+            LoopError::ProviderFailure(failure) => Self::from_reason(failure.reason),
+            // Raised by this process before or outside a request.
+            LoopError::InvalidState(_) | LoopError::Tool(_) | LoopError::Unsupported(_) => {
+                Some(Self::InvalidInput)
+            }
+            LoopError::Provider(_) | LoopError::Mutator(_) => None,
+        }
+    }
+
+    fn from_reason(reason: Reason) -> Option<Self> {
+        match reason {
+            Reason::Cancelled => Some(Self::Cancelled),
+            Reason::RetryBudget => Some(Self::DeadlineReached),
+            Reason::RetryExhausted | Reason::RetryDisabled => Some(Self::SendLimit),
+            Reason::Stopped(Self::Retired) => None,
+            Reason::Stopped(stop) => Some(stop),
+            // Listed so that a new reason has to be classified here.
+            Reason::HttpStatus
+            | Reason::Transport
+            | Reason::ResponseFailed
+            | Reason::Protocol
+            | Reason::InvalidRequest
+            | Reason::Authentication
+            | Reason::AttemptTimeout
+            | Reason::IdleTimeout
+            | Reason::ReplayUnsafe => None,
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Retry(Duration),
-    Refresh,
+    /// Renew the credential after this wait, then retry.
+    Refresh(Duration),
     RepairContext,
     Stop(StopReason),
 }
 
+/// A failed attempt. It can shape the next attempt but cannot prevent it.
 #[derive(Clone, Copy, Debug)]
 pub struct Fault {
     reason: Reason,
     upstream: ProviderClassification,
     hint: Option<Duration>,
-    stop: Option<StopReason>,
     credentials: bool,
-    quota_reset: bool,
+    unrepaired: bool,
 }
 impl Fault {
     pub fn new(reason: Reason) -> Self {
-        use StopReason::*;
-        let stop = match reason {
-            Reason::Cancelled => Some(Cancelled),
-            Reason::ReplayUnsafe => Some(EffectUncertain),
-            Reason::RetryBudget => Some(DeadlineReached),
-            Reason::InvalidRequest => Some(InvalidInput),
-            Reason::RetryExhausted | Reason::RetryDisabled => Some(SendLimit),
-            Reason::Stopped(s) => Some(s),
-            _ => None,
-        };
         Self {
             reason,
             upstream: Default::default(),
             hint: None,
-            stop,
             credentials: false,
-            quota_reset: false,
+            unrepaired: false,
         }
     }
-    pub fn from_error(error: &LoopError) -> Self {
-        match error {
-            LoopError::Cancelled => Self::new(Reason::Cancelled),
-            LoopError::ProviderFailure(f) => {
-                let mut fault = Self::new(f.reason).upstream(f.upstream);
-                if let Some(stop) = f.last_attempt_reason.and_then(|r| Self::new(r).stop) {
-                    fault.stop = Some(stop);
-                }
-                fault
-            }
-            _ => Self::new(Reason::Protocol),
+    /// Separates an error to retry from a [`StopReason`].
+    pub fn from_error(error: &LoopError) -> Result<Self, StopReason> {
+        if let Some(stop) = StopReason::of(error) {
+            return Err(stop);
         }
-    }
-    pub fn stop_reason(&self) -> Option<StopReason> {
-        self.stop
+        Ok(match error.provider_failure() {
+            Some(f) => Self::new(f.reason).upstream(f.upstream),
+            None => Self::new(Reason::Protocol),
+        })
     }
     pub fn upstream(mut self, value: ProviderClassification) -> Self {
         self.upstream = value;
@@ -139,35 +146,20 @@ impl Fault {
         self.hint = value;
         self
     }
-    /// Only a provider-confirmed future reset can lift a hard quota refusal.
-    pub fn quota_reset(mut self, delay: Duration) -> Self {
-        self.quota_reset = !delay.is_zero();
-        self.hint.get_or_insert(delay);
-        self
-    }
-    pub fn stop(mut self, reason: StopReason) -> Self {
-        self.stop = Some(reason);
-        self
-    }
     pub fn credentials(mut self) -> Self {
         self.credentials = true;
         self
     }
-    pub fn visible(self, irrevocable: bool) -> Self {
-        if irrevocable {
-            self.stop(StopReason::OutputIrrevocable)
-        } else {
-            self
-        }
-    }
-    pub fn unsafe_replay(self, unsafe_delivery: bool) -> Self {
-        if unsafe_delivery {
-            self.stop(StopReason::EffectUncertain)
-        } else {
-            self
-        }
+    /// The context cannot shrink now. Wait and send it again.
+    pub fn context_unrepaired(mut self) -> Self {
+        self.unrepaired = true;
+        self
     }
 }
+
+/// A provider can ask for a wait of hours, such as the rest of a quota window.
+/// Try again sooner, because the account can change in the meantime.
+const MAX_HINT: Duration = Duration::from_secs(300);
 
 #[derive(Default)]
 struct Ledger {
@@ -179,6 +171,17 @@ struct Ledger {
     published: Option<Duration>,
     wait_started: Option<Instant>,
     finished: bool,
+}
+impl Ledger {
+    /// A failed refresh is not another inference send.
+    fn record(&mut self, fault: Fault) {
+        if self.accounting.attempts != 0
+            && (self.last.is_none() || fault.upstream != ProviderClassification::default())
+        {
+            self.last = Some(fault.reason);
+            self.upstream = fault.upstream;
+        }
+    }
 }
 /// Shared only by the opener, decoder and any racing copy of one request.
 /// No lock is acquired for deltas or ordinary reads from the wire.
@@ -215,16 +218,6 @@ impl Drop for RecoveryGuard {
     }
 }
 
-pub(crate) fn refusal(upstream: ProviderClassification, reset: bool) -> Option<StopReason> {
-    let codes = [upstream.code, upstream.error_type];
-    if codes.contains(&Kind::PermissionDenied) || codes.contains(&Kind::ContentPolicyViolation) {
-        Some(StopReason::AccessDenied)
-    } else if codes.contains(&Kind::InsufficientQuota) && !reset {
-        Some(StopReason::QuotaUnavailable)
-    } else {
-        None
-    }
-}
 impl Recovery {
     pub fn new(
         route: ProviderRoute,
@@ -254,6 +247,10 @@ impl Recovery {
     }
     pub fn elapsed(&self) -> Duration {
         self.started.elapsed()
+    }
+    /// When the budget ends, if it does.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.started.checked_add(self.budget)
     }
     pub fn retries(&self) -> usize {
         self.state().retries
@@ -321,6 +318,24 @@ impl Recovery {
             observer.on_retry_event(event)
         }
     }
+    /// Keep a failure for diagnostics when the caller's limit already ended the wait.
+    pub fn record(&self, fault: Fault) {
+        self.state().record(fault);
+    }
+    /// The error for [`Action::RepairContext`]. The loop repairs and sends again.
+    pub fn context_error(&self) -> LoopError {
+        let s = self.state();
+        LoopError::ProviderFailure(Box::new(ProviderFailure {
+            route: self.route,
+            reason: s.last.unwrap_or(Reason::HttpStatus),
+            last_attempt_reason: None,
+            upstream: ProviderClassification {
+                code: Kind::ContextLengthExceeded,
+                ..s.upstream
+            },
+            accounting: Default::default(),
+        }))
+    }
     pub fn decide(&self, fault: Fault) -> Action {
         self.choose(fault, false)
     }
@@ -334,41 +349,23 @@ impl Recovery {
             return Action::Stop(AlreadyCompleted);
         }
         let elapsed = self.elapsed();
-        // A failed refresh is not another inference send.
-        if s.accounting.attempts != 0
-            && (s.last.is_none() || fault.upstream != ProviderClassification::default())
-        {
-            s.last = Some(fault.reason);
-            s.upstream = fault.upstream;
-        }
-        if let Some(reason) = fault.stop {
-            return Action::Stop(reason);
-        }
+        s.record(fault);
         if elapsed >= self.budget {
             return Action::Stop(DeadlineReached);
         }
-        if let Some(stop) = refusal(fault.upstream, fault.quota_reset) {
-            return Action::Stop(stop);
-        }
-        if fault.upstream.code == Kind::ContextLengthExceeded {
+        if fault.upstream.code == Kind::ContextLengthExceeded && !fault.unrepaired {
             return Action::RepairContext;
-        }
-        if [fault.upstream.code, fault.upstream.error_type].contains(&Kind::InvalidRequestError) {
-            return Action::Stop(InvalidInput);
-        }
-        if fault.credentials && s.refreshed {
-            return Action::Stop(CredentialsRequired);
         }
         if !takeover && s.retries >= self.max_retries {
             return Action::Stop(SendLimit);
         }
         let delay = if takeover {
             Duration::ZERO
-        } else if fault.credentials {
-            s.refreshed = true;
+        } else if fault.credentials && !std::mem::replace(&mut s.refreshed, true) {
+            // An expired credential is routine. Later rejections wait like any error.
             Duration::ZERO
         } else if let Some(hint) = fault.hint.filter(|h| !h.is_zero()) {
-            hint.min(self.budget)
+            hint.min(MAX_HINT.max(self.cap)).min(self.budget)
         } else {
             let cap = self
                 .initial
@@ -400,7 +397,7 @@ impl Recovery {
             }));
         }
         if fault.credentials && !takeover {
-            Action::Refresh
+            Action::Refresh(delay)
         } else {
             Action::Retry(delay)
         }
@@ -422,32 +419,38 @@ impl Recovery {
         });
     }
     pub fn finish(&self, error: LoopError) -> LoopError {
-        let fault = Fault::from_error(&error);
+        let stopped = StopReason::of(&error).is_some();
+        let (reason, upstream) = match error.provider_failure() {
+            Some(f) => (f.reason, f.upstream),
+            None => (
+                match StopReason::of(&error) {
+                    Some(StopReason::Cancelled) => Reason::Cancelled,
+                    Some(stop) => Reason::Stopped(stop),
+                    None => Reason::Protocol,
+                },
+                Default::default(),
+            ),
+        };
         let mut s = self.state();
         let failure = ProviderFailure {
-            recovery_complete: true,
             route: self.route,
-            reason: fault.reason,
+            reason,
             last_attempt_reason: error
                 .provider_failure()
                 .and_then(|f| f.last_attempt_reason)
-                .filter(|reason| Fault::new(*reason).stop_reason().is_some())
+                .filter(|reason| StopReason::from_reason(*reason).is_some())
                 .or_else(|| {
-                    if fault.upstream != ProviderClassification::default()
-                        && s.accounting.attempts > 0
-                    {
-                        Some(fault.reason)
+                    if upstream != ProviderClassification::default() && s.accounting.attempts > 0 {
+                        Some(reason)
                     } else {
-                        s.last.or_else(|| {
-                            (s.accounting.attempts > 0 && fault.stop.is_none())
-                                .then_some(fault.reason)
-                        })
+                        s.last
+                            .or_else(|| (s.accounting.attempts > 0 && !stopped).then_some(reason))
                     }
                 }),
-            upstream: if fault.upstream == ProviderClassification::default() {
+            upstream: if upstream == ProviderClassification::default() {
                 s.upstream
             } else {
-                fault.upstream
+                upstream
             },
             accounting: RetryAccounting {
                 elapsed: self.elapsed(),
@@ -465,49 +468,6 @@ impl Recovery {
             LoopError::ProviderFailure(Box::new(failure))
         }
     }
-}
-
-/// Third-party sessions can report a bare failure instead of owning a controller.
-/// Never restart a managed operation or a context repair deadline here.
-pub(crate) async fn recover_raw(
-    slot: &mut Option<Recovery>,
-    error: &LoopError,
-    hint: Option<Duration>,
-    context: Option<crate::ContextRecoveryInfo>,
-    cancellation: Option<&crate::TurnCancellation>,
-) -> Option<Result<bool, LoopError>> {
-    match error {
-        LoopError::ProviderFailure(f)
-            if f.reason != Reason::Authentication
-                && !f.recovery_complete
-                && !error.is_context_length_exceeded() => {}
-        _ => return None,
-    }
-    let controller = slot.get_or_insert_with(|| {
-        Recovery::new(
-            ProviderRoute::Unknown,
-            None,
-            usize::MAX,
-            Duration::MAX,
-            Duration::from_millis(250),
-            Duration::from_secs(30),
-        )
-    });
-    controller.started_attempt();
-    let Action::Retry(delay) = controller.decide(Fault::from_error(error).hint(hint)) else {
-        return None;
-    };
-    Some(
-        crate::cancellable_recovery(
-            async {
-                controller.wait(delay).await?;
-                Ok(true)
-            },
-            context,
-            cancellation,
-        )
-        .await,
-    )
 }
 
 #[cfg(test)]
@@ -593,17 +553,106 @@ mod tests {
         }
         assert_eq!(c.accounting().attempts, 300);
         assert_eq!(
-            c.decide(peer(Kind::InsufficientQuota).quota_reset(Duration::from_secs(17))),
-            Action::Retry(Duration::from_secs(17))
-        );
-        assert_eq!(
             c.decide(peer(Kind::ContextLengthExceeded)),
             Action::RepairContext
         );
     }
+    /// The rule this module exists for. If a new error makes this fail, retry the
+    /// error. Do not exempt it here.
     #[test]
-    fn stops_require_evidence() {
-        let c = controller(3, Duration::MAX);
+    fn no_provider_error_stops_an_inference() {
+        // Adding a kind or a reason makes these matches fail to compile. Add it to
+        // the list next to the match as well.
+        fn known_kind(kind: Kind) {
+            match kind {
+                Kind::ServiceUnavailableError
+                | Kind::ServerIsOverloaded
+                | Kind::ServerError
+                | Kind::RateLimitError
+                | Kind::RateLimitExceeded
+                | Kind::TemporarilyUnavailable
+                | Kind::AuthenticationError
+                | Kind::InvalidApiKey
+                | Kind::InvalidAuthentication
+                | Kind::Unauthorized
+                | Kind::InvalidRequestError
+                | Kind::PermissionDenied
+                | Kind::InsufficientQuota
+                | Kind::ContentPolicyViolation
+                | Kind::ContextLengthExceeded
+                | Kind::Unknown => {}
+            }
+        }
+        let kinds = [
+            Kind::ServiceUnavailableError,
+            Kind::ServerIsOverloaded,
+            Kind::ServerError,
+            Kind::RateLimitError,
+            Kind::RateLimitExceeded,
+            Kind::TemporarilyUnavailable,
+            Kind::AuthenticationError,
+            Kind::InvalidApiKey,
+            Kind::InvalidAuthentication,
+            Kind::Unauthorized,
+            Kind::InvalidRequestError,
+            Kind::PermissionDenied,
+            Kind::InsufficientQuota,
+            Kind::ContentPolicyViolation,
+            Kind::ContextLengthExceeded,
+            Kind::Unknown,
+        ];
+        kinds.into_iter().for_each(known_kind);
+        // `from_reason` is exhaustive, so a new reason is classified there first.
+        let reasons = [
+            Reason::HttpStatus,
+            Reason::Transport,
+            Reason::ResponseFailed,
+            Reason::Protocol,
+            Reason::InvalidRequest,
+            Reason::Authentication,
+            Reason::AttemptTimeout,
+            Reason::IdleTimeout,
+            Reason::ReplayUnsafe,
+            Reason::Stopped(Retired),
+        ];
+        let statuses = std::iter::once(None).chain((100..1000).map(Some));
+        let c = controller(usize::MAX, Duration::MAX);
+        for http_status in statuses {
+            for reason in reasons {
+                for code in kinds {
+                    for error_type in kinds {
+                        let upstream = ProviderClassification {
+                            error_type,
+                            code,
+                            http_status,
+                        };
+                        let error = LoopError::ProviderFailure(Box::new(ProviderFailure {
+                            route: ProviderRoute::Unknown,
+                            reason,
+                            last_attempt_reason: None,
+                            upstream,
+                            accounting: Default::default(),
+                        }));
+                        let fault = Fault::from_error(&error).expect("no provider error stops");
+                        for fault in [fault, fault.credentials(), fault.context_unrepaired()] {
+                            assert!(
+                                !matches!(c.decide(fault), Action::Stop(_)),
+                                "{reason:?} {upstream:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        for error in [
+            LoopError::Provider("anything a provider can say".into()),
+            LoopError::Mutator("compaction failed".into()),
+        ] {
+            assert!(Fault::from_error(&error).is_ok());
+        }
+    }
+    #[test]
+    fn only_the_caller_or_a_finished_or_unbuilt_request_stops() {
         let unknown = peer(Kind::Unknown);
         assert_eq!(
             controller(1, Duration::ZERO).decide(unknown),
@@ -613,92 +662,53 @@ mod tests {
             controller(0, Duration::MAX).decide(unknown),
             Action::Stop(SendLimit)
         );
-        assert_eq!(c.decide(unknown.credentials()), Action::Refresh);
-        assert_eq!(
-            c.decide(unknown.credentials()),
-            Action::Stop(CredentialsRequired)
-        );
-        for (fault, expected) in [
-            (Fault::new(Reason::Cancelled), Cancelled),
-            (Fault::new(Reason::InvalidRequest), InvalidInput),
-            (peer(Kind::InvalidRequestError), InvalidInput),
-            (
-                peer(Kind::InsufficientQuota).hint(Some(Duration::from_secs(1))),
-                QuotaUnavailable,
-            ),
-            (
-                peer(Kind::InsufficientQuota).quota_reset(Duration::ZERO),
-                QuotaUnavailable,
-            ),
-            (peer(Kind::PermissionDenied), AccessDenied),
-            (peer(Kind::ContentPolicyViolation), AccessDenied),
-            (peer(Kind::InsufficientQuota), QuotaUnavailable),
-            (unknown.visible(true), OutputIrrevocable),
-            (
-                peer(Kind::ContextLengthExceeded).unsafe_replay(true),
-                EffectUncertain,
-            ),
-        ] {
-            assert_eq!(c.decide(fault), Action::Stop(expected));
-        }
         for stop in [
+            Cancelled,
             DeadlineReached,
             SendLimit,
             InvalidInput,
-            EffectUncertain,
-            AccessDenied,
-            QuotaUnavailable,
-            OutputIrrevocable,
-            Cancelled,
-            BufferLimit,
-            TransferLimit,
-            ContextUnrepairable,
-            InvariantBroken,
             AlreadyCompleted,
         ] {
-            assert_eq!(
-                c.decide(Fault::from_error(&stop.error())),
-                Action::Stop(stop)
-            );
+            assert_eq!(Fault::from_error(&stop.error()).unwrap_err(), stop);
             assert_eq!(serde_json::to_value(stop).unwrap(), stop.code());
+            let finished = controller(1, Duration::MAX).finish(stop.error());
+            assert_eq!(StopReason::of(&finished), Some(stop));
         }
-        assert_eq!(c.retries(), 1);
+        let c = controller(1, Duration::MAX);
+        let unbuilt = c.finish(LoopError::Unsupported("audio".into()));
+        assert_eq!(StopReason::of(&unbuilt), Some(InvalidInput));
         c.succeed();
         assert_eq!(c.decide(unknown), Action::Stop(AlreadyCompleted));
     }
-    #[tokio::test]
-    async fn credential_stop_is_not_a_new_raw_attempt() {
-        let mut slot = None;
-        assert!(
-            recover_raw(&mut slot, &CredentialsRequired.error(), None, None, None)
-                .await
-                .is_none()
-        );
-        assert!(slot.is_none());
+    #[test]
+    fn codes_from_earlier_releases_still_load_and_never_stop() {
+        for code in ["access_denied", "quota_unavailable", "output_irrevocable"] {
+            let stop: StopReason = serde_json::from_value(code.into()).unwrap();
+            assert_eq!(stop, Retired);
+            assert!(Fault::from_error(&stop.error()).is_ok());
+        }
     }
     #[test]
-    fn refusal_beats_context_and_nested_stops_prevent_replay() {
-        let c = controller(1, Duration::MAX);
-        let upstream = ProviderClassification {
-            code: Kind::ContextLengthExceeded,
-            error_type: Kind::ContentPolicyViolation,
-            http_status: Some(400),
-        };
-        assert_eq!(
-            c.decide(Fault::new(Reason::HttpStatus).upstream(upstream)),
-            Action::Stop(AccessDenied)
-        );
-        for stop in [EffectUncertain, OutputIrrevocable] {
-            let mut failure = *stop.error().provider_failure().unwrap();
-            failure.reason = Reason::Protocol;
-            failure.last_attempt_reason = Some(Reason::Stopped(stop));
-            assert_eq!(
-                c.decide(Fault::from_error(&LoopError::ProviderFailure(Box::new(
-                    failure
-                )))),
-                Action::Stop(stop)
-            );
+    fn rejected_credentials_refresh_at_once_and_then_back_off() {
+        let c = controller(usize::MAX, Duration::MAX);
+        let fault = peer(Kind::InvalidApiKey).credentials();
+        assert_eq!(c.decide(fault), Action::Refresh(Duration::ZERO));
+        for _ in 0..10 {
+            assert!(matches!(c.decide(fault), Action::Refresh(d) if !d.is_zero()));
         }
+    }
+    #[test]
+    fn a_long_provider_wait_does_not_hide_a_recovered_account() {
+        let c = controller(usize::MAX, Duration::MAX);
+        let quota = peer(Kind::InsufficientQuota);
+        assert_eq!(
+            c.decide(quota.hint(Some(Duration::from_secs(17)))),
+            Action::Retry(Duration::from_secs(17))
+        );
+        assert_eq!(
+            c.decide(quota.hint(Some(Duration::from_secs(18_000)))),
+            Action::Retry(MAX_HINT)
+        );
     }
     #[test]
     fn setup_preserves_rejection_until_another_send() {
@@ -712,9 +722,11 @@ mod tests {
         f.upstream.code = Kind::ContextLengthExceeded;
         let error = c.finish(LoopError::ProviderFailure(Box::new(f)));
         let failure = error.provider_failure().unwrap();
-        assert_eq!(failure.last_attempt_reason, Some(Reason::InvalidRequest));
+        assert_eq!(
+            failure.last_attempt_reason,
+            Some(Reason::Stopped(InvalidInput))
+        );
         assert_eq!(failure.upstream.http_status, None);
-        assert!(failure.recovery_complete);
     }
     #[test]
     fn a_panicking_observer_cannot_poison_the_ledger() {
